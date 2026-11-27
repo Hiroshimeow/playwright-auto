@@ -77,7 +77,7 @@ async () => {
       kind:older?'older_head':'unknown',inside_first_transcript_child:insideHead,
       dom_before_canvas:beforeCanvas,exact_older_label:exactOlderLabel,
       exact_head_structure:exactHeadStructure,inside_canvas:Boolean(canvas&&canvas.contains(marker)),
-      head_label_sha256:await hash(headText),
+      head_label_sha256:null,
       head_bottom:head?head.getBoundingClientRect().bottom:null,
       canvas_top:canvas?canvas.getBoundingClientRect().top:null,
     });
@@ -93,13 +93,26 @@ async () => {
   const busy=[root,scroller,transcript,canvas,list,wrapper].filter(Boolean)
     .some(e=>e.getAttribute('aria-busy')==='true');
   const cs=canvas?getComputedStyle(canvas):null,ls=list?getComputedStyle(list):null;
-  return {
+  const inlineHeight=canvas?.style.height||'';
+  const inlineHeightPx=/^(?:\d+(?:\.\d+)?|\.\d+)px$/.test(inlineHeight)
+    ? Number(inlineHeight.slice(0,-2)):null;
+  const evidence = {
     schema:'chatgpt_virtual_tail_v1',observed_at:Date.now()/1000,
     document_ready_state:document.readyState,document_url:location.href,
     storage_readable:storageReadable,owner:metadata,
     counts:{live_main:mains.length,transcript:transcripts.length,
       scroller:scrollers.length,native_groups:groups.length,user_units:userUnits.length},
     reading:scroller?.getAttribute('data-thread-reading')||null,
+    // Read this witness in the same synchronous turn as the geometry below.
+    // Missing reading metadata alone is never evidence of a complete tail.
+    scroll_end_layout:{
+      schema:'chatgpt_scroll_end_geometry_v1',
+      scroller_reading_attribute_absent:Boolean(scroller&&!scroller.hasAttribute('data-thread-reading')),
+      scoped_reading_marker_count:(root.hasAttribute('data-thread-reading')?1:0)+
+        root.querySelectorAll('[data-thread-reading]').length,
+      scroll_top:scroller?.scrollTop??null,scroll_height:scroller?.scrollHeight??null,
+      client_height:scroller?.clientHeight??null,canvas_inline_height_px:inlineHeightPx,
+    },
     topology:{
       exact_active_main:mains.length===1&&mains[0]===root,
       transcript_inside_scroller:Boolean(scroller&&transcript&&scroller.contains(transcript)),
@@ -123,6 +136,13 @@ async () => {
     last_group_key:group?.getAttribute('data-turn-key')||null,
     last_user_message_ids:userIds,loaders,busy_container:busy,
   };
+  // Hash only the captured string after the synchronous DOM capture is complete.
+  // Nothing after this await reads the DOM or changes the measured witness.
+  if(evidence.loaders.length){
+    const headLabelHash=await hash(headText);
+    for(const loader of evidence.loaders)loader.head_label_sha256=headLabelHash;
+  }
+  return evidence;
 }
 """
 
@@ -156,6 +176,35 @@ def validate_native_history_tail(
     def close(a: Any, b: Any) -> bool:
         return finite(a) and finite(b) and abs(a - b) <= 1.0
 
+    def unmarked_scroll_end() -> bool:
+        # Some native scroll regions omit the reading attribute. Recognize only
+        # a separate positive local-layout witness, never a legacy/unknown None.
+        if "reading" not in evidence or evidence["reading"] is not None:
+            return False
+        witness = mapping(evidence.get("scroll_end_layout"))
+        if not (
+            witness.get("schema") == "chatgpt_scroll_end_geometry_v1"
+            and witness.get("scroller_reading_attribute_absent") is True
+            and type(witness.get("scoped_reading_marker_count")) is int
+            and witness["scoped_reading_marker_count"] == 0
+        ):
+            return False
+        top, height, client, inline = (
+            witness.get(k) for k in
+            ("scroll_top", "scroll_height", "client_height", "canvas_inline_height_px")
+        )
+        geometry = mapping(evidence.get("geometry"))
+        canvas, scroller = mapping(geometry.get("canvas")), mapping(geometry.get("scroller"))
+        margin = geometry.get("mounted_margin_top")
+        return (
+            all(finite(v) for v in (top, height, client, inline, margin))
+            and top >= 0 and client > 0 and height >= client and inline > 0
+            and 0 <= margin < inline
+            and close(top + client, height)
+            and close(client, scroller.get("height"))
+            and close(inline, canvas.get("height"))
+        )
+
     require(evidence.get("schema") == "chatgpt_virtual_tail_v1", "unknown_tail_schema")
     require(evidence.get("document_ready_state") == "complete" and
             evidence.get("storage_readable") is True, "document_not_ready")
@@ -170,7 +219,8 @@ def validate_native_history_tail(
             "ambiguous_tail_owner")
     require(type(counts.get("native_groups")) is int and counts["native_groups"] > 0,
             "no_native_tail")
-    require(evidence.get("reading") == "measured", "layout_not_measured")
+    require(evidence.get("reading") == "measured" or unmarked_scroll_end(),
+            "layout_not_measured")
     topology = mapping(evidence.get("topology"))
     fields = (
         "exact_active_main", "transcript_inside_scroller", "canvas_inside_transcript",

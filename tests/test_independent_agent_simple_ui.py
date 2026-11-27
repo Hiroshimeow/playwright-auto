@@ -340,6 +340,10 @@ def test_completed_job_closes_after_one_minute_and_next_trigger_reopens_saved_ur
             self.wake_calls = []
             self.events = []
 
+        async def locate_owned(self, _state, role):
+            self.located_roles.append(role)
+            return None
+
         async def acquire(self, _state, _role, *, clean_for_send=False):
             assert clean_for_send is True
             raise RoleOwnershipError("saved agent tab is offline", code="role_offline")
