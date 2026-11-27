@@ -1582,6 +1582,81 @@ class ConversationWriterLease:
             "binding evidence changed before browser send",
         )
 
+    def validate_paused_preintent_writer(
+        self, binding_id: str, observed: Mapping[str, Any], *,
+        task_id: str, role_key: str, request_id: str,
+        expected_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate a same-owner paused handoff without changing writer authority.
+
+        The worker proves the applied Pause, durable lineage and fresh native
+        tail. Both calls retain a coherent owner context; the final transaction
+        rejects any new intent or accepted attempt after that observation.
+        """
+        with self.db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            # Reuse the strict owner readers: unknown authority and malformed
+            # command-row provenance must not become empty evidence.
+            state, _ = self._load_stopped_writer_state(connection)
+            binding = self._binding_or_error(state, binding_id)
+            canonical = canonical_conversation(str(observed.get("conversation_url") or ""))
+            provider = str(binding.get("provider_id") or "")
+            writer_key = self._canonical_key(provider, canonical)
+            page_key = self._page_key(provider, str(observed.get("physical_browser_id") or ""),
+                                      str(observed.get("page_target_identity") or ""))
+            if (
+                not task_id or not role_key or not request_id.startswith(f"{task_id}-hop")
+                or binding.get("task_id") != task_id or binding.get("role_key") != role_key
+                or binding.get("binding_status") not in {"active", "idle"}
+                or binding.get("temporary_chat") is not False
+                or binding.get("canonical_conversation_id") != canonical
+                or binding.get("writer_identity_key") != writer_key
+                or binding.get("pending_writer_identity_key")
+                or not self._binding_matches(binding, observed)
+                or state["page_claims"].get(page_key) != binding_id
+            ):
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "Paused recovery requires the exact existing writer")
+            if connection.execute(
+                "SELECT 1 FROM command_queue WHERE idempotency_key=?",
+                (f"browser-send:{request_id}",),
+            ).fetchone() is not None:
+                raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The paused request already has durable Send intent")
+            keys = {writer_key, str(binding.get("provisional_writer_identity_key") or "")}
+            if any(key in state["quarantine"] for key in keys if key):
+                raise ConversationLeaseError("WRITER_LEASE_BUSY", "The paused writer is quarantined")
+            if any(key in state["leases"] and state["leases"][key].get("owner_binding_id") != binding_id for key in keys if key):
+                raise ConversationLeaseError("WRITER_LEASE_BUSY", "A related writer identity has another owner")
+            owned_leases = {key: dict(lease) for key, lease in state["leases"].items()
+                            if lease.get("owner_binding_id") == binding_id}
+            lease = state["leases"].get(writer_key)
+            epoch = binding.get("lease_epoch")
+            if binding["binding_status"] == "active":
+                valid_lease = (
+                    isinstance(lease, Mapping) and lease.get("owner_binding_id") == binding_id
+                    and lease.get("writer_identity_key") == writer_key and lease.get("state") == "active"
+                    and type(epoch) is int and epoch > 0 and lease.get("lease_epoch") == epoch
+                    and state["lease_epochs"].get(writer_key) == epoch
+                    and all(key in keys and item.get("state") == "active"
+                            and item.get("lease_epoch") == epoch for key, item in owned_leases.items())
+                )
+            else:
+                valid_lease = lease is None and not owned_leases
+            if not valid_lease:
+                raise ConversationLeaseError("WRITER_LEASE_BUSY", "The exact paused writer lease or epoch changed")
+            attempts = self._stopped_writer_attempts(connection, state).get(binding_id, [])
+            if any(attempt.get("state") not in _TERMINAL_ATTEMPT_STATES for attempt in attempts):
+                raise ConversationLeaseError("WRITER_LEASE_BUSY", "The paused writer has unresolved Send evidence")
+            context = {
+                "binding": dict(binding), "page_claim": state["page_claims"][page_key],
+                "owned_leases": owned_leases, "canonical_lease_epoch": state["lease_epochs"].get(writer_key),
+                "attempts": sorted(attempts, key=lambda attempt: str(attempt.get("attempt_id") or "")),
+                "request_id": request_id,
+            }
+            if expected_context is not None and context != expected_context:
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "Paused writer context changed after native observation")
+            connection.commit()
+            return context
+
     def restore_persistent_writer(
         self, binding_id: str, observed: Mapping[str, Any], *, saved_url: str,
     ) -> str:

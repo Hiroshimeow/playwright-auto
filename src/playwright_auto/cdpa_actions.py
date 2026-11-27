@@ -657,6 +657,38 @@ class CDPATabActions:
             if target_page is not None and response_listener is not None:
                 target_page.remove_listener("response", response_listener)
 
+    def _assert_existing_saved_conversation(
+        self, manifest: Mapping[str, Any], logical_role: str,
+        client: ChatGPTPage, *, observed_url: Any = None,
+    ) -> None:
+        """Metadata alone never authorizes changing another persistent conversation."""
+        if manifest.get("conversation_mode") == "temporary":
+            return
+        record = manifest["roles"][logical_role]
+        if not record.get("page_id"):
+            return
+        active = next(
+            (hop for hop in manifest.get("hops") or ()
+             if isinstance(hop, Mapping)
+             and hop.get("hop_id") == manifest.get("active_hop_id")
+             and str(hop.get("target_role") or "").upper() == logical_role),
+            {},
+        )
+        expected = next(
+            (identity for value in (active.get("conversation_url"), record.get("page_url"))
+             if (identity := _reopenable_conversation_identity(value)) is not None),
+            None,
+        )
+        if expected is None:
+            return  # Provisional and unrecorded chats retain their existing policy.
+        urls = (client.page.url,) if observed_url is None else (client.page.url, observed_url)
+        if any(_reopenable_conversation_identity(url) != expected for url in urls):
+            raise RoleOwnershipError(
+                "Existing role target is no longer the recorded persistent conversation; "
+                "preserve this page and reconcile the saved conversation before recovery",
+                code="CONVERSATION_IDENTITY_MISMATCH",
+            )
+
     async def acquire(
         self,
         manifest: Mapping[str, Any],
@@ -694,7 +726,13 @@ class CDPATabActions:
             new_chat = True
         else:
             client, snapshot = matches[0]
+            self._assert_existing_saved_conversation(
+                manifest, logical_role, client, observed_url=snapshot.url
+            )
             snapshot = await client.assert_ownership()
+            self._assert_existing_saved_conversation(
+                manifest, logical_role, client, observed_url=snapshot.url
+            )
             if clean_for_send:
                 if snapshot.stop_visible:
                     raise UnsafePageStateError("page is already responding")
@@ -705,6 +743,7 @@ class CDPATabActions:
                 await client.wait_until_clean_ready(
                     timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
                 )
+            self._assert_existing_saved_conversation(manifest, logical_role, client)
             force_new = bool(
                 role_record.get("reset_requested")
                 and role_record.get("reset_applied_generation")
@@ -784,6 +823,9 @@ class CDPATabActions:
         else:
             client = existing.client
             page = client.page
+            self._assert_existing_saved_conversation(
+                manifest, logical_role, client, observed_url=existing.url
+            )
         timeout = round(self.config.workspace_timeout_seconds * 1000)
         try:
             if _reopenable_conversation_identity(page.url) != expected:
@@ -807,6 +849,9 @@ class CDPATabActions:
                 )
             else:
                 snapshot = await client.assert_ownership()
+                self._assert_existing_saved_conversation(
+                    manifest, logical_role, client, observed_url=snapshot.url
+                )
                 if (
                     str(snapshot.page_id or "") != page_id
                     or str(snapshot.page_role or "") != physical
@@ -820,6 +865,8 @@ class CDPATabActions:
                         team=str(manifest["team"]),
                         binding_id=str(role_record.get("binding_id") or "") or None,
                     )
+            if not created:
+                self._assert_existing_saved_conversation(manifest, logical_role, client)
             if require_clean_ready:
                 await client.wait_until_clean_ready(timeout_ms=timeout)
             snapshot = await client.assert_ownership()

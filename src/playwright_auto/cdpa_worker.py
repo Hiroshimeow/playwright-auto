@@ -469,6 +469,8 @@ def _role_ownership_block_code(error: BaseException) -> str | None:
     if not isinstance(error, RoleOwnershipError):
         return None
     code = str(getattr(error, "code", "") or "")
+    if code == "CONVERSATION_IDENTITY_MISMATCH":
+        return code  # Preserve the exact-page hold through blocked cleanup.
     if code == "role_offline" or _looks_like_recorded_role_offline_error(error):
         return "role_offline"
     return "role_ownership_ambiguous"
@@ -2928,6 +2930,14 @@ class CDPAWorker:
                         return acquired
                 # Temporary URLs are generation evidence, never saved-conversation reopen targets.
                 expected_conversation = None
+            if not temporary and acquired is not None and expected_conversation is not None:
+                current_url = getattr(getattr(acquired.client, "page", None), "url", acquired.url)
+                if any(_recoverable_conversation_identity(url) != expected_conversation
+                       for url in (acquired.url, current_url)):
+                    raise RoleOwnershipError(
+                        "Existing role target changed conversation; preserve it before recovery",
+                        code="CONVERSATION_IDENTITY_MISMATCH",
+                    )
             if acquired is not None and not (
                 require_accepted_page or self._idle_report_repair_parent(state, hop)
             ):
@@ -6116,6 +6126,17 @@ class CDPAWorker:
     ) -> AcquiredRole | None:
         existing = await actions.locate_owned(state, role)
         if existing is not None:
+            if state.get("conversation_mode") != "temporary":
+                _, expected, _, _ = self._active_recovery_context(state, role)
+                current_url = getattr(getattr(existing.client, "page", None), "url", existing.url)
+                if expected is not None and any(
+                    _recoverable_conversation_identity(url) != expected
+                    for url in (existing.url, current_url)
+                ):
+                    raise RoleOwnershipError(
+                        "Existing role target changed conversation; preserve it before acquisition",
+                        code="CONVERSATION_IDENTITY_MISMATCH",
+                    )
             await self._dismiss_known_rate_limit_on_existing(existing)
         elif self._rate_limit_gate_active(state=state):
             state["active_action"] = "rate_limit_cooldown"
@@ -12506,6 +12527,309 @@ class CDPAWorker:
         )
         return True
 
+    def _paused_preintent_evidence(
+        self, state: Mapping[str, Any], hop: Mapping[str, Any],
+        control: Mapping[str, Any], ledger: RequestLedger,
+    ) -> dict[str, Any] | None:
+        """A completed operator Pause may fence an unattempted persistent handoff."""
+        try:
+            role = str(hop["target_role"])
+            record = state["roles"][role]
+            if (
+                state.get("conversation_mode") != "persistent"
+                or state.get("workflow_mode", "team") != "team"
+                or state.get("active_hop_id") != hop.get("hop_id")
+                or state.get("active_role") != role
+                or hop.get("physical_role") != record.get("physical_role")
+                or control.get("action") != "resume"
+                or control.get("origin", "operator") != "operator"
+                or control.get("role") != role or hop.get("kind") != "handoff"
+                or not self._pristine_send_manifest(state, hop, record)
+                or self._ledger_records_exist_for_hop(str(ledger.path), hop)
+                or self._gate_c_has_send_intent(hop)
+                or any(hop.get(k) is not None for k in (
+                    "accepted_at", "response_sha256", "report_path", "report_sha256",
+                ))
+                or any((hop.get("timestamps") or {}).get(k) is not None for k in (
+                    "sent_at", "accepted_at", "waiting_at", "completed_at", "routed_at",
+                ))
+            ):
+                return None
+            expected_report = self._expected_workflow_report(state, hop)
+            prepared_report = hop.get("report_result")
+            if (
+                _report_mode(state) != "file" or hop.get("expected_report_path") != expected_report
+                or not isinstance(prepared_report, Mapping)
+                or set(prepared_report) != {"key", "prior_sha256"}
+                or prepared_report.get("key") != _sha(f"report-result:{hop['request_id']}:{expected_report}")[:24]
+                or prepared_report.get("prior_sha256") is not None
+            ):
+                return None
+            controls = state.get("controls") or []
+            pause = next((c for c in reversed(controls) if c.get("action") == "pause"), {})
+            command = pause.get("command") or {}
+            captured = command.get("snapshot") or {}
+            result = pause.get("result") or {}
+            pause_id, resume_id = pause.get("control_id"), control.get("control_id")
+            if (
+                type(pause_id) is not int or type(resume_id) is not int or pause_id >= resume_id
+                or pause.get("status") != "applied" or pause.get("command_state") != "APPLIED"
+                or pause.get("origin") != "operator" or pause.get("role") != role
+                or command.get("action") != "pause" or command.get("origin") != "operator"
+                or not command.get("command_id") or command.get("task_id") != state["task_id"]
+                or command.get("team") != state["team"] or command.get("role") != role
+                or result.get("outcome") != "applied" or result.get("postcondition") != "task_paused"
+                or captured.get("status") != "RUNNING" or captured.get("hop_state") not in {"pre_send", "sending"}
+                or captured.get("receipt_sha256") is not None
+                or any(c.get("control_id") != resume_id and c.get("control_id", 0) > pause_id
+                       and not (c.get("action") == "resume" and c.get("status") == "recovery_required")
+                       for c in controls)
+            ):
+                return None
+            current = command_snapshot(state, role=role)
+            keys = ("active_hop_id", "active_request_id", "active_role", "hop_turn", "role", "physical_role",
+                    "page_id", "conversation_id", "conversation_generation", "handoff_sha256",
+                    "required_browser_endpoint_id")
+            if any(captured.get(k) != current.get(k) for k in keys):
+                return None
+            times = [parse_time(value) for value in (
+                (hop.get("timestamps") or {}).get("created_at"), captured.get("updated_at"),
+                pause.get("requested_at"), pause.get("applied_at"), control.get("requested_at"),
+                (hop.get("timestamps") or {}).get("sending_at"),
+            )]
+            if any(value is None for value in times):
+                return None
+            created, captured_at, requested, applied, resumed, sending = times
+            if not (created <= captured_at <= requested <= applied <= resumed and created <= sending <= applied):
+                return None
+            if captured["hop_state"] == "sending" and sending > requested:
+                return None
+            binding_id, page_id = record.get("conversation_binding_id"), record.get("page_id")
+            conversation = _recoverable_conversation_identity(record.get("page_url"))
+            endpoint = hop.get("browser_endpoint_id")
+            if (
+                not binding_id or not page_id or not conversation or not endpoint
+                or endpoint != self._execution_endpoint_id(state, role)
+                or hop.get("conversation_generation") != record.get("conversation_generation")
+                or (hop.get("conversation_url") is not None and
+                    _recoverable_conversation_identity(hop["conversation_url"]) != conversation)
+            ):
+                return None
+            previous = next((p for p in reversed(state["hops"])
+                             if p["hop_id"] < hop["hop_id"] and p.get("target_role") == role), {})
+            prior = ledger.peek(previous["request_id"]) if previous else None
+            if (
+                previous.get("state") != "routed" or previous.get("physical_role") != record.get("physical_role")
+                or previous.get("conversation_generation") != hop.get("conversation_generation")
+                or previous.get("conversation_binding_id") != binding_id
+                or _recoverable_conversation_identity(previous.get("conversation_url")) != conversation
+                or prior is None or prior.status not in {RequestStatus.SENT, RequestStatus.COMPLETED}
+                or prior.receipt != previous.get("receipt") or prior.accepted_at is None
+                or prior.binding is None or prior.binding.page_id != page_id or prior.binding.role != hop.get("physical_role")
+            ):
+                return None
+            parent = next((p for p in state["hops"] if p.get("hop_id") == hop.get("parent_hop_id")), {})
+            parent_record = ledger.peek(parent["request_id"]) if parent else None
+            report_path = str(parent.get("report_path") or "")
+            if (
+                not parent or parent.get("hop_id", hop["hop_id"]) >= hop["hop_id"]
+                or parent.get("state") != "routed" or parent.get("target_role") != hop.get("source_role")
+                or parent.get("route") != role or not report_path or hop.get("handoff") != report_path
+                or parent.get("expected_report_path") != report_path
+                or parent_record is None or parent_record.status not in {RequestStatus.SENT, RequestStatus.COMPLETED}
+                or parent_record.receipt != parent.get("receipt") or parent_record.receipt is None
+                or parent_record.accepted_at is None
+            ):
+                return None
+            parent_receipt = SendReceipt.from_dict(parent_record.receipt)
+            parent_source = parent_record.source_context if isinstance(parent_record.source_context, Mapping) else {}
+            _, parent_report = self._read_verified_route_report(state, parent, report_path)
+            report_sha256 = parent_report.sha256
+            if (
+                parent_receipt.binding != parent_record.binding or parent_receipt.baseline != parent_record.baseline
+                or parent_receipt.prompt != parent_record.rendered_prompt or parent_receipt.attempts != parent_record.attempts
+                or parent_record.role != parent.get("physical_role")
+                or parent_source.get("task_id") != state["task_id"] or parent_source.get("team") != state["team"]
+                or parent_source.get("hop_id") != parent["hop_id"]
+                or str(parent_source.get("manifest") or "") != str(state.get("manifest_path") or "")
+                or report_sha256 != parent.get("report_sha256") or parent_report.size != parent.get("report_size")
+            ):
+                return None
+            receipt = SendReceipt.from_dict(prior.receipt)
+            source = prior.source_context if isinstance(prior.source_context, Mapping) else {}
+            if (
+                receipt.binding != prior.binding or receipt.baseline != prior.baseline
+                or receipt.prompt != prior.rendered_prompt or receipt.attempts != prior.attempts
+                or not receipt.user_message_id or str(receipt.user_message_id).startswith("DOM:")
+                or source.get("task_id") != state["task_id"] or source.get("team") != state["team"]
+                or source.get("hop_id") != previous["hop_id"]
+                or str(source.get("manifest") or "") != str(state.get("manifest_path") or "")
+            ):
+                return None
+            signature = _sha(json.dumps({"state": state, "control": control, "prior": prior.to_dict()},
+                                        sort_keys=True, ensure_ascii=False))
+            return {
+                "role": role, "binding_id": binding_id, "page_id": page_id, "endpoint_id": endpoint,
+                "saved_url": record["page_url"], "conversation": conversation, "prior": prior,
+                "pause_id": pause_id, "signature": signature,
+                "parent_report_sha256": report_sha256,
+                "manifest_sha256": hashlib.sha256(read_shared_bytes(state["manifest_path"])).hexdigest(),
+                "ledger_sha256": hashlib.sha256(read_shared_bytes(ledger.path)).hexdigest(),
+            }
+        except (KeyError, TypeError, ValueError, OSError):
+            return None
+
+    async def _recover_paused_preintent(
+        self, state: dict[str, Any], hop: dict[str, Any], control: dict[str, Any],
+        actions: CDPATabActions, ledger: RequestLedger,
+    ) -> bool:
+        from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease, canonical_conversation
+        from .chatgpt_history_tail import collect_stopped_writer_observation, validate_native_history_tail
+
+        proof = self._paused_preintent_evidence(state, hop, control, ledger)
+        if proof is None:
+            return False
+        role, binding_id, endpoint = proof["role"], proof["binding_id"], proof["endpoint_id"]
+        deadline = time.monotonic() + min(5.0, max(0.0, self.config.workspace_timeout_seconds))
+
+        def require(condition: bool, reason: str) -> None:
+            if not condition:
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", reason)
+
+        def remaining() -> float:
+            value = deadline - time.monotonic()
+            require(value > 0, "The bounded paused-handoff observation expired")
+            return value
+
+        try:
+            await asyncio.wait_for(self._acquire_endpoint_admission(state, role), timeout=remaining())
+            cdp_url, physical_id = self._gate_c_endpoint_evidence(endpoint)
+            writer = ConversationWriterLease(self.runtime_db)
+            binding = writer.get_binding(binding_id)
+            canonical = canonical_conversation(proof["saved_url"])
+            require(
+                binding.get("task_id") == state["task_id"] and binding.get("role_key") == role
+                and binding.get("endpoint_id") == endpoint and binding.get("endpoint_cdp_url") == cdp_url
+                and binding.get("physical_browser_id") == physical_id
+                and binding.get("page_target_identity") == proof["page_id"]
+                and binding.get("canonical_conversation_id") == canonical
+                and binding.get("temporary_chat") is False and binding.get("binding_status") in {"idle", "active"},
+                "The paused handoff does not retain the exact current writer",
+            )
+            owner_observed = {
+                "endpoint_id": endpoint, "endpoint_cdp_url": cdp_url, "physical_browser_id": physical_id,
+                "page_target_identity": proof["page_id"], "conversation_url": proof["saved_url"],
+                "temporary_chat": False, "temporary_document_id": None,
+            }
+            owner_context = writer.validate_paused_preintent_writer(
+                binding_id, owner_observed, task_id=state["task_id"], role_key=role,
+                request_id=hop["request_id"],
+            )
+            acquired = await asyncio.wait_for(actions.locate_owned(state, role), timeout=remaining())
+            require(acquired is not None and not acquired.created and not acquired.new_chat
+                    and acquired.page_id == proof["page_id"], "The exact existing paused role page is absent")
+            page = acquired.client.page
+            require(not page.is_closed() and canonical_conversation(str(page.url)) == canonical
+                    and canonical_conversation(acquired.url) == canonical, "The existing role page changed conversation")
+            session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=remaining())
+            try:
+                async def observe() -> tuple[dict[str, Any], dict[str, Any], str]:
+                    target = (await session.send("Target.getTargetInfo")).get("targetInfo") or {}
+                    target_id = target.get("targetId")
+                    require(isinstance(target_id, str) and bool(target_id) and target.get("type") == "page"
+                            and canonical_conversation(str(target.get("url") or "")) == canonical,
+                            "The exact native target is unavailable")
+                    observed = await collect_stopped_writer_observation(
+                        page, endpoint_id=endpoint, endpoint_cdp_url=cdp_url,
+                        physical_browser_id=physical_id, target_id=target_id,
+                    )
+                    if observed.get("provider_challenge") is True:
+                        raise ProviderChallengeError("Provider verification blocks paused-handoff reconciliation")
+                    snapshot = observed.get("snapshot") or {}
+                    require(
+                        observed.get("provider_challenge") is False and observed.get("storage_readable") is True
+                        and observed.get("document_ready_state") == "complete"
+                        and all(observed.get(k) == v for k, v in {
+                            "endpoint_id": endpoint, "endpoint_cdp_url": cdp_url,
+                            "physical_browser_id": physical_id, "target_id": target_id,
+                        }.items())
+                        and snapshot.get("page_id") == proof["page_id"]
+                        and snapshot.get("page_task_id") == state["task_id"]
+                        and snapshot.get("page_team") == state["team"]
+                        and snapshot.get("page_role") == state["roles"][role]["physical_role"]
+                        and canonical_conversation(str(snapshot.get("url") or "")) == canonical,
+                        "The paused-handoff observation lost its exact page owner",
+                    )
+                    require(
+                        snapshot.get("requires_login") is False and snapshot.get("composer_present") is True
+                        and snapshot.get("composer_editable") is True and snapshot.get("composer_ambiguous") is False
+                        and isinstance(snapshot.get("composer_text"), str) and not snapshot["composer_text"].strip()
+                        and all(snapshot.get(k) == [] for k in ("attachment_markers", "blocking_dialogs", "error_texts", "choice_prompt_labels"))
+                        and all(snapshot.get(k) is False for k in ("retry_visible", "mcp_provider_risk", "connection_interrupted_visible"))
+                        and all(snapshot.get(k) == 0 for k in ("mcp_permission_allow_count", "mcp_permission_node_count")),
+                        "The paused-handoff page is not clean and positively ready",
+                    )
+                    prior = proof["prior"]
+                    user_id, turn_id = prior.receipt.get("user_message_id"), prior.receipt.get("user_turn_id")
+                    tail = validate_native_history_tail(observed.get("history_tail"), snapshot, latest_accepted_user_id=user_id)
+                    require(tail["verified"], "The latest accepted user is not verified at the native history tail")
+                    users = [m for m in snapshot["messages"] if m.get("role") == "user"]
+                    require(users[-1].get("message_id") == user_id
+                            and (not turn_id or users[-1].get("turn_id") == turn_id)
+                            and rendered_user_text_matches(users[-1].get("text", ""), prior.rendered_prompt),
+                            "The native tail does not contain the full previous accepted request")
+                    final_target = (await session.send("Target.getTargetInfo")).get("targetInfo") or {}
+                    require(final_target.get("targetId") == target_id and final_target.get("type") == "page"
+                            and canonical_conversation(str(final_target.get("url") or "")) == canonical,
+                            "The native target changed during paused-handoff observation")
+                    return snapshot, tail, target_id
+
+                snapshot, tail, target_id = await asyncio.wait_for(observe(), timeout=remaining())
+            finally:
+                try:
+                    await asyncio.wait_for(session.detach(), timeout=0.5)
+                except Exception:
+                    pass
+            remaining()  # A late return cannot admit after the observation deadline.
+            current = self._paused_preintent_evidence(state, hop, control, ledger)
+            require(current is not None and all(current[k] == proof[k] for k in (
+                        "signature", "manifest_sha256", "ledger_sha256", "parent_report_sha256"))
+                    and self._gate_c_endpoint_evidence(endpoint) == (cdp_url, physical_id)
+                    and writer.get_binding(binding_id) == binding
+                    and not page.is_closed() and canonical_conversation(str(page.url)) == canonical,
+                    "Paused-handoff authority or provenance changed during observation")
+            writer.validate_paused_preintent_writer(
+                binding_id, {**owner_observed, "conversation_url": snapshot["url"]},
+                task_id=state["task_id"], role_key=role, request_id=hop["request_id"],
+                expected_context=owner_context,
+            )
+            remaining()  # Synchronous provenance/owner reads also consume the budget.
+        except ProviderChallengeError:
+            raise
+        except Exception as exc:
+            if is_cdp_disconnect(exc):
+                raise
+            self._require_resume_recovery(
+                state, control, action="observe_paused_preintent", reason_code="CONVERSATION_IDENTITY_MISMATCH",
+                reason=sanitize_exception(exc),
+                next_safe_action="Reconcile the exact existing role page and accepted history; do not replay this request.",
+            )
+            return True
+        hop["conversation_url"] = snapshot["url"]
+        state.update(status="RUNNING", active_action="send", kanban_column=_column_for(role),
+                     block_code=None, block_reason=None, block_retryable=False)
+        self._finish_resume_control(
+            state, control, outcome="continued", action="observe_paused_preintent", reason_code=None,
+            reason="The applied operator Pause, unchanged writer and exact idle accepted tail prove this same handoff has no Send intent.",
+            postcondition="paused_preintent_verified",
+        )
+        control["result"]["paused_preintent_proof"] = {
+            "pause_control_id": proof["pause_id"], "previous_request_id": proof["prior"].request_id,
+            "target_id": target_id, "physical_browser_id": physical_id,
+            "history_tail_sha256": tail["evidence_sha256"],
+        }
+        return True
+
     async def _recover_resume_sending(
         self,
         state: dict[str, Any],
@@ -12520,6 +12844,8 @@ class CDPAWorker:
         record = ledger.get(str(hop.get("request_id") or "")) if ledger_exists else None
         if record is None:
             if await self._recover_preintent_writer_mismatch(state, hop, control, actions, ledger):
+                return
+            if await self._recover_paused_preintent(state, hop, control, actions, ledger):
                 return
             await self._recover_pristine_preboundary_sending(
                 state, hop, control, actions, allow_missing_ledger=True
@@ -17421,6 +17747,48 @@ class CDPAWorker:
         now = time.monotonic()
         live = set()
         known_urls = None
+
+        def matches_saved_conversation(binding: Mapping[str, Any], url: str) -> bool:
+            if self.registry is None:
+                return True
+            owner = self.registry.tasks_by_id.get(str(binding.get("taskId") or ""))
+            if not isinstance(owner, Mapping) or owner.get("conversation_mode") == "temporary":
+                return True
+            identities = []
+            for logical, record in (owner.get("roles") or {}).items():
+                if endpoint_id is not None and str(record.get("browser_endpoint_id") or "") != endpoint_id:
+                    continue
+                if binding.get("history_only") and not binding.get("role"):
+                    if str(record.get("page_url") or "") != binding.get("history_url"):
+                        continue
+                elif (
+                    str(record.get("page_id") or "") != str(binding.get("pageId") or "")
+                    or (record.get("physical_role") and record.get("physical_role") != binding.get("role"))
+                ):
+                    continue
+                active = next(
+                    (hop for hop in owner.get("hops") or ()
+                     if isinstance(hop, Mapping) and hop.get("hop_id") == owner.get("active_hop_id")
+                     and str(hop.get("target_role") or "").upper() == str(logical).upper()),
+                    {},
+                )
+                identity = next(
+                    (value for candidate in (active.get("conversation_url"), record.get("page_url"))
+                     if (value := _recoverable_conversation_identity(candidate)) is not None),
+                    None,
+                )
+                if identity is not None:
+                    identities.append(identity)
+            if not identities:
+                # Legacy/provisional policy is unchanged. Cached URL fallback still
+                # needs its exact registry URL to remain a valid history surface.
+                return not bool(binding.get("history_only") and not binding.get("role"))
+            return len(set(identities)) == 1 and _recoverable_conversation_identity(url) == identities[0]
+
+        def forget_page(key: int) -> None:
+            for mapping in (self._ambient_controller_states, self._ambient_binding_cache, self._ambient_next_probe_at):
+                mapping.pop(key, None)
+
         for page in tuple(browser_context.pages):
             if page.is_closed():
                 continue
@@ -17447,7 +17815,7 @@ class CDPAWorker:
                                 url = str(record.get("page_url") or "")
                                 if url:
                                     known_urls[url] = {"team": task.get("team"), "taskId": task.get("task_id"),
-                                                       "history_only": True}
+                                                       "history_only": True, "history_url": url}
                     binding = known_urls.get(str(page.url))
                 self._ambient_binding_cache[key] = dict(binding) if isinstance(binding, Mapping) else None
             binding = self._ambient_binding_cache.get(key)
@@ -17485,12 +17853,18 @@ class CDPAWorker:
                         break
                 if retired:
                     continue  # Never approve delayed tools on an execution superseded by recovery.
+            if not matches_saved_conversation(binding, str(page.url)):
+                forget_page(key)
+                continue
             client = ChatGPTPage(page, timeout_ms=min(15_000, round(self.config.workspace_timeout_seconds * 1000)))
             if binding.get("pageId") and binding.get("role"):
                 client.binding = PageBinding(str(binding["pageId"]), str(binding["role"]))
             try:
                 await client.install_page_observer()
                 if urlparse(str(page.url)).hostname not in {"chatgpt.com", "www.chatgpt.com"}:
+                    continue
+                if not matches_saved_conversation(binding, str(page.url)):
+                    forget_page(key)
                     continue
                 if self._ambient_page_has_active_controller(binding, endpoint_id=endpoint_id):
                     continue
