@@ -162,6 +162,24 @@ A timeout on an unrelated page is not Send ambiguity.
 
 If an accepted Send is actually ambiguous, recovery must reconcile durable/backend evidence rather than replay the prompt.
 
+## Accepted-turn observation at a deadline
+
+For a persistent team using file reports, an ordinary accepted turn that reaches
+its response deadline while the current snapshot appears idle gets one additional
+complete snapshot of its owned page in that controller step. CDPA makes a single
+controller decision from the fresh observation and keeps the accepted receipt.
+
+When the fresh page exposes neither the accepted user nor an assistant verified
+by the existing binding rules, a missing terminal result is classified as
+`accepted_report_latest_turn_unverified`. The task stays held for its exact report
+or verified conversation recovery. This distinguishes missing observation coverage
+from an observed accepted turn that actually has no terminal result.
+
+The extra observation does not navigate, refresh, Retry or Send. Existing active
+response, stability, ownership, authentication, permission and report checks remain
+authoritative. Resume, Temporary conversations, inline reports and repair turns
+keep their existing policies.
+
 ## Context
 
 New workflow tasks and newly allocated workflow roles use Fresh context.

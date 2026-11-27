@@ -14,7 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 from ..cdpa_independent import is_independent_task
 from ..cdpa_prompts import READ_ONLY_ROUTE_REPAIR_PREFIXES
 from ..cdpa_response import begin_refresh, finish_refresh, parse_time
-from ..chatgpt_models import current_repair_receipt
+from ..chatgpt_models import (
+    bound_assistant_for_receipt, current_repair_receipt, receipt_user_message_seen,
+)
 from . import allow, response, timeout
 from .model import Action, Context, Decision, Policy
 from .signals import RoleSignals, SignalIdentity, record_cycle, record_signal_error
@@ -409,7 +411,7 @@ class RoleController:
         from ..chatgpt import MessageSnapshot, RateLimitBlockedError, SendReceipt
         from ..cdpa_routes import RouteContractError
         from ..cdpa_runtime_registry import REPORT_RECOVERABLE_BLOCK_CODES, REPORT_RECHECK_PENDING_MESSAGE
-        from ..cdpa_worker import _is_read_only_route_repair
+        from ..cdpa_worker import _is_read_only_route_repair, _report_mode
 
         client = acquired.client
         wait = hop.setdefault("wait", {})
@@ -436,6 +438,36 @@ class RoleController:
                 snapshot = await client.wait_snapshot(receipt, probe_wait_ms=wait_ms, **kwargs)
             else:
                 snapshot = await client.assert_ownership()
+        # A cached or virtualized older turn cannot prove that this accepted
+        # request produced no terminal result. Recheck the owned page once at
+        # the deadline, before decide mutates observation/stability state.
+        terminal_recheck = False
+        terminal_boundary_observed = True
+        progress_at = parse_time(wait.get("controller_progress_at")) or parse_time(wait.get("started_at"))
+        if (
+            phase == "waiting" and receipt is not None and response.accepted_turn_key(receipt)
+            and expects_report_result and not recover_missing_terminal
+            and state.get("conversation_mode") != "temporary"
+            and str(state.get("workflow_mode") or "team").strip().lower() == "team"
+            and not is_independent_task(state)
+            and hop.get("kind") not in {"route_repair", "report_repair"}
+            and progress_at is not None
+            and (datetime.now(timezone.utc) - progress_at).total_seconds() >= self.policy.timeout_seconds
+            and not RoleSignals.from_sources(snapshot).transport_active
+            and _report_mode(state) == "file"
+        ):
+            snapshot = await client.wait_snapshot(receipt, force_full=True, probe_wait_ms=0)
+            terminal_recheck = True
+            messages = tuple(getattr(snapshot, "messages", ()) or ())
+            observed_assistant, binding_error = bound_assistant_for_receipt(
+                messages, receipt,
+                assistant_message_id=wait.get("bound_assistant_message_id"),
+                assistant_turn_id=wait.get("bound_assistant_turn_id"),
+                allow_user_steering=True,
+            )
+            terminal_boundary_observed = receipt_user_message_seen(messages, receipt) or (
+                observed_assistant is not None and binding_error is None
+            )
         read = getattr(client, "page_observation", None)
         evidence = read() if callable(read) else {}
         signals = RoleSignals.from_sources(
@@ -475,6 +507,12 @@ class RoleController:
                 else None
             ),
         )
+        if (
+            terminal_recheck and not terminal_boundary_observed
+            and decision.reason == "response_terminal_missing"
+        ):
+            decision = Decision(Action.BLOCK, "accepted_report_latest_turn_unverified")
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
         if persistent_report_resume:
             if worker._poll_running_report_result(state, hop, force=True):
                 return Decision(Action.ACCEPT, "verified_report_result")
@@ -625,11 +663,13 @@ class RoleController:
             return decision
         if decision.action is Action.BLOCK:
             if expects_report_result and decision.reason in REPORT_RECOVERABLE_BLOCK_CODES:
-                worker._block(
-                    state,
-                    REPORT_RECHECK_PENDING_MESSAGE,
-                    code=decision.reason,
-                )
+                message = REPORT_RECHECK_PENDING_MESSAGE
+                if terminal_recheck and decision.reason == "accepted_report_latest_turn_unverified":
+                    message = (
+                        "The current page did not expose the accepted turn or a verifiable bound assistant. "
+                        "CDPA will recheck its exact report. Inspect the saved conversation before Resume; do not resend."
+                    )
+                worker._block(state, message, code=decision.reason)
             elif decision.reason == "empty_terminal_response":
                 worker._block(
                     state,
