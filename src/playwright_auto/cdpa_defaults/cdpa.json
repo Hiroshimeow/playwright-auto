@@ -48,6 +48,12 @@
     "activation_enabled": false,
     "idle_close_seconds": 60
   },
+  "retrospective": {
+    "enabled": false,
+    "feedback_report_path": ".plan/cdpa-improvement-feedback.md",
+    "evolution_enabled": false,
+    "evolution_interval_minutes": 180
+  },
   "cleanup": {
     "terminal_idle_seconds": 300
   },

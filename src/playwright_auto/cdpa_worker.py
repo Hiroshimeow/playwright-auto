@@ -73,6 +73,16 @@ from .cdpa_independent import (
     refresh_recovery_warmup_on_enable,
     validate_trigger_settings,
 )
+from .cdpa_retrospective import (
+    RETROSPECTIVE_CANDIDATE_STABLE_SECONDS,
+    RETROSPECTIVE_TIMEOUT_SECONDS,
+    build_retrospective_prompt,
+    initial_retrospective_state,
+    is_retrospective_eligible,
+    maybe_schedule_periodic_self_evolution,
+    record_retrospective_feedback,
+    retrospective_in_progress,
+)
 from .cdpa_projection import (
     build_dashboard_actions,
     build_task_projection,
@@ -182,6 +192,7 @@ from .chatgpt import (
 )
 from .chatgpt_errors import ModelVerificationError, ProviderChallengeError
 from .chatgpt_models import ChatGPTState, bound_assistant_for_receipt
+from .role_runtime.response import current_assistant
 from .role_runtime.signals import RoleSignals
 from .chatgpt_graph import (
     BackendAuthError,
@@ -911,7 +922,12 @@ class CDPAWorker:
     def _execution_page_observed(self, state: Mapping[str, Any], endpoint_id: str | None) -> bool:
         if endpoint_id is None or not isinstance(self._browser_projection, Mapping):
             return True
-        role = str(state.get("active_role") or "").upper()
+        role = (
+            "PLAN"
+            if str(state.get("status") or "").upper() in TERMINAL
+            and retrospective_in_progress(state)
+            else str(state.get("active_role") or "").upper()
+        )
         record = (state.get("roles") or {}).get(role) if role else None
         page_id = str(record.get("page_id") or "").strip() if isinstance(record, Mapping) else ""
         if not page_id:
@@ -1142,6 +1158,12 @@ class CDPAWorker:
     def _prepare_execution_endpoint(
         self, state: dict[str, Any], endpoint_id: str
     ) -> bool:
+        if str(state.get("status") or "").upper() in TERMINAL:
+            if retrospective_in_progress(state):
+                expected = self._execution_endpoint_id(state, "PLAN") or self.store.endpoint_id_for(state)
+                return endpoint_id == expected
+            home = str(state.get("browser_endpoint_id") or "").strip() or self.store.endpoint_id_for(state)
+            return endpoint_id == home
         if not is_independent_task(state):
             if state.get("endpoint_pinned", True) is True:
                 home = str(state.get("browser_endpoint_id") or "").strip() or self.store.endpoint_id_for(state)
@@ -10621,6 +10643,16 @@ class CDPAWorker:
             state["active_role"] = None
             state["active_hop_id"] = None
             state["active_action"] = "done"
+            if (
+                self.config.retrospective_enabled
+                and is_retrospective_eligible(state)
+                and not isinstance(state.get("retrospective"), Mapping)
+            ):
+                state["retrospective"] = initial_retrospective_state(
+                    state,
+                    feedback_report_path=self.config.retrospective_feedback_path,
+                    now=state["completed_at"],
+                )
             return
         if decision.route == "PAUSE":
             state["status"] = "PAUSED"
@@ -14369,6 +14401,7 @@ class CDPAWorker:
                 if (
                     endpoint_id is not None
                     and not is_independent_task(state)
+                    and state.get("status") not in TERMINAL
                     and state.get("endpoint_pinned") is False
                 ):
                     # The scheduler's lease is not durable. Persist first
@@ -14410,6 +14443,8 @@ class CDPAWorker:
                         json.dumps(state, ensure_ascii=False, default=str)
                     )
                 if endpoint_id is not None and not self._prepare_execution_endpoint(state, endpoint_id):
+                    if state.get("status") in TERMINAL:
+                        return state
                     if not self._prepare_cross_endpoint_recovery(
                         state,
                         endpoint_id,
@@ -14543,6 +14578,13 @@ class CDPAWorker:
                         str(state.get("team") or ""),
                         exclude_task_id=str(state.get("task_id") or ""),
                     )
+                    if retrospective_in_progress(state):
+                        return await self._advance_post_done_retrospective(
+                            state,
+                            path,
+                            actions,
+                            queued_team_work=queued_team_work,
+                        )
                     if (
                         not state.get("cleanup", {}).get("cleared_at")
                         and self._cleanup_retry_due(state.get("cleanup", {}))
@@ -15141,6 +15183,204 @@ class CDPAWorker:
             existing_keys.add(agent_key)
             seeded = True
         return seeded
+
+    def _update_retrospective_state(
+        self,
+        path: Path,
+        mutate: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        def apply(current: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(current.get("retrospective"), dict):
+                mutate(current)
+            return current
+
+        saved = self.store.update(path, apply)
+        self._remember_manifest(path, saved)
+        return saved
+
+    async def _advance_post_done_retrospective(
+        self,
+        state: dict[str, Any],
+        path: Path,
+        actions: CDPATabActions,
+        *,
+        queued_team_work: bool,
+    ) -> dict[str, Any]:
+        def finish_retro(
+            final_status: str,
+            *,
+            outcome: str | None = None,
+            report_path: Path | None = None,
+            error: str | None = None,
+        ) -> dict[str, Any]:
+            now = utc_now()
+
+            def apply(current: dict[str, Any]) -> None:
+                retro = current["retrospective"]
+                retro["status"] = final_status
+                retro["completed_at"] = now
+                if outcome is not None:
+                    retro["outcome"] = outcome
+                if report_path is not None:
+                    retro["report_path"] = str(report_path)
+                retro["error"] = error
+                current["last_role_activity_at"] = now
+
+            return self._update_retrospective_state(path, apply)
+
+        if queued_team_work:
+            return finish_retro("skipped", error="skipped due to queued same-team work")
+
+        retro = dict(state.get("retrospective") or {})
+        retro_status = str(retro.get("status") or "").lower()
+        if retro_status not in {"pending", "waiting"}:
+            return state
+
+        started_anchor = parse_time(retro.get("sent_at") or retro.get("created_at"))
+        if (
+            started_anchor is not None
+            and (datetime.now(timezone.utc) - started_anchor).total_seconds()
+            >= RETROSPECTIVE_TIMEOUT_SECONDS
+        ):
+            return finish_retro("failed", error="retrospective timeout exceeded")
+
+        try:
+            acquired = await actions.locate_owned(state, "PLAN")
+            if (
+                acquired is None
+                and state.get("conversation_mode") != "temporary"
+                and (state.get("roles") or {}).get("PLAN", {}).get("page_url")
+            ):
+                try:
+                    acquired = await actions.reopen(state, "PLAN", foreground=False)
+                except Exception:
+                    acquired = None
+            if acquired is None:
+                return finish_retro("skipped", error="PLAN tab unavailable after DONE")
+
+            snapshot = await acquired.client.assert_ownership()
+            if retro_status == "pending":
+                if snapshot.stop_visible:
+                    return state
+                if snapshot.manual_input_pending or snapshot.composer_text.strip() or snapshot.attachment_markers:
+                    return finish_retro("skipped", error="manual composer input preserved")
+
+                prompt = build_retrospective_prompt(state)
+                block = DurableSendBlock(
+                    prompt,
+                    ledger_path=str(retro["ledger_path"]),
+                    source_context={
+                        "task_id": state["task_id"],
+                        "team": state["team"],
+                        "kind": "post_done_retrospective",
+                        "manifest": state["manifest_path"],
+                    },
+                    request_id=str(retro["request_id"]),
+                    render_request_marker=False,
+                    wait_for_response=False,
+                    require_existing_conversation_baseline=True,
+                    response_timeout_ms=None,
+                    max_attempts=1,
+                    recovery_reload=False,
+                    preserve_manual_input=True,
+                )
+                output = await self._run_automated_send(
+                    lambda: block.run(WorkflowContext(acquired.client))
+                )
+                if isinstance(output.get("response"), Mapping) and str(output["response"].get("text") or "").strip():
+                    response_text = str(output["response"]["text"])
+                    now = utc_now()
+                    report_path, outcome = record_retrospective_feedback(
+                        state,
+                        response_text=response_text,
+                        plans_root=self.config.plans_root,
+                        central_report_path=self.config.retrospective_feedback_path,
+                        now=now,
+                    )
+                    return finish_retro("completed", outcome=outcome, report_path=report_path)
+
+                sent_now = utc_now()
+
+                def mark_waiting(current: dict[str, Any]) -> None:
+                    r = current["retrospective"]
+                    r["status"] = "waiting"
+                    r["sent_at"] = sent_now
+                    r["receipt"] = output.get("receipt")
+                    current["last_role_activity_at"] = sent_now
+
+                return self._update_retrospective_state(path, mark_waiting)
+
+            raw_receipt = retro.get("receipt")
+            if not isinstance(raw_receipt, Mapping):
+                return finish_retro("failed", error="missing retrospective receipt")
+            receipt = SendReceipt.from_dict(raw_receipt)
+            if not receipt.user_message_id and not receipt.user_turn_id:
+                assistant = current_assistant(snapshot.messages, receipt.baseline)
+            else:
+                assistant, _err = bound_assistant_for_receipt(snapshot.messages, receipt)
+            reply_text = str(getattr(assistant, "text", "") or "").strip() if assistant is not None else ""
+            if snapshot.stop_visible or not reply_text:
+                if retro.get("candidate_since"):
+                    def clear_candidate(current: dict[str, Any]) -> None:
+                        current["retrospective"]["candidate_fingerprint"] = ""
+                        current["retrospective"]["candidate_since"] = None
+
+                    return self._update_retrospective_state(path, clear_candidate)
+                return state
+
+            fingerprint = hashlib.sha256(reply_text.encode("utf-8")).hexdigest()
+            candidate_since = parse_time(retro.get("candidate_since"))
+            if retro.get("candidate_fingerprint") != fingerprint or candidate_since is None:
+                now = utc_now()
+
+                def record_candidate(current: dict[str, Any]) -> None:
+                    current["retrospective"]["candidate_fingerprint"] = fingerprint
+                    current["retrospective"]["candidate_since"] = now
+
+                return self._update_retrospective_state(path, record_candidate)
+
+            if (
+                datetime.now(timezone.utc) - candidate_since
+            ).total_seconds() < RETROSPECTIVE_CANDIDATE_STABLE_SECONDS:
+                return state
+
+            now = utc_now()
+            report_path, outcome = record_retrospective_feedback(
+                state,
+                response_text=reply_text,
+                plans_root=self.config.plans_root,
+                central_report_path=self.config.retrospective_feedback_path,
+                now=now,
+            )
+            try:
+                RequestLedger(str(retro["ledger_path"])).update(
+                    str(retro["request_id"]),
+                    status=RequestStatus.COMPLETED,
+                    response=assistant.to_dict(),
+                    error=None,
+                )
+            except Exception:
+                pass
+            return finish_retro("completed", outcome=outcome, report_path=report_path)
+        except Exception as exc:
+            if is_cdp_disconnect(exc):
+                raise
+            return finish_retro("failed", error=sanitize_exception(exc))
+
+    def _maybe_activate_periodic_evolution(self, *, has_connected_browser: bool) -> set[str]:
+        if not has_connected_browser or not self.config.evolution_enabled or self.registry is None:
+            return set()
+        created = maybe_schedule_periodic_self_evolution(
+            config=self.config,
+            store=self.store,
+            existing_tasks=self.registry.tasks_by_id.values(),
+        )
+        if created is None:
+            return set()
+        self._remember_manifest(Path(str(created["manifest_path"])), created)
+        affected = set(self.registry.update_task(created, now=time.time()))
+        self._publish_affected(affected)
+        return affected
 
     def _activate_independent_agents(self) -> set[str]:
         if not self.config.independent_activation_enabled:
@@ -18177,6 +18417,11 @@ class CDPAWorker:
                     await self._publish_browser_inventory(browser_context)
                 await self._refresh_rate_limit_cooldown(browser_context)
             self._activate_independent_agents()
+            self._maybe_activate_periodic_evolution(
+                has_connected_browser=(
+                    bool(contexts) if endpoint_pool is not None else browser_context is not None
+                )
+            )
             if endpoint_pool is not None:
                 for current_endpoint_id, context in list(contexts.items()):
                     try:
@@ -18264,8 +18509,20 @@ class CDPAWorker:
                             else None
                         )
                         workflow_required_endpoint = (
-                            (str(state.get("browser_endpoint_id") or "").strip() or None)
-                            if independent is None and state.get("endpoint_pinned", True) is True
+                            (
+                                self._execution_endpoint_id(state, "PLAN")
+                                if str(state.get("status") or "").upper() in TERMINAL
+                                and retrospective_in_progress(state)
+                                else str(state.get("browser_endpoint_id") or "").strip() or None
+                            )
+                            if independent is None
+                            and (
+                                state.get("endpoint_pinned", True) is True
+                                or (
+                                    str(state.get("status") or "").upper() in TERMINAL
+                                    and retrospective_in_progress(state)
+                                )
+                            )
                             else None
                         )
                         required_endpoint = (
@@ -18273,7 +18530,12 @@ class CDPAWorker:
                             or pinned_endpoint
                             or workflow_required_endpoint
                         )
-                        previous_endpoint = self._execution_endpoint_id(state)
+                        previous_endpoint = (
+                            self._execution_endpoint_id(state, "PLAN")
+                            if str(state.get("status") or "").upper() in TERMINAL
+                            and retrospective_in_progress(state)
+                            else self._execution_endpoint_id(state)
+                        )
                         current_hop = next((item for item in state.get("hops", []) if item.get("hop_id") == state.get("active_hop_id")), {})
                         crossed = current_hop.get("state") in {"sent", "waiting", "responded"} or (
                             current_hop.get("state") == "sending"
@@ -18534,8 +18796,11 @@ class CDPAWorker:
                                 affected.update(
                                     self.registry.update_task(merged, now=time.time())
                                 )
-                            elif next_recovering_resume_control(merged) is not None:
-                                # A read-only Resume observation can leave the manifest unchanged.
+                            elif (
+                                next_recovering_resume_control(merged) is not None
+                                or retrospective_in_progress(merged)
+                            ):
+                                # A read-only Resume or waiting retrospective observation can leave the manifest unchanged.
                                 self.registry.reschedule_task(task_id, now=time.time())
                         else:
                             affected.add(task_id)
@@ -18560,6 +18825,11 @@ class CDPAWorker:
                 raise disconnect
             self._publish_affected(affected)
             self._activate_independent_agents()
+            self._maybe_activate_periodic_evolution(
+                has_connected_browser=(
+                    bool(contexts) if endpoint_pool is not None else browser_context is not None
+                )
+            )
             if endpoint_pool is not None:
                 if publish_browser:
                     await self._publish_browser_pool_inventory(

@@ -253,6 +253,12 @@ def cleanup_eligible(
 ) -> bool:
     if queued_team_work:
         return False
+    retro = manifest.get("retrospective")
+    if isinstance(retro, Mapping) and str(retro.get("status") or "").lower() in {
+        "pending",
+        "waiting",
+    }:
+        return False
     if str(manifest.get("status") or "").upper() not in TERMINAL_STATUSES:
         return False
     if manifest.get("active_role"):

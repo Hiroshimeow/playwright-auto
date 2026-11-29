@@ -783,6 +783,12 @@ class TaskStore(IndependentAgentStoreMixin):
             effective_goal is not None or goal_revisions is not None
         ):
             return "independent task must not contain workflow goal revisions"
+        if (
+            "retrospective" in state
+            and state["retrospective"] is not None
+            and not isinstance(state["retrospective"], Mapping)
+        ):
+            return "retrospective must be an object"
         try:
             report_mode_from_options(state["options"])
             dependencies = normalize_dependency_ids(state.get("depends_on_task_ids"))
@@ -2867,6 +2873,7 @@ class TaskStore(IndependentAgentStoreMixin):
         parent_task_id: str | None = None,
         conversation_url: str | None = None,
         initial_role: str | None = None,
+        retrospective_opt_out: bool = False,
     ) -> dict[str, Any]:
         endpoint = self.endpoints.resolve(browser_endpoint_id)
         required_endpoint = (
@@ -3069,6 +3076,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 "new_roles": list(normalized_new),
                 "new_all": bool(new_all),
                 "report_mode": normalized_report_mode,
+                **({"retrospective_opt_out": True} if retrospective_opt_out else {}),
             },
             "depends_on_task_ids": list(normalized_dependencies),
             "replaces_task_id": normalized_replaces,
@@ -3252,6 +3260,7 @@ class TaskStore(IndependentAgentStoreMixin):
         conversation_url: str | None = None,
         start_role: str | None = None,
         external_command_id: str | None = None,
+        retrospective_opt_out: bool = False,
     ) -> dict[str, Any]:
         if type(temporary) is not bool:
             raise ValueError("temporary must be a boolean")
@@ -3659,6 +3668,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 goal=normalized_goal,
                 parent_task_id=normalized_parent,
                 conversation_url=normalized_conversation_url,
+                retrospective_opt_out=bool(retrospective_opt_out),
             )
             state["endpoint_pinned"] = bool(
                 normalized_workflow_mode == "solo"

@@ -254,6 +254,12 @@ class CDPARuntimeRegistry:
             return now + MINIMUM_DEADLINE_SECONDS
         status = str(state.get("status") or "INBOX").upper()
         if status in TERMINAL:
+            retro = state.get("retrospective")
+            if isinstance(retro, Mapping) and str(retro.get("status") or "").lower() in {
+                "pending",
+                "waiting",
+            }:
+                return now + MINIMUM_DEADLINE_SECONDS
             if cleanup_state in {"CLEARED", "STOP_RELEASED"}:
                 return report_due
             base = _timestamp(

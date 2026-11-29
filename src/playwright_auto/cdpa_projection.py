@@ -1985,6 +1985,11 @@ def build_task_projection(
             else {}
         ),
         "cleanup": _public_value(dict(raw.get("cleanup") or {})),
+        **(
+            {"retrospective": _public_value(dict(raw["retrospective"]))}
+            if isinstance(raw.get("retrospective"), Mapping)
+            else {}
+        ),
         "worktree_archive": _public_value(
             {
                 key: raw["worktree_archive"].get(key)

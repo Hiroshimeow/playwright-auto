@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from .cdpa_retrospective import (
+    DEFAULT_EVOLUTION_INTERVAL_MINUTES,
+    DEFAULT_FEEDBACK_REPORT_REL,
+)
 from .connection import normalize_cdp_endpoint
 from .cdpa_endpoints import endpoint_config_seeds
 
@@ -153,6 +157,11 @@ class CDPAConfig:
     delay_maximum_seconds: float
     delay_multipliers: Mapping[str, float]
     browser_endpoints: tuple[Mapping[str, Any], ...] = ()
+    retrospective_enabled: bool = False
+    retrospective_feedback_path: Path = Path(DEFAULT_FEEDBACK_REPORT_REL)
+    evolution_enabled: bool = False
+    evolution_interval_minutes: float = DEFAULT_EVOLUTION_INTERVAL_MINUTES
+    evolution_browser_endpoint_id: str | None = None
 
 
 def load_cdpa_config(
@@ -218,6 +227,7 @@ def load_cdpa_config(
     independent_agents = _mapping(
         root_value.get("independent_agents", {}), "independent_agents"
     )
+    retrospective = _mapping(root_value.get("retrospective", {}), "retrospective")
     worker = _mapping(root_value.get("worker"), "worker")
     delays = _mapping(root_value.get("delays"), "delays")
     multipliers = _mapping(delays.get("multipliers", {}), "delays.multipliers")
@@ -282,6 +292,26 @@ def load_cdpa_config(
         raise CDPAConfigError("repositories.allowed_roots must be a non-empty array")
     repository_allowed_roots = tuple(
         _resolve(root, value, "repositories.allowed_roots") for value in allowed_raw
+    )
+
+    retrospective_enabled = bool(retrospective.get("enabled", False))
+    retrospective_feedback_path = _resolve(
+        root,
+        retrospective.get("feedback_report_path", DEFAULT_FEEDBACK_REPORT_REL),
+        "retrospective.feedback_report_path",
+    )
+    evolution_enabled = bool(retrospective.get("evolution_enabled", False))
+    evolution_interval_minutes = float(
+        _positive(
+            retrospective.get("evolution_interval_minutes", DEFAULT_EVOLUTION_INTERVAL_MINUTES),
+            "retrospective.evolution_interval_minutes",
+        )
+    )
+    if not math.isfinite(evolution_interval_minutes):
+        raise CDPAConfigError("retrospective.evolution_interval_minutes must be finite")
+    raw_evo_ep = retrospective.get("evolution_browser_endpoint_id")
+    evolution_browser_endpoint_id = (
+        str(raw_evo_ep).strip() or None if raw_evo_ep is not None else None
     )
 
     return CDPAConfig(
@@ -349,4 +379,9 @@ def load_cdpa_config(
         delay_minimum_seconds=minimum,
         delay_maximum_seconds=maximum,
         delay_multipliers=delay_multipliers,
+        retrospective_enabled=retrospective_enabled,
+        retrospective_feedback_path=retrospective_feedback_path,
+        evolution_enabled=evolution_enabled,
+        evolution_interval_minutes=evolution_interval_minutes,
+        evolution_browser_endpoint_id=evolution_browser_endpoint_id,
     )
