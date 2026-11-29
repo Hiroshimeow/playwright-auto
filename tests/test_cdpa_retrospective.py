@@ -657,3 +657,74 @@ def test_pi_review_fixes_fail_closed_endpoint_finite_interval_and_structured_ded
         )
         is None
     )
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_pending_feedback_entries_keeps_inline_terminal_status_in_its_section(
+    tmp_path: Path, newline: str
+):
+    central = tmp_path / "feedback.md"
+    central.write_text(
+        newline.join(
+            [
+                "## [2026-11-29T17:00:00+00:00] Team: `done-team` (`done-id`)",
+                "- **Repository:** `repo`",
+                "- **Per-task report:** `done.md`",
+                "- **Feedback-Status:** `APPLIED` — already fixed",
+                "",
+                "old body",
+                "",
+                "---",
+                "",
+                "## [2026-11-29T18:00:00+00:00] Team: `pending-team` (`pending-id`)",
+                "- **Repository:** `repo`",
+                "- **Per-task report:** `pending.md`",
+                "- **Feedback-Status:** `PENDING`",
+                "",
+                "new body",
+                "",
+                "---",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+        newline="",
+    )
+
+    entries = pending_feedback_entries(central)
+
+    assert [(entry["team"], entry["task_id"]) for entry in entries] == [
+        ("pending-team", "pending-id")
+    ]
+
+
+def test_record_retrospective_feedback_deduplicates_inline_terminal_status(
+    tmp_path: Path,
+):
+    plans_root = tmp_path / ".plan"
+    central = plans_root / "cdpa-improvement-feedback.md"
+    central.parent.mkdir(parents=True, exist_ok=True)
+    central.write_text(
+        "## [2026-11-29T17:00:00+00:00] Team: `alpha-team` (`task-retro-terminal`)\n"
+        "- **Repository:** `repo`\n"
+        "- **Per-task report:** `old.md`\n"
+        "- **Feedback-Status:** `APPLIED` — already fixed\n\n"
+        "Status: ISSUES_FOUND\n\n---\n\n",
+        encoding="utf-8",
+    )
+    state = {
+        "task_id": "task-retro-terminal",
+        "team": "alpha-team",
+        "repository": str(tmp_path),
+    }
+
+    record_retrospective_feedback(
+        state,
+        response_text="Status: ISSUES_FOUND\n- **Component:** `CDPA`\n",
+        plans_root=plans_root,
+        central_report_path=central,
+        now="2026-11-29T19:00:00+00:00",
+    )
+
+    text = central.read_text(encoding="utf-8")
+    assert text.count("(`task-retro-terminal`)") == 1

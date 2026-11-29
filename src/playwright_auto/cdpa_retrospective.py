@@ -25,8 +25,10 @@ _STATUS_ISSUES_FOUND_RE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|`)?Status(?:\*\*|`)?\s*:\s*`?ISSUES_FOUND\b`?"
 )
 _FEEDBACK_SECTION_RE = re.compile(
-    r"(?ms)^##\s+\[[^\]]+\]\s+Team:\s*`([^`]*)`\s*\(`([^`]+)`\).*?"
-    r"-\s+\*\*Feedback-Status:\*\*\s*`([A-Z_]+)`\s*\n(.*?)(?=^##\s+\[|\Z)"
+    r"(?ms)^##\s+\[[^\]]+\]\s+Team:\s*`([^`]*)`\s*\(`([^`]+)`\)\s*\r?\n"
+    r"(?:(?!^##\s+\[).)*?"
+    r"^-\s+\*\*Feedback-Status:\*\*\s*`([A-Z_]+)`[^\r\n]*\r?\n"
+    r"(.*?)(?=^##\s+\[|\Z)"
 )
 
 
