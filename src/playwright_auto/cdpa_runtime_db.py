@@ -764,6 +764,16 @@ class RuntimeDB:
             ).fetchone()
         return self._command_row(row) if row is not None else None
 
+    def get_create_command_for_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM command_queue "
+                "WHERE task_id=? AND kind='create_task' "
+                "ORDER BY created_at DESC, command_id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return self._command_row(row) if row is not None else None
+
     def requeue_running_commands(self) -> int:
         with self.connection() as connection:
             cursor = connection.execute(

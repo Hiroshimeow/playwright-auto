@@ -2074,7 +2074,26 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             task_id = validate_task_id(parts[2])
             version = db.get_task_version(task_id)
             if version is None:
-                raise APIError(404, "task_not_found", "task does not exist")
+                create_command = db.get_create_command_for_task(task_id)
+                if create_command is None or create_command["status"] == "failed":
+                    raise APIError(404, "task_not_found", "task does not exist")
+                if create_command["status"] == "applied":
+                    raise APIError(
+                        503,
+                        "task_projection_unavailable",
+                        "task create is applied but its projection is unavailable",
+                    )
+                self._json(
+                    202,
+                    {
+                        "task_id": task_id,
+                        "status": "MATERIALIZING",
+                        "command_id": create_command["command_id"],
+                        "command_status": create_command["status"],
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
             etag = f'"task-{task_id}-{version}"'
             if self.headers.get("If-None-Match") == etag:
                 self._send(304, headers={"ETag": etag})
