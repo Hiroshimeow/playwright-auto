@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -15,9 +16,19 @@ from .chatgpt import (
     MessageBaseline,
     PageBinding,
     SendReceipt,
+    attachment_names_match,
+    exact_prompt_seen,
+    unique_new_user_message,
     validate_page_role,
+    visible_text_matches,
 )
-from .file_lock import exclusive_file_lock, fsync_parent_directory
+from .file_lock import (
+    atomic_replace,
+    exclusive_file_lock,
+    fsync_parent_directory,
+    read_shared_bytes,
+    read_shared_text,
+)
 from .upload import FileIdentity
 
 
@@ -188,6 +199,7 @@ class DurableRequestRecord:
     status: RequestStatus
     created_at: float
     updated_at: float
+    accepted_at: float | None = None
     attempts: int = 0
     source_context: Any = None
     role_prompt_hash: str = ""
@@ -197,8 +209,26 @@ class DurableRequestRecord:
     session_id_before: str | None = None
     receipt: dict[str, Any] | None = None
     upload_receipt: dict[str, Any] | None = None
+    approval: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
     error: str | None = None
+
+    def pristine_before_dispatch(self) -> bool:
+        """True only if the durable request cannot have crossed a Send boundary.
+
+        Never infer an unattempted Send from a visible composer or missing DOM
+        receipt. Only durable NEW/PROMPT_SET with zero attempts and no page,
+        upload, or acceptance evidence may be placed before first execution.
+        """
+        return (
+            self.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
+            and self.attempts == 0
+            and all(value is None for value in (
+                self.binding, self.baseline, self.receipt, self.accepted_at,
+                self.upload_receipt, self.approval, self.response,
+                self.session_id_before, self.error,
+            ))
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +241,7 @@ class DurableRequestRecord:
             "status": self.status.value,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "accepted_at": self.accepted_at,
             "attempts": self.attempts,
             "source_context": self.source_context,
             "role_prompt_hash": self.role_prompt_hash,
@@ -220,6 +251,7 @@ class DurableRequestRecord:
             "session_id_before": self.session_id_before,
             "receipt": self.receipt,
             "upload_receipt": self.upload_receipt,
+            "approval": self.approval,
             "response": self.response,
             "error": self.error,
         }
@@ -236,6 +268,11 @@ class DurableRequestRecord:
             status=RequestStatus(str(value["status"])),
             created_at=float(value["created_at"]),
             updated_at=float(value["updated_at"]),
+            accepted_at=(
+                float(value["accepted_at"])
+                if value.get("accepted_at") is not None
+                else None
+            ),
             attempts=int(value.get("attempts") or 0),
             source_context=value.get("source_context"),
             role_prompt_hash=str(value.get("role_prompt_hash") or ""),
@@ -257,15 +294,19 @@ class DurableRequestRecord:
                 if value.get("session_id_before") is not None
                 else None
             ),
-            receipt=(dict(value["receipt"]) if value.get("receipt") else None),
+            receipt=(dict(value["receipt"]) if value.get("receipt") is not None else None),
             upload_receipt=(
                 dict(value["upload_receipt"])
                 if value.get("upload_receipt")
                 else None
             ),
+            approval=(dict(value["approval"]) if value.get("approval") else None),
             response=(dict(value["response"]) if value.get("response") else None),
             error=(str(value["error"]) if value.get("error") else None),
         )
+
+
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 
 class RequestLedger:
@@ -280,7 +321,7 @@ class RequestLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with exclusive_file_lock(self.lock_path):
             if self.path.exists():
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                raw = json.loads(read_shared_text(self.path, encoding="utf-8"))
             else:
                 raw = {"version": self.VERSION, "records": {}}
             if raw.get("version") != self.VERSION:
@@ -294,7 +335,17 @@ class RequestLedger:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            for attempt in range(6):
+                try:
+                    atomic_replace(temporary, self.path)
+                    break
+                except OSError as exc:
+                    if os.name != "nt" or (
+                        not isinstance(exc, PermissionError)
+                        and getattr(exc, "winerror", None) != 5
+                    ) or attempt == 5:
+                        raise
+                    time.sleep(0.05)
             fsync_parent_directory(self.path)
 
     @contextmanager
@@ -322,6 +373,8 @@ class RequestLedger:
         source_context: Any = None,
         role_prompt_hash: str = "",
         files: Sequence[FileIdentity] = (),
+        request_id: str | None = None,
+        render_request_marker: bool = True,
     ) -> DurableRequestRecord:
         role = validate_page_role(role)
         normalized = normalize_prompt(prompt)
@@ -335,13 +388,22 @@ class RequestLedger:
             role_prompt_hash=role_prompt_hash,
             files=files,
         )
-        request_id = key[:24]
+        explicit_request_id = request_id is not None
+        request_id = str(request_id or key[:24]).strip()
+        if not _REQUEST_ID_PATTERN.fullmatch(request_id):
+            raise ValueError(
+                "request_id must match [A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+            )
         marker = request_marker(request_id)
         with self._locked() as data:
             existing = data["records"].get(request_id)
             if existing:
                 record = DurableRequestRecord.from_dict(existing)
                 if record.idempotency_key != key:
+                    if explicit_request_id:
+                        raise DurableRequestError(
+                            f"request ID {request_id!r} already belongs to another payload"
+                        )
                     raise DurableRequestError("request ID collision in durable ledger")
                 return record
             now = time.time()
@@ -350,7 +412,11 @@ class RequestLedger:
                 idempotency_key=key,
                 role=role,
                 prompt=normalized,
-                rendered_prompt=render_prompt(normalized, marker),
+                rendered_prompt=(
+                    render_prompt(normalized, marker)
+                    if render_request_marker
+                    else normalized
+                ),
                 marker=marker,
                 status=RequestStatus.NEW,
                 created_at=now,
@@ -366,6 +432,75 @@ class RequestLedger:
         with self._locked() as data:
             value = data["records"].get(request_id)
             return DurableRequestRecord.from_dict(value) if value else None
+
+    def rebind_pristine(
+        self,
+        request_id: str,
+        *,
+        role: str,
+        prompt: str,
+        source_context: Any,
+        role_prompt_hash: str = "",
+    ) -> DurableRequestRecord:
+        """Replace only the unsent payload while retaining the durable request ID."""
+        role = validate_page_role(role)
+        normalized = normalize_prompt(prompt)
+        if not normalized:
+            raise ValueError("durable prompt must not be empty")
+        source_context = canonical_json_value(source_context)
+        with self._locked() as data:
+            value = data["records"].get(request_id)
+            if not value:
+                raise KeyError(request_id)
+            current = DurableRequestRecord.from_dict(value)
+            if current.request_id != request_id or current.role != role:
+                raise DurableRequestError("pristine request identity does not match rebind")
+            if current.source_context != source_context:
+                raise DurableRequestError("pristine request source identity does not match rebind")
+            if current.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET} or current.attempts != 0:
+                raise DurableRequestError("only a pristine preboundary request may be rebound")
+            if any(
+                item is not None
+                for item in (current.binding, current.baseline, current.receipt,
+                             current.accepted_at, current.upload_receipt, current.response,
+                             current.session_id_before, current.error)
+            ):
+                raise DurableRequestError("request contains irreversible evidence")
+            key = build_idempotency_key(
+                role=role, prompt=normalized, source_context=source_context,
+                role_prompt_hash=role_prompt_hash, files=current.files,
+            )
+            marker = request_marker(request_id)
+            rendered_prompt = (
+                render_prompt(normalized, marker)
+                if current.marker in current.rendered_prompt
+                else normalized
+            )
+            rebound = replace(
+                current,
+                idempotency_key=key,
+                prompt=normalized,
+                rendered_prompt=rendered_prompt,
+                marker=marker,
+                source_context=source_context,
+                role_prompt_hash=role_prompt_hash,
+                updated_at=time.time(),
+            )
+            data["records"][request_id] = rebound.to_dict()
+            return rebound
+
+    def peek(self, request_id: str) -> DurableRequestRecord | None:
+        try:
+            raw = json.loads(read_shared_bytes(self.path))
+        except FileNotFoundError:
+            return None
+        if raw.get("version") != self.VERSION:
+            raise DurableRequestError("unsupported durable ledger version")
+        records = raw.get("records")
+        if not isinstance(records, dict):
+            raise DurableRequestError("durable ledger records must be an object")
+        value = records.get(request_id)
+        return DurableRequestRecord.from_dict(value) if value else None
 
     def update(
         self,
@@ -386,11 +521,13 @@ class RequestLedger:
                 )
             allowed_fields = {
                 "attempts",
+                "accepted_at",
                 "binding",
                 "baseline",
                 "session_id_before",
                 "receipt",
                 "upload_receipt",
+                "approval",
                 "response",
                 "error",
             }
@@ -406,17 +543,81 @@ class RequestLedger:
             data["records"][request_id] = record.to_dict()
             return record
 
+    def enrich_receipt_conversation_id(
+        self,
+        request_id: str,
+        *,
+        accepted_receipt: SendReceipt,
+        conversation_id: str,
+    ) -> DurableRequestRecord:
+        """Atomically add only a proven conversation ID to one accepted SENT receipt."""
+        if (
+            not isinstance(conversation_id, str)
+            or not conversation_id
+            or len(conversation_id) > 512
+            or any(ord(char) < 32 or ord(char) == 127 for char in conversation_id)
+        ):
+            raise DurableRequestError("conversation identity must be a bounded printable string")
+        with self._locked() as data:
+            value = data["records"].get(request_id)
+            if not value:
+                raise KeyError(request_id)
+            record = DurableRequestRecord.from_dict(value)
+            if (
+                record.status is not RequestStatus.SENT
+                or record.attempts < 1
+                or record.accepted_at is None
+                or not isinstance(record.receipt, Mapping)
+            ):
+                raise DurableRequestError(
+                    "conversation identity enrichment requires an accepted SENT request"
+                )
+            current = SendReceipt.from_dict(record.receipt)
+            accepted_base = accepted_receipt.to_dict()
+            current_base = current.to_dict()
+            accepted_base["conversation_id"] = None
+            current_base["conversation_id"] = None
+            if current_base != accepted_base:
+                raise DurableRequestError(
+                    "durable accepted receipt changed before conversation identity enrichment"
+                )
+            if current.conversation_id not in {None, conversation_id}:
+                raise DurableRequestError(
+                    "durable accepted receipt already has a different conversation identity"
+                )
+            if current.conversation_id is None:
+                enriched = replace(current, conversation_id=conversation_id)
+                record = replace(
+                    record,
+                    updated_at=time.time(),
+                    receipt=enriched.to_dict(),
+                )
+                data["records"][request_id] = record.to_dict()
+            return record
+
 
 def classify_recovery_state(
     record: DurableRequestRecord, snapshot: ChatGPTSnapshot
 ) -> DurableRecoveryState:
     if record.status is RequestStatus.COMPLETED and record.response:
         return DurableRecoveryState.COMPLETED
-    marker_in_transcript = any(
-        message.role == "user" and record.marker in message.text
-        for message in snapshot.messages
+    if record.status is RequestStatus.SENT and record.receipt:
+        return DurableRecoveryState.SENT_WAITING_RESPONSE
+    marker_is_rendered = record.marker in record.rendered_prompt
+    accepted_user = (
+        unique_new_user_message(snapshot.messages, record.baseline)
+        if record.baseline is not None
+        else None
     )
-    if marker_in_transcript:
+    prompt_in_transcript = accepted_user is not None
+    if not prompt_in_transcript and marker_is_rendered:
+        # Compatibility fallback for ledgers created before baseline/identity
+        # persistence. New sends recover from the accepted user turn identity.
+        prompt_in_transcript = any(
+            message.role == "user" and record.marker in message.text
+            for message in snapshot.messages
+        )
+    if prompt_in_transcript:
         return DurableRecoveryState.SENT_WAITING_RESPONSE
     if record.status in {RequestStatus.SENDING, RequestStatus.SENT}:
         # Once the ledger crosses the send boundary, absence of transcript
@@ -424,27 +625,49 @@ def classify_recovery_state(
         return DurableRecoveryState.SENT_MARKER_MISSING
 
     composer_text = snapshot.composer_text.strip()
-    marker_in_composer = record.marker in composer_text
-    attachment_count = len(snapshot.attachment_markers)
-    expected_files = len(record.files)
-    if marker_in_composer:
-        if expected_files == 0:
-            return DurableRecoveryState.COMPOSER_PROMPT_ONLY_PENDING
-        if attachment_count >= expected_files:
-            return DurableRecoveryState.UPLOAD_READY_NOT_SENT
-        if attachment_count > 0:
+    prompt_in_composer = (
+        record.marker in composer_text
+        if marker_is_rendered
+        else visible_text_matches(composer_text, record.rendered_prompt)
+    )
+    attachment_markers = tuple(snapshot.attachment_markers)
+    expected_markers = tuple(item.name for item in record.files)
+    if prompt_in_composer:
+        if not expected_markers:
+            return (
+                DurableRecoveryState.COMPOSER_PROMPT_AND_ATTACHMENTS_PENDING
+                if attachment_markers
+                else DurableRecoveryState.COMPOSER_PROMPT_ONLY_PENDING
+            )
+        if attachment_markers:
+            if (
+                record.status in {RequestStatus.UPLOADING, RequestStatus.UPLOAD_READY}
+                and attachment_names_match(attachment_markers, expected_markers)
+            ):
+                return DurableRecoveryState.UPLOAD_READY_NOT_SENT
             return DurableRecoveryState.COMPOSER_PROMPT_AND_ATTACHMENTS_PENDING
         return DurableRecoveryState.COMPOSER_PROMPT_MISSING_ATTACHMENTS
-    if attachment_count:
+    if attachment_markers:
         return DurableRecoveryState.COMPOSER_ATTACHMENTS_WITHOUT_MARKER
     if composer_text:
         return DurableRecoveryState.MANUAL_COMPOSER_DIRTY
     return DurableRecoveryState.RECOVERY_MARKER_NOT_FOUND
 
 
-def receipt_from_record(record: DurableRequestRecord) -> SendReceipt:
+def receipt_from_record(
+    record: DurableRequestRecord,
+    *,
+    accepted_user: Any | None = None,
+) -> SendReceipt:
     if record.receipt:
-        return SendReceipt.from_dict(record.receipt)
+        receipt = SendReceipt.from_dict(record.receipt)
+        if receipt.user_message_id or receipt.user_turn_id or accepted_user is None:
+            return receipt
+        return replace(
+            receipt,
+            user_message_id=accepted_user.message_id,
+            user_turn_id=accepted_user.turn_id,
+        )
     if not record.binding or not record.baseline:
         raise DurableRequestError(
             "cannot recover sent request without persisted binding and baseline"
@@ -457,6 +680,8 @@ def receipt_from_record(record: DurableRequestRecord) -> SendReceipt:
         binding=record.binding,
         baseline=record.baseline,
         attempts=max(1, min(record.attempts or 1, 2)),
-        accepted_via="exact_user_message",
+        accepted_via=("user_message_identity" if accepted_user is not None else "exact_user_message"),
         session_id_before=record.session_id_before,
+        user_message_id=(accepted_user.message_id if accepted_user is not None else None),
+        user_turn_id=(accepted_user.turn_id if accepted_user is not None else None),
     )

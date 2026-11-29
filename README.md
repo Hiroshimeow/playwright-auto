@@ -1,262 +1,349 @@
-# playwright-auto
+# Playwright Auto / CDPA
 
-Persistent Chromium automation through local CDP, with a multi-client interactive noVNC view.
+CDPA is a durable multi-agent workflow runner built on ChatGPT browser sessions. The control plane stores task state, exact Send provenance, role ownership, reports, dependencies, and browser-endpoint placement.
 
-## Endpoints
+## Runtime
 
-- CDP: `http://127.0.0.1:9222` (loopback only)
-- Viewer: `http://<tailscale-ip>:9223/` (interactive browser screen)
-- Profile: `.runtime/main-profile/` (inside this repository, ignored by Git)
-- Display: `:100`
+Default local services:
 
-Port 9223 is only the visual keyboard/mouse view. Automation connects only to CDP 9222.
+| Service | Address | Purpose |
+|---|---|---|
+| Dashboard | `http://127.0.0.1:9224` | Kanban, task detail, controls |
+| API | `http://127.0.0.1:9225` | Durable task/command API |
+| Browser endpoints | registry-managed | Shared ChatGPT execution capacity |
 
-CDP clients must disconnect with `playwright.stop()` or `connected_browser(...)`. Do not call `browser.close()` after `connect_over_cdp`; it closes the persistent Chromium process and PM2 will restart it.
-
-## Prerequisites
-
-- Linux with Bash and Python 3.11 or newer.
-- `uv`, Node.js, and PM2.
-- Xvfb, `x11vnc`, nginx, `curl`, `tar`, and a Chromium-family browser.
-- Tailscale for private remote viewer access.
-- noVNC 1.7.0 and websockify 0.13.0 are installed under `.runtime/`.
-
-Runtime executables are discovered automatically. On nonstandard installations, set:
-
-```bash
-export CHROMIUM_BIN=/path/to/chromium-or-chrome
-export XVFB_BIN=/path/to/Xvfb
-export X11VNC_BIN=/path/to/x11vnc
-export NOVNC_ROOT=/path/to/noVNC
-export WEBSOCKIFY_BIN=/path/to/websockify
-```
-
-## Start
-
-```bash
-uv sync
-./scripts/install-novnc.sh
-pm2 start ecosystem.config.cjs
-pm2 save
-```
-
-```bash
-pm2 status playwright-display playwright-vnc playwright-novnc playwright-browser playwright-role-ui
-curl http://127.0.0.1:9222/json/version
-curl -I http://127.0.0.1:9223/
-uv run python scripts/smoke.py
-```
-
-Stop or restart with `pm2 stop|restart playwright-browser playwright-novnc playwright-vnc playwright-display playwright-role-ui`.
-
-The viewer uses noVNC 1.7.0 with websockify 0.13.0. x11vnc listens only on loopback port 5901 and accepts shared clients; web access is exposed on port 9223. The viewer has no application password and must stay inside the private Tailscale network. Do not expose port 9223 through Funnel or a public tunnel.
-
-The display, VNC backend, web viewer, and Chromium are separate PM2 services. Restarting the viewer does not restart Chrome or affect its profile.
-
-### Windows with an existing CDP browser
-
-The PM2/Xvfb/noVNC stack above is Linux-only. On Windows, point the tools at a Chrome
-instance already running with loopback CDP on port 9222:
+Start or reopen the local runtime:
 
 ```powershell
-uv sync --frozen
-Invoke-RestMethod http://127.0.0.1:9222/json/version
-uv run playwright-roles --list
+cdpa start
+cdpa ui
 ```
 
-Do not run `uv pip install fcntl`; `fcntl` is a Unix standard-library module, not a PyPI
-package. The durable ledger uses `msvcrt` locks on Windows and `fcntl` locks on Unix.
+The browser endpoint registry is the source of truth for CDP addresses, capacity, rate-limit scope, and `temporary_default`.
 
-To keep the visible `SET ROLE` control injected across reloads, leave this running in a
-separate PowerShell window:
+## Create a task
+
+The normal command is intentionally small:
 
 ```powershell
-uv run playwright-role-ui
+cdpa "Repository/worktree: E:\git-project\my-project. Implement X. Preserve dirty work. Verify Y."
 ```
 
-Use `uv run playwright-role-ui --once` when one-time injection is sufficient.
+For most tasks, stop there. CDPA allocates the team identity, chooses browser capacity, starts Fresh context, and persists the workflow.
 
-## Run a multi-role task
+The task text should contain:
 
-Open the private viewer and log in to ChatGPT once:
+- target repository/worktree;
+- required outcome;
+- constraints that materially affect execution;
+- concrete acceptance evidence.
+
+### Optional overrides
+
+Use flags only when they represent real requirements:
+
+```powershell
+cdpa "<task>" --team my-feature
+cdpa "<task>" --depends-on <parent-task-id>
+cdpa "<task>" --browser 9212
+cdpa "<task>" --upload design.md
+cdpa "<task>" --temp
+```
+
+`--browser` pins the entire workflow team to that endpoint/account. It is not a per-role preference.
+
+`--temp` forces Temporary Chat. Normally it is unnecessary when the selected endpoint already has `temporary_default=true`.
+
+Bootstrap selection is temporarily disabled. New workflow tasks always use Fresh context.
+
+### Dependencies
+
+```powershell
+cdpa "Build parent" --team parent
+cdpa "Build child" --team child --depends-on <parent-task-id>
+```
+
+Dependency waits consume no browser slot.
+
+### Resume
+
+Resume the one nonterminal durable task for an exact team:
+
+```powershell
+cdpa --team <exact-existing-team>
+```
+
+This preserves task ID, endpoint, active hop, request ledger, conversation ownership, and report history.
+
+There is no public `--reuse-team` flow.
+
+### Execution accounting
+
+Task list/detail projections expose `execution_budget` from the saved worker state: `epoch`, `limit`, `charged_hops`, `remaining_hops`, `limit_reached`, and `enforced_for`. The unit is charged hops, including repair and async-wake hops, not role transitions or the largest hop ID. An explicit budget renewal starts a new epoch; counts from previous epochs are not charged again. A missing or invalid saved budget is exposed as `null`; reading the API never creates or renews one.
+
+`route_seq` counts past role transitions. `max_routes` remains historical metadata for compatibility, with `max_routes_is_historical=true`; comparing these values does not establish exhaustion. Normal Team handoffs continue beyond both historical route counts and the execution-budget count. The worker applies the saved budget to Solo/Independent role executions and registered async wakes, as identified by `enforced_for`. `limit_reached` reports accounting, not a new control-eligibility decision; use the task status, primary problem, and supported controls for recovery. Roles must choose handoffs and DONE from actual work and acceptance evidence, not from these historical counters.
+
+## Browser placement
+
+### One workflow team, one endpoint
+
+Normal pool placement works in two stages:
+
+1. If no `--browser` is supplied, the pool chooses a usable endpoint once at first placement.
+2. That endpoint becomes the durable home of the whole team.
+
+PLAN, DEV, REVIEW, TEST, and AUDIT do not independently move between browser endpoints.
+
+If the team endpoint later becomes full, cooling down, or unavailable, the task waits instead of moving another role to a different account/profile.
+
+An explicit `--browser` pins the team immediately.
+
+### Temporary defaults
+
+Endpoint configuration can set:
+
+```json
+{
+  "temporary_default": true
+}
+```
+
+If an unpinned task is first placed on that endpoint, the task inherits Temporary mode unless the request explicitly forced another supported mode.
+
+Temporary workflows:
+
+- use Fresh context;
+- do not use bootstrap;
+- never perform automatic F5/reload recovery;
+- preserve the exact live temporary document or wait for recovery/operator action;
+- are not grouped into persistent ChatGPT Projects.
+
+## Ownership model
+
+Each workflow role receives an immutable `binding_id` when the task is created.
+
+Durable execution identity is centered on:
 
 ```text
-http://<tailscale-ip>:9223/
+team endpoint
+    +
+exact page_id
+    +
+role binding_id
+    +
+task_id / physical_role audit metadata
 ```
 
-Start a task with the default team `PLAN=1, DEV=2, REVIEW=1, TEST=1`:
+Normal Send and Resume inspect only the exact role candidate. They do not full-scan every ChatGPT tab on the endpoint.
 
-```bash
-uv run playwright-team "Implement and verify the requested feature"
-```
+This is deliberate: an unrelated ordinary ChatGPT tab may be stale or slow without affecting another task.
 
-Override role counts without editing Python:
+Strict global tab inspection is reserved for destructive cleanup such as Clear Team, where uncertainty must fail closed.
 
-```bash
-uv run playwright-team \
-  "Implement and verify the requested feature" \
-  --team DEV=3,REVIEW=2,TEST=2
-```
+## Exactly-once Send
 
-Preview allocation without sending anything:
+CDPA preserves the accepted-Send boundary with a durable request ledger.
 
-```bash
-uv run playwright-team "Implement the requested feature" --dry-run
-```
-
-If login or a recoverable runtime interruption blocks the task, the CLI persists its
-manifest and prints the exact resume command:
-
-```bash
-uv run playwright-team --resume <task-id>
-```
-
-Each physical tab displays `⟦ROLE⟧` in its browser title and
-`ROLE · TASK-ID · page-id` in a fixed in-page badge. The same task resumes its
-existing role conversations. A new task uses New Chat after the whole participating
-team passes draft/attachment/dialog/stream preflight.
-
-### Change roles on tabs that are already open
-
-No agent, Tampermonkey installation, or `chatgpt_probe.py` rerun is required. List only the
-open ChatGPT tabs:
-
-```powershell
-uv run playwright-roles --list
-```
-
-Assign roles directly. When the browser has more tabs than roles, an interactive terminal
-prompts for the correct tab for each role:
-
-```powershell
-uv run playwright-roles REVIEW REVIEW1
-```
-
-For scripts or CI, pass the tab indices printed by `--list`:
-
-```powershell
-uv run playwright-roles REVIEW REVIEW1 --tabs 3,4
-```
-
-Alternatively, run `uv run playwright-role-ui` and use the page itself:
-
-1. Click the `SET ROLE` or current-role badge at the top center of the ChatGPT tab.
-2. Enter any valid role such as `DEV`, `REVIEW`, `SECURITY`, or `REVIEW1`.
-3. Click **Apply**. Use **Release** to leave the tab unassigned.
-
-Changing a role preserves the current conversation URL, task ID, page ID, draft, and
-streaming response. A workflow that already leased the old role fails its next ownership
-check instead of continuing on the wrong tab. The next runner attaches the tab using its
-new role. Duplicate role names across physical tabs turn both badges red; rename one role,
-for example `REVIEW` → `REVIEW1`.
-
-`playwright-role-ui` records changes in `.runtime/role-ui-events.jsonl` and reinjects the
-control after reload/navigation while it is running. `chatgpt_probe.py` remains only an
-emergency low-level fallback.
-
-New task manifests default to workflow version 2. PLAN returns distinct assignments for
-all DEV instances, REVIEW/TEST verify independently, DEV revises, REVIEW/TEST reverify,
-and PLAN closes out from a deterministic accepted/blocked gate. Existing version-1 task
-manifests continue to resume with their original round graph.
-
-Requests are paced across the team. The known ChatGPT `Too many requests` dialog triggers
-a bounded cooldown, safe `Got it` dismissal, and durable retry without resending an
-already accepted prompt. Unknown dialogs still require manual intervention.
-
-Normal runs require an authenticated profile and fail closed with
-`waiting_for_login`. `--allow-guest` exists only for controlled testing because
-anonymous ChatGPT sessions are not reliable for sustained multi-round work.
-
-### Run a two-role review exchange
-
-The short form defaults to `REVIEW` and `REVIEW1`:
-
-```powershell
-uv run python scripts/two_role_review_flow.py `
-  "Review the repository for concrete correctness and operational defects" `
-  --repo E:\git-project\qmh
-```
-
-Use arbitrary roles when the common flow is implementation followed by review:
-
-```powershell
-uv run python scripts/two_role_review_flow.py `
-  "Implement the task, then independently review it" `
-  --repo E:\git-project\target-repo `
-  --roles DEV REVIEW
-```
-
-Bash uses the same arguments with `\` line continuations. The original `--task` form remains
-supported for backward compatibility. `--repo` defaults to the current directory, and
-`--roles` defaults to `REVIEW REVIEW1`. The MCP defaults to `mcp-thinkbook` on Windows and
-`mcp-g8` on Unix; override it explicitly with `--mcp <tool-name>`.
-
-The fixed round order is `ROLE_A → ROLE_B → ROLE_A`. The second role receives the first
-report; the final role receives both earlier reports and returns one consolidated verdict.
-The flow is durable, keeps one request ledger per role/round, and resumes completed turns
-without resending them. It reads and tests the target repository but its standard review
-prompt forbids editing, staging, resetting, committing, or deploying. Use `--task-id` to
-provide a stable identity for an explicit resume or audit trail.
-
-## Viewer implementation
-
-Port 9223 uses this path:
+Conceptually:
 
 ```text
-Xvfb :100 → x11vnc 127.0.0.1:5901 → websockify 127.0.0.1:9226
-          → nginx/noVNC 0.0.0.0:9223 → browser viewers
+exact role page
+  -> ownership check
+  -> composer / attachment / transcript check
+  -> durable request
+  -> exact draft
+  -> Send once
+  -> accepted user-message identity
+  -> response
+  -> route/report
 ```
 
-x11vnc uses shared mode, so multiple desktop and mobile viewers can connect to the
-same Chromium display simultaneously. noVNC scales the 1400×936 remote framebuffer
-inside each client's viewport instead of letting clients fight over the X display size.
-Legacy Selkies paths under `/webrtc/` return HTTP 410 and are never proxied into VNC.
-The VNC protocol port is loopback-only; only the private Tailscale viewer port 9223 is
-reachable remotely.
+A timeout on an unrelated page is not Send ambiguity.
 
-## ChatGPT workflows
+If an accepted Send is actually ambiguous, recovery must reconcile durable/backend evidence rather than replay the prompt.
 
-`ChatGPTPage` wraps one tab. Reusable blocks are composed by `Workflow`:
+## Accepted-turn observation at a deadline
 
-```python
-workflow = Workflow(
-    "dev-task",
-    [
-        SetRoleBlock("DEV"),
-        NewChatBlock(),
-        SendPromptBlock(lambda ctx: ctx.require("prompt")),
-        WaitStateBlock(ChatGPTState.RESPONDING),
-        StopResponseBlock(),
-    ],
-)
+For a persistent team using file reports, an ordinary accepted turn that reaches
+its response deadline while the current snapshot appears idle gets one additional
+complete snapshot of its owned page in that controller step. CDPA makes a single
+controller decision from the fresh observation and keeps the accepted receipt.
 
-run = await workflow.run(
-    ChatGPTPage(page),
-    variables={"prompt": "Implement phase 1"},
-)
+When the fresh page exposes neither the accepted user nor an assistant verified
+by the existing binding rules, a missing terminal result is classified as
+`accepted_report_latest_turn_unverified`. The task stays held for its exact report
+or verified conversation recovery. This distinguishes missing observation coverage
+from an observed accepted turn that actually has no terminal result.
+
+The extra observation does not navigate, refresh, Retry or Send. Existing active
+response, stability, ownership, authentication, permission and report checks remain
+authoritative. Resume, Temporary conversations, inline reports and repair turns
+keep their existing policies.
+
+## Context
+
+New workflow tasks and newly allocated workflow roles use Fresh context.
+
+Bootstrap donor branching, bootstrap source URLs, and bootstrap prewarm are temporarily disabled for normal task execution. Historical bootstrap metadata may remain readable so old durable state is not corrupted.
+
+The same role may continue its own durable conversation during the same task.
+
+## ChatGPT Projects
+
+Persistent workflow conversations are grouped automatically by execution repository.
+
+For each endpoint/account CDPA:
+
+1. looks for an existing Project with the repository name;
+2. creates it when absent;
+3. attaches the conversation after accepted Send.
+
+Project grouping is organizational metadata and never blocks substantive execution.
+
+Temporary chats are excluded.
+
+## Controls
+
+Use the dashboard/API controls instead of editing runtime manifests:
+
+- Pause
+- Resume
+- Retry hop when retryable
+- Restart role
+- New chat
+- Open tab
+- Route PLAN
+- Change goal
+- Stop
+- Clear Team
+
+Controls are processed by the durable worker state machine. Team Restart waits for verified writer release from the exact applied Stop before creating one replacement. Stop being applied while writer cleanup remains pending is insufficient. A durable Restart waiter preserves its original command, role, reason and confirmation across reload.
+
+Stop writer cleanup uses the shared retry limit: the first two identical failures wait 30 and 120 seconds, and the third suspends automatic retries. A genuinely new verified binding release resets the repeated-failure streak. A retry hold retains `CLEARING` / `writer_stop_pending`, all unresolved writer authority and the Restart gate. It does not report cleanup complete. Existing recovery controls retain their admission checks; writer maintenance can finish release only after its full proof and coverage checks pass.
+
+For a persistent conversation recovered before Send, the worker proves the previous accepted user ID and full rendered prompt on the saved page. If ChatGPT has collapsed that exact user message, recovery may expand its uniquely identified "Show more" view once under the page mutation guard. It then requires full text equality and unchanged task, role, page, conversation and physical browser within the remaining recovery deadline. A prefix match alone never authorizes writer restoration or Send.
+
+When a persistent role has a saved canonical conversation, matching tab metadata alone is not enough to recover or acquire its existing target. If the current conversation differs, CDPA holds the role before navigation, composer cleanup, rate-limit dismissal or identity restoration. It preserves the current tab and accepted receipts; ordinary recovery of a genuinely missing target retains its existing checks. Passive history observation also skips known canonical mismatches and drops stale cached evidence. This hold does not authorize a replacement conversation or replay an accepted Send.
+
+An operator Resume can continue the same persistent handoff after an applied operator Pause captured that exact request at `pre_send` or `sending`, provided no durable request record or Send intent exists for it. Recovery verifies the routed parent report, the previous accepted turn of the same role, and the full latest native user message at a positively idle transcript tail on the exact existing page and physical browser. It rechecks task, report, ledger and writer evidence after observation. The existing writer binding, lease and epoch remain unchanged. This path does not open, navigate, clean or expand a page and does not send; successful recovery returns the unchanged request to normal Send admission. Missing, newer, collapsed or ambiguous history remains held.
+
+### Stopped writer maintenance
+
+`POST /api/tasks/{task_id}/writer-maintenance` reconciles one controller writer of a STOPPED persistent task with an applied, confirmed operator Stop and `writer_stop_pending` cleanup. Supply an `Idempotency-Key` header and these body fields:
+
+- `expected_task_version`: the current positive task projection version.
+- `binding_id` and `stop_control_id`: the original writer and applied Stop.
+- `endpoint_id`, `endpoint_cdp_url`, `physical_browser_id`, `target_id`: the pinned endpoint and an already-existing diagnostic page for the exact saved persistent conversation.
+
+The worker collects browser evidence itself; requests cannot supply proof flags or snapshots. The maintenance operation does not create, navigate, refresh, close, type, click, Stop or Send on a page. It requires two fresh observations, a positively established current transcript tail, exact accepted user and prompt provenance, a clean composer and explicit idle evidence. Unknown, collapsed or incomplete history, a challenge, ownership drift or an unreconciled Send retains the hold.
+
+The task owner rechecks the manifest and ledger under its existing locks. The conversation owner rechecks the command, binding, attempts, leases and claims in one transaction before releasing that binding's authority. A crash after release can complete only the same command with the exact stored proof; a new command cannot inherit it.
+
+The public `writer_maintenance` projection reports pending, partial or released controller authority, with pending command audit and uncovered roles shown separately. Existing verified owner releases and maintenance releases retain their distinct origins. For immutable predecessors, the original Stop/cleanup manifest and request ledger remain unchanged. For current tasks, the existing Stop owner can record release after all writer coverage is complete; the waiting Restart then continues. Writer release does not assert that assistant work or the task is DONE.
+
+## Workflow and HCUW
+
+The default localized workflow is:
+
+```text
+PLAN -> DEV -> REVIEW -> PLAN -> DONE
 ```
 
-Blocks have stable IDs and can be changed without rewriting the runner:
+TEST or AUDIT are opt-in when a runtime, restart, browser, destructive, environment-specific, cross-cutting, or otherwise unproven boundary needs independent evidence. PLAN alone may route `DONE`.
 
-```python
-workflow.replace("set_role", SetRoleBlock("REVIEW"))
-workflow.insert_after("set_role", CaptureSnapshotBlock("before_prompt"))
-workflow.remove("stop_response")
+A Team Task may select a role subset with `--roles` (for example `--roles DEV,REVIEW`). The first selected role in canonical order (`PLAN, DEV, TEST, REVIEW, AUDIT`) starts; a team without PLAN runs `DEV -> REVIEW -> DONE`, and REVIEW is then the only role that may route `DONE`. A team must include PLAN or REVIEW.
+
+The default execution budget is 100 charged hops. Inspect the saved execution_budget and its enforced_for scope: normal Team handoffs are not capped by historical max_routes or route_seq. A verified Resume follows the existing budget renewal policy and preserves lifetime counters and Send history. Existing tasks use their saved route contract when the role prompts change. New submissions capture the updated prompts.
+
+Use a UTF-8 task file for multiline prompts through the Windows launcher, for example `cdpa --task-file ".\review prompt.txt" --roles REVIEW --team my-review`. With `--solo`, the file also supplies the goal unless you set `--goal` explicitly.
+
+Repository work uses HCUW as the durable engineering frame:
+
+1. Load `AGENTS.md`, `.agents/README.md`, and `.agents/rules/project.md` once; use `.hcu/profile.md` only when HCUW compatibility metadata is needed.
+2. Resolve rule drift narrowly with `hcu-rules`; do not regenerate the rulebook wholesale.
+3. Use DIRECT for mechanical/local changes, BOUNDED for ordinary fixes/refactors/features, and SPEC only for non-obvious capability, durable lifecycle/state, ownership, recovery, public-contract, concurrency, irreversible-side-effect, or dependency-ordered work.
+4. For SPEC work, create only useful `specs/<change>/spec.md`, `plan.md`, or `tasks.md`. Clarification/checklist/analyze steps are gates only when a concrete ambiguity or dependency justifies them.
+5. Debugging follows evidence -> root cause -> scoped fix -> focused validation. Do not convert incident workarounds into permanent architecture.
+
+Stable project policy lives in `.agents/rules/project.md`; this README explains operator usage; `AGENTS.md` only bootstraps agents; `.hcu/` is HCUW compatibility metadata and `.specify/` remains the canonical Spec Kit workflow/tooling root.
+
+Normal workflow composer payloads are intentionally compact. A role's first turn includes its identity, workspace, current goal, handoff, exact report destination, route contract, and response instruction. Later turns of that same role omit the full goal and generic bootstrap; they continue from the previous handoff/report plus the exact report/route contract. Repository skill catalogs and built-in role-constructor bodies are not serialized into normal workflow prompts; agents load repository guidance through AGENTS/HCUW and the available skill mechanism. A custom workflow agent still receives its own custom system prompt on its first role turn.
+
+Reports are file-backed under:
+
+```text
+.plan/<team>/...
 ```
 
-For restart-safe Send/upload flows, start from `workflows/chatgpt_durable_loop.py`.
-See `docs/chatgpt-workflows.md`, `docs/tampermonkey-edge-cases.md`, and
-`scripts/chatgpt_workflow_example.py`.
+### Checkpoint commits
 
-## Headless
+When the active task explicitly authorizes repository checkpointing, every role that changes task-owned repository files commits only those task-owned changes before handoff. REVIEW/TEST/AUDIT make no empty commits. Final PLAN requires task-owned repository changes committed and a clean worktree except explicitly allowed generated/runtime files.
 
-Stop both PM2 apps before reusing the profile headlessly:
+Checkpoint authority does not authorize push, merge, release, reset, stash, clean, branch switching, or touching unrelated work.
 
-```bash
-pm2 stop playwright-browser playwright-novnc playwright-vnc playwright-display
-uv run playwright-auto start --headless
-uv run playwright-auto status
-uv run playwright-auto stop
+PLAN owns final closure and the bounded learning pass.
+
+## Windows
+
+Install the CLI if needed:
+
+```powershell
+uv tool install --force "git+https://github.com/Hiroshimeow/playwright-auto.git@develop"
+uv tool update-shell
 ```
 
-GUI and headless must never run simultaneously with the same profile.
+From the control repository, the local wrapper uses the local source/runtime:
+
+```powershell
+cd E:\git-project\cdpa
+cdpa "Repository/worktree: E:\git-project\target. Implement and verify the requested behavior."
+```
+
+`--repository` means the task target repository only. It is not the CDPA control repository.
+
+For routine task creation, prefer putting the repository path in the task text and omit `--repository`.
+
+## Direct runtime commands
+
+For development/debugging of the control plane:
+
+```powershell
+uv run playwright-dashboard-api --repository . --host 127.0.0.1 --port 9225 --config cdpa.yaml
+uv run cdpa-worker --repository . --config cdpa.yaml
+```
+
+Do not launch duplicate API/worker instances on the same runtime database.
+
+## Development verification
+
+At minimum after control-plane changes:
+
+```powershell
+python -m py_compile <changed Python modules>
+python -m pytest -q <focused tests>
+git diff --check
+```
+
+For ownership/placement changes, include regressions proving:
+
+- unrelated tabs cannot block normal Send/Resume;
+- destructive cleanup remains strict;
+- one team remains on one endpoint;
+- unpinned first placement becomes durably pinned;
+- `temporary_default` is inherited at first placement;
+- Temporary workflows do not refresh;
+- exact accepted Send is never replayed;
+- Project auto-grouping reuses or creates the endpoint-local Project and attaches the conversation.
+
+## Design rule
+
+Prefer fewer gates.
+
+A gate belongs on the smallest identity/boundary whose failure it protects:
+
+- exact role ownership -> exact role;
+- Send provenance -> exact request;
+- endpoint capacity -> team endpoint;
+- destructive cleanup -> global strict scan.
+
+Do not make unrelated tabs, unrelated roles, or another endpoint prerequisites for ordinary work.

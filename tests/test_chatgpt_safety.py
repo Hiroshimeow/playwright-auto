@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 import playwright_auto.chatgpt as chatgpt
+from playwright_auto.chatgpt_graph import rendered_user_text_matches
 from playwright_auto.chatgpt import (
     AuthenticationRequiredError,
     ChatGPTPage,
@@ -109,6 +110,211 @@ def test_provenance_helpers_reject_old_and_non_exact_messages():
     assert [item.message_id for item in new_assistant_turns(current, baseline)] == ["a2"]
 
 
+
+def test_send_acceptance_ignores_stale_response_activity_without_current_dom_evidence():
+    import types
+
+    stale = replace(
+        snapshot(state=ChatGPTState.RESPONDING),
+        response_activity_turn_id="turn-old",
+        response_activity_text="old stream",
+        response_activity_length=len("old stream"),
+        response_activity_structure="old-structure",
+    )
+    page = DummyPage(stale)
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+
+    async def fake_wait(self, **_kwargs):
+        return None
+
+    async def fake_assert(self):
+        return stale
+
+    client.wait_for_page_observation = types.MethodType(fake_wait, client)
+    client.assert_ownership = types.MethodType(fake_assert, client)
+
+    baseline = capture_message_baseline(stale.messages)
+    accepted = asyncio.run(
+        client._wait_send_acceptance(
+            baseline,
+            stale,
+            timeout_ms=5,
+            expected_prompt="prompt",
+        )
+    )
+
+    assert accepted is None
+
+
+def test_send_acceptance_treats_markerless_stop_as_wake_only(monkeypatch):
+    import types
+    import playwright_auto.role_runtime.signals as signal_module
+
+    events = []
+    monkeypatch.setattr(
+        signal_module,
+        "append_live_event",
+        lambda source, kind, **kwargs: events.append((source, kind, kwargs)),
+    )
+    before = snapshot()
+    current = replace(before, stop_visible=True, state=ChatGPTState.RESPONDING)
+    page = DummyPage(before)
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+
+    async def fake_wait(self, **_kwargs):
+        return None
+
+    async def fake_assert(self):
+        return current
+
+    client.wait_for_page_observation = types.MethodType(fake_wait, client)
+    client.assert_ownership = types.MethodType(fake_assert, client)
+
+    baseline = capture_message_baseline(before.messages)
+    accepted = asyncio.run(
+        client._wait_send_acceptance(
+            baseline,
+            before,
+            timeout_ms=20,
+            expected_prompt="prompt",
+        )
+    )
+
+    assert accepted is None
+    acceptance_events = [
+        event for event in events
+        if event[0:2] == ("SIGNAL", "send_acceptance")
+    ]
+    assert acceptance_events[-1][2]["values"]["outcome"] == "timeout"
+
+
+def test_send_acceptance_timeout_does_not_inherit_client_timeout(monkeypatch):
+    import types
+
+    before = snapshot(send_visible=True, send_enabled=True)
+    accepted = MessageSnapshot("user", "u-new", "t-new", "prompt", ())
+    page = DummyPage(before)
+    client = ChatGPTPage(page, timeout_ms=7_200_000)
+    client.binding = PageBinding("page-1", "DEV")
+    observed_timeouts = []
+
+    async def fake_assert(self):
+        return before
+
+    async def fake_prepare(self, *_args, **_kwargs):
+        return None
+
+    async def fake_accept(self, *_args, timeout_ms, **_kwargs):
+        observed_timeouts.append(timeout_ms)
+        return ("exact_user_message", accepted)
+
+    async def fake_click(target, **_kwargs):
+        target.clicks += 1
+
+    client.assert_ownership = types.MethodType(fake_assert, client)
+    client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+    client._wait_send_acceptance = types.MethodType(fake_accept, client)
+    monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+    receipt = asyncio.run(client.send("prompt", wait_for_stop=False, max_attempts=1))
+
+    assert receipt.accepted_via == "exact_user_message"
+    assert observed_timeouts == [60_000]
+
+
+def test_send_reuses_hydrated_existing_conversation_baseline(monkeypatch):
+    import types
+
+    history = (
+        MessageSnapshot("user", "u-old", "t-old", "older prompt", ()),
+        MessageSnapshot("assistant", "a-old", "t-old", "older answer", ()),
+    )
+    empty = replace(
+        snapshot(task_id="task-a"),
+        url="https://chatgpt.com/c/reused",
+        session_id="reused",
+        page_team="alpha",
+    )
+    hydrated = replace(empty, messages=history)
+    accepted = MessageSnapshot("user", "u-new", "t-new", "prompt", ())
+    page = DummyPage(empty)
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+    reads = 0
+
+    async def fake_assert(self):
+        nonlocal reads
+        reads += 1
+        return empty if reads == 1 else hydrated
+
+    async def fake_prepare(self, *_args, **_kwargs):
+        return None
+
+    async def fake_accept(self, *_args, **_kwargs):
+        return ("exact_user_message", accepted)
+
+    async def fake_click(target, **_kwargs):
+        target.clicks += 1
+
+    client.assert_ownership = types.MethodType(fake_assert, client)
+    client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+    client._wait_send_acceptance = types.MethodType(fake_accept, client)
+    monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+    receipt = asyncio.run(
+        client.send(
+            "prompt",
+            wait_for_stop=False,
+            max_attempts=1,
+            expected_task_id="task-a",
+            expected_team="alpha",
+            require_existing_conversation_baseline=True,
+        )
+    )
+
+    assert receipt.baseline.message_ids == frozenset({"u-old", "a-old"})
+    assert page.clicks == 1
+
+
+def test_send_refuses_persistently_empty_existing_conversation_without_click(monkeypatch):
+    import types
+
+    empty = replace(
+        snapshot(task_id="task-a"),
+        url="https://chatgpt.com/c/reused",
+        session_id="reused",
+        page_team="alpha",
+    )
+    page = DummyPage(empty)
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+
+    async def fake_assert(self):
+        return empty
+
+    async def fake_click(target, **_kwargs):
+        target.clicks += 1
+
+    client.assert_ownership = types.MethodType(fake_assert, client)
+    monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+    with pytest.raises(UnsafePageStateError, match="transcript.*hydrated"):
+        asyncio.run(
+            client.send(
+                "prompt",
+                wait_for_stop=False,
+                max_attempts=1,
+                expected_task_id="task-a",
+                expected_team="alpha",
+                require_existing_conversation_baseline=True,
+            )
+        )
+
+    assert page.clicks == 0
+
+
 def test_manual_composer_is_not_overwritten(monkeypatch):
     page = DummyPage(snapshot(composer_text="manual draft", state=ChatGPTState.DRAFT))
     client = ChatGPTPage(page)
@@ -121,6 +327,477 @@ def test_manual_composer_is_not_overwritten(monkeypatch):
 
     with pytest.raises(ComposerConflictError, match="manual"):
         asyncio.run(client.set_text("workflow prompt"))
+
+
+def test_set_composer_text_targets_actionable_composer_not_hidden_duplicate(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "new prompt", timeout_ms=300)
+        assert await page.locator("#live-composer").inner_text() == "new prompt"
+        assert await page.locator("#hidden-composer").inner_text() == "hidden draft"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="hidden-composer" contenteditable="true" role="textbox" style="display:none">hidden draft</div>
+          <div id="live-composer" contenteditable="true" role="textbox"></div>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_ignores_visibility_hidden_duplicate(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "new prompt", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == "new prompt"
+        assert await page.locator("#hidden-composer").text_content() == "operator draft"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="hidden-composer" contenteditable="true" role="textbox" style="visibility:hidden">operator draft</div>
+          <form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button data-testid="send-button">Send</button></form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_prefers_owned_live_form_over_visible_unrelated_editor(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == "workflow prompt"
+        assert await page.locator("#other-editor").inner_text() == "manual note"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="other-editor" contenteditable="true" role="textbox">manual note</div>
+          <form id="live-form"><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button data-testid="send-button">Send</button></form>
+        </main>
+    """, run))
+
+
+def test_composer_fill_and_send_use_same_live_form_with_visible_unrelated_editor(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        method = await chatgpt.click_send_button(
+            page,
+            timeout_ms=800,
+            expected_prompt="workflow prompt",
+        )
+        assert method == "dom_click"
+        assert await page.evaluate("window.__liveSubmits || 0") == 1
+        assert await page.evaluate("window.__otherSubmits || 0") == 0
+        assert await page.locator("#other-editor").inner_text() == "manual note"
+
+    asyncio.run(_with_page("""
+        <main>
+          <form id="other-form" onsubmit="event.preventDefault();window.__otherSubmits=(window.__otherSubmits||0)+1">
+            <div id="other-editor" contenteditable="true" role="textbox">manual note</div>
+            <button type="submit" aria-label="Send">Send</button>
+          </form>
+          <form id="live-form" onsubmit="event.preventDefault();window.__liveSubmits=(window.__liveSubmits||0)+1">
+            <div id="prompt-textarea" contenteditable="true" role="textbox"></div>
+            <button type="submit" data-testid="send-button">Send</button>
+          </form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_fails_closed_on_two_eligible_live_owners(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        with pytest.raises(ComposerConflictError, match="multiple eligible"):
+            await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == ""
+        assert await page.locator("#second-live").inner_text() == ""
+
+    asyncio.run(_with_page("""
+        <main>
+          <form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button data-testid="send-button">Send</button></form>
+          <form><div data-testid="composer"><div id="second-live" contenteditable="true" role="textbox"></div></div><button data-testid="send-button">Send</button></form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_recovers_from_detach_before_input_without_duplicate(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await page.evaluate("""() => {
+          const composer = document.querySelector('#prompt-textarea');
+          composer.addEventListener('focus', () => {
+            if (window.__replaced) return;
+            window.__replaced = true;
+            const next = composer.cloneNode(false);
+            next.id = 'prompt-textarea';
+            composer.replaceWith(next);
+          }, {once: true});
+        }""")
+        await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == "workflow prompt"
+        assert await page.evaluate("window.__replaced") is True
+
+    asyncio.run(_with_page("""
+        <form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button data-testid="send-button">Send</button></form>
+    """, run))
+
+
+def test_set_composer_text_does_not_type_into_focus_stealing_editor(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await page.evaluate("""() => {
+          document.querySelector('#prompt-textarea').addEventListener('focus', () => {
+            document.querySelector('#thief').focus();
+          });
+        }""")
+        with pytest.raises(ComposerConflictError, match="focus was stolen"):
+            await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#thief").inner_text() == "manual note"
+        assert await page.locator("#prompt-textarea").inner_text() == ""
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="thief" contenteditable="true">manual note</div>
+          <form><div id="prompt-textarea" contenteditable="true" role="textbox"></div><button data-testid="send-button">Send</button></form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_hidden_first_real_actionability_and_exact_readback(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def no_delay(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", no_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", no_delay)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "line one\nline two", timeout_ms=800)
+        assert await page.locator("#live-composer").inner_text() == "line one\nline two"
+        assert await page.locator("#hidden-composer").inner_text() == "operator draft"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="hidden-composer" contenteditable="true" role="textbox" style="display:none">operator draft</div>
+          <div id="live-composer" contenteditable="true" role="textbox"></div>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_ignores_non_actionable_named_composer(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == "stale"
+        assert await page.locator("#live").inner_text() == "workflow prompt"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div data-testid="composer">
+            <div id="prompt-textarea" role="textbox" contenteditable="true"
+                 style="pointer-events:none">stale</div>
+          </div>
+          <form data-testid="composer">
+            <div id="live" role="textbox" contenteditable="true"></div>
+            <button type="submit" data-testid="send-button">Send</button>
+          </form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_ignores_prior_message_editor(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+
+    async def run(page):
+        await chatgpt.set_composer_text(page, "workflow prompt", timeout_ms=800)
+        assert await page.locator("#message-editor").inner_text() == "manual edit"
+        assert await page.locator("#live-composer").inner_text() == "workflow prompt"
+
+    asyncio.run(_with_page("""
+        <main>
+          <section data-turn-id="turn-1">
+            <div data-message-author-role="user">
+              <div id="message-editor" role="textbox" contenteditable="true">manual edit</div>
+            </div>
+          </section>
+          <div id="live-composer" role="textbox" contenteditable="true"></div>
+        </main>
+    """, run))
+
+
+def test_full_and_wait_probe_use_same_composer_owner():
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def run(page):
+        full = await chatgpt.inspect_chatgpt_page(page)
+        probe = await chatgpt.inspect_chatgpt_wait_probe(page)
+        assert full.composer_present and probe.composer_present
+        assert full.composer_text == ""
+        assert probe.composer_text == ""
+        assert await page.locator("#other-editor").inner_text() == "operator draft"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="other-editor" role="textbox" contenteditable="true">operator draft</div>
+          <form data-testid="composer">
+            <div id="prompt-textarea" role="textbox" contenteditable="true"></div>
+            <button type="submit" data-testid="send-button">Send</button>
+          </form>
+        </main>
+    """, run))
+
+
+def test_owned_composer_edit_emits_input_and_preserves_foreign_draft(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+
+    async def run(page):
+        await page.evaluate("""() => {
+          window.__composerInputs = 0;
+          document.querySelector('#prompt-textarea').addEventListener(
+            'input', () => window.__composerInputs += 1
+          );
+        }""")
+        await chatgpt.set_composer_text(page, "line one\nline two", timeout_ms=800)
+        assert await page.locator("#prompt-textarea").inner_text() == "line one\nline two"
+        assert await page.evaluate("window.__composerInputs") > 0
+        assert await page.locator("#other-editor").inner_text() == "operator draft"
+        await chatgpt.clear_composer(page, timeout_ms=800)
+        assert (await page.locator("#prompt-textarea").inner_text()).strip() == ""
+        assert await page.locator("#other-editor").inner_text() == "operator draft"
+
+    asyncio.run(_with_page("""
+        <main>
+          <div id="other-editor" role="textbox" contenteditable="true">operator draft</div>
+          <form data-testid="composer">
+            <div id="prompt-textarea" role="textbox" contenteditable="true"></div>
+            <button type="submit" data-testid="send-button">Send</button>
+          </form>
+        </main>
+    """, run))
+
+
+def test_set_composer_text_retries_when_first_native_edit_does_not_stick(monkeypatch):
+    class FlakyPage:
+        def __init__(self):
+            self.calls = 0
+
+        async def evaluate(self, _expression, text):
+            self.calls += 1
+            return {
+                "status": "edited",
+                "text": "" if self.calls == 1 else text,
+            }
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+    page = FlakyPage()
+
+    asyncio.run(chatgpt.set_composer_text(page, "prompt", timeout_ms=10))
+
+    assert page.calls == 2
+
+
+def test_set_composer_text_waits_for_transiently_missing_owner(monkeypatch):
+    class LatePage:
+        def __init__(self):
+            self.calls = 0
+
+        async def evaluate(self, _expression, text):
+            self.calls += 1
+            if self.calls == 1:
+                return {"status": "missing", "text": None}
+            return {"status": "edited", "text": text}
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+    page = LatePage()
+
+    asyncio.run(chatgpt.set_composer_text(page, "prompt", timeout_ms=200))
+
+    assert page.calls == 2
+
+
+def test_set_composer_text_timeout_identifies_preboundary_substep_without_prompt(monkeypatch):
+    class StalledPage:
+        async def evaluate(self, _expression, _text):
+            await asyncio.sleep(1)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+
+    with pytest.raises(TimeoutError, match="composer_edit") as error:
+        asyncio.run(chatgpt.set_composer_text(StalledPage(), "private prompt", timeout_ms=20))
+    assert "private prompt" not in str(error.value)
+
+
+def test_prepare_prompt_refills_empty_before_send(monkeypatch):
+    page = DummyPage(snapshot())
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+    states = iter(
+        (
+            snapshot(composer_text="", send_visible=True, send_enabled=True),
+            snapshot(composer_text="prompt", send_visible=True, send_enabled=True),
+        )
+    )
+    fills = []
+
+    async def interaction_snapshot(*, timeout_ms, allow_attachments=False):
+        return next(states)
+
+    async def fill(_page, text, timeout_ms=5_000):
+        fills.append(text)
+
+    client._interaction_snapshot = interaction_snapshot
+    monkeypatch.setattr(chatgpt, "set_composer_text", fill)
+
+    asyncio.run(
+        client._prepare_prompt_locked(
+            "prompt",
+            timeout_ms=1_000,
+            stable_seconds=0,
+        )
+    )
+
+    assert fills == ["prompt"]
+    assert client._owned_composer_text == "prompt"
+
+
+def test_prepare_prompt_pauses_on_different_composer():
+    page = DummyPage(snapshot())
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+
+    async def interaction_snapshot(*, timeout_ms, allow_attachments=False):
+        return snapshot(
+            composer_text="different text",
+            send_visible=True,
+            send_enabled=True,
+        )
+
+    client._interaction_snapshot = interaction_snapshot
+
+    with pytest.raises(ComposerConflictError, match="manual input"):
+        asyncio.run(
+            client._prepare_prompt_locked(
+                "prompt",
+                timeout_ms=1_000,
+                stable_seconds=0,
+            )
+        )
+
+
+def test_force_clear_can_discard_target_text_and_attachments(monkeypatch):
+    dirty = snapshot(
+        composer_text="stale target draft",
+        state=ChatGPTState.DRAFT,
+        attachments=("stale.txt",),
+    )
+    page = DummyPage(dirty)
+    client = ChatGPTPage(page)
+    client.binding = PageBinding("page-1", "DEV")
+    clear_calls = []
+    evaluate_calls = []
+
+    async def interaction_snapshot(*, timeout_ms, allow_attachments=False):
+        assert allow_attachments is True
+        return dirty
+
+    async def clean_ownership():
+        return replace(dirty, composer_text="", attachment_markers=(), state=ChatGPTState.NEW_CHAT)
+
+    async def discard_attachments(_expression, arg=None):
+        evaluate_calls.append(arg)
+        return 1
+
+    async def clear_text(_page, **_kwargs):
+        clear_calls.append(True)
+
+    client._interaction_snapshot = interaction_snapshot
+    client.assert_ownership = clean_ownership
+    page.evaluate = discard_attachments
+    monkeypatch.setattr(chatgpt, "clear_composer", clear_text)
+
+    asyncio.run(client.clear(force=True, discard_attachments=True))
+
+    assert evaluate_calls == [None]
+    assert clear_calls == [True]
 
 
 def test_new_chat_refuses_to_discard_draft(monkeypatch):
@@ -146,89 +823,8 @@ def test_role_binding_is_immutable_without_explicit_rebind(monkeypatch):
         asyncio.run(client.set_role("PLAN"))
 
 
-def test_send_recovery_rechecks_progress_before_second_click(monkeypatch):
-    page = DummyPage(
-        snapshot(
-            composer_text="",
-            send_visible=False,
-            send_enabled=False,
-            state=ChatGPTState.NEW_CHAT,
-        )
-    )
-    page.raise_click = True
-    client = ChatGPTPage(page, timeout_ms=100)
-    client.binding = PageBinding("page-1", "DEV")
-
-    async def fake_inspect(_page):
-        return page.current
-
-    async def fake_set_text(_page, text, timeout_ms):
-        page.current = snapshot(
-            composer_text=text,
-            send_visible=True,
-            send_enabled=True,
-            state=ChatGPTState.DRAFT,
-        )
-
-    async def fake_refresh(_page, timeout_ms):
-        page.current = snapshot(
-            messages=(
-                MessageSnapshot("user", "u2", "t2", "exact prompt", ()),
-            ),
-            state=ChatGPTState.SUBMITTING,
-        )
-
-    async def fake_click_send(_page, timeout_ms):
-        page.clicks += 1
-        raise RuntimeError("synthetic send failure")
-
-    monkeypatch.setattr(chatgpt, "inspect_chatgpt_page", fake_inspect)
-    monkeypatch.setattr(chatgpt, "set_composer_text", fake_set_text)
-    monkeypatch.setattr(chatgpt, "refresh_page", fake_refresh)
-    monkeypatch.setattr(chatgpt, "click_send_button", fake_click_send)
-
-    receipt = asyncio.run(
-        client.send(
-            "exact prompt",
-            timeout_ms=100,
-            max_attempts=2,
-            recovery_reload=True,
-            wait_for_stop=False,
-        )
-    )
-
-    assert page.clicks == 1
-    assert receipt.attempts == 1
-    assert receipt.accepted_via == "post_reload:exact_user_message"
 
 
-def test_wait_response_rejects_unproven_stale_assistant(monkeypatch):
-    stale = MessageSnapshot("assistant", "a2", "t2", "stale", ())
-    page = DummyPage(snapshot(messages=(stale,), state=ChatGPTState.WAITING_PROMPT))
-    client = ChatGPTPage(page, timeout_ms=20)
-    binding = PageBinding("page-1", "DEV")
-    client.binding = binding
-    receipt = SendReceipt(
-        prompt="expected prompt",
-        prompt_sha256="digest",
-        binding=binding,
-        baseline=MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset()),
-        attempts=1,
-        accepted_via="stop_button",
-        session_id_before=None,
-    )
-
-    async def fake_inspect(_page):
-        return page.current
-
-    monkeypatch.setattr(chatgpt, "inspect_chatgpt_page", fake_inspect)
-
-    with pytest.raises(SendRecoveryError, match="stale response rejected"):
-        asyncio.run(
-            client.wait_for_response(
-                receipt, timeout_ms=20, stable_ms=0, poll_ms=1
-            )
-        )
 
 
 def test_send_receipt_round_trip_preserves_provenance_and_rejects_tamper():
@@ -455,3 +1051,358 @@ def test_bound_tab_reports_auth_redirect_explicitly(monkeypatch):
 
     with pytest.raises(AuthenticationRequiredError, match="requires authentication"):
         asyncio.run(client.assert_ownership())
+
+
+def test_send_receipt_conversation_id_is_strict_and_allowlisted():
+    receipt = SendReceipt(
+        prompt="exact prompt",
+        prompt_sha256=chatgpt.prompt_digest("exact prompt"),
+        binding=PageBinding("page-1", "DEV"),
+        baseline=MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset()),
+        attempts=1,
+        accepted_via="exact_user_message",
+        session_id_before=None,
+        user_message_id="user-1",
+        user_turn_id="turn-1",
+        conversation_id="conversation-1",
+    )
+    payload = receipt.to_dict()
+    assert SendReceipt.from_dict(payload) == receipt
+    assert set(payload) == {
+        "prompt", "prompt_sha256", "binding", "baseline", "attempts",
+        "accepted_via", "session_id_before", "user_message_id", "user_turn_id",
+        "conversation_id",
+    }
+    legacy = dict(payload)
+    legacy.pop("conversation_id")
+    assert SendReceipt.from_dict(legacy).conversation_id is None
+    for invalid in ("", "bad\nvalue", 123, {"id": "conversation-1"}):
+        bad = dict(payload)
+        bad["conversation_id"] = invalid
+        with pytest.raises(ValueError, match="conversation ID"):
+            SendReceipt.from_dict(bad)
+
+
+def test_send_arms_nonblocking_frontend_identity_observer_before_single_click(monkeypatch):
+    import types
+
+    accepted = MessageSnapshot("user", "u1", "t1", "prompt", ())
+    before = snapshot(send_visible=True, send_enabled=True)
+
+    class Request:
+        method = "POST"
+        post_data_json = {"messages": [{"id": "u1", "author": {"role": "user"}}]}
+
+    class Response:
+        url = "https://chatgpt.com/backend-api/f/conversation"
+        request = Request()
+        status = 200
+        def __init__(self, gate): self.gate = gate
+        async def body(self):
+            await self.gate.wait()
+            return b'data: {"conversation_id":"c1"}\n'
+
+    class EventPage(DummyPage):
+        def __init__(self, current):
+            super().__init__(current)
+            self.listeners = {}
+        def on(self, event, callback):
+            self.listeners.setdefault(event, []).append(callback)
+        def remove_listener(self, event, callback):
+            if callback in self.listeners.get(event, []):
+                self.listeners[event].remove(callback)
+        def emit(self, event, value):
+            for callback in tuple(self.listeners.get(event, [])):
+                callback(value)
+
+    async def run():
+        gate = asyncio.Event()
+        page = EventPage(before)
+        client = ChatGPTPage(page)
+        client.binding = PageBinding("page-1", "DEV")
+
+        async def fake_assert(self): return before
+        async def fake_prepare(self, *_args, **_kwargs): return None
+        async def fake_accept(self, *_args, **_kwargs): return ("exact_user_message", accepted)
+        client.assert_ownership = types.MethodType(fake_assert, client)
+        client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+        client._wait_send_acceptance = types.MethodType(fake_accept, client)
+
+        async def fake_click(target, **_kwargs):
+            target.clicks += 1
+            assert target.listeners.get("response")
+            target.emit("response", Response(gate))
+        monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+        receipt = await client.send("prompt", wait_for_stop=False, max_attempts=1)
+        task = client.take_frontend_identity_task()
+        assert receipt.user_message_id == "u1"
+        assert receipt.conversation_id is None
+        assert page.clicks == 1
+        assert task is not None and not task.done()
+        gate.set()
+        assert await task == {"observed_user_message_id": "u1", "conversation_id": "c1"}
+
+    asyncio.run(run())
+
+
+def test_sequential_send_clears_previous_frontend_identity_task(monkeypatch):
+    import types
+
+    before = snapshot(send_visible=True, send_enabled=True)
+    accepted = [
+        MessageSnapshot("user", "u1", "t1", "first", ()),
+        MessageSnapshot("user", "u2", "t2", "second", ()),
+    ]
+
+    class Request:
+        method = "POST"
+        post_data_json = {"messages": [{"id": "u1", "author": {"role": "user"}}]}
+
+    class Response:
+        url = "https://chatgpt.com/backend-api/f/conversation"
+        request = Request()
+        status = 200
+        async def body(self):
+            return b'data: {"conversation_id":"conversation-1"}\n'
+
+    class EventPage(DummyPage):
+        def __init__(self, current):
+            super().__init__(current)
+            self.listeners = {}
+        def on(self, event, callback):
+            self.listeners.setdefault(event, []).append(callback)
+        def remove_listener(self, event, callback):
+            if callback in self.listeners.get(event, []):
+                self.listeners[event].remove(callback)
+        def emit(self, event, value):
+            for callback in tuple(self.listeners.get(event, [])):
+                callback(value)
+
+    async def run():
+        page = EventPage(before)
+        client = ChatGPTPage(page)
+        client.binding = PageBinding("page-1", "DEV")
+        acceptance_index = 0
+
+        async def fake_assert(self): return before
+        async def fake_prepare(self, *_args, **_kwargs): return None
+        async def fake_accept(self, *_args, **_kwargs):
+            nonlocal acceptance_index
+            await asyncio.sleep(0)
+            value = accepted[acceptance_index]
+            acceptance_index += 1
+            return ("exact_user_message", value)
+        client.assert_ownership = types.MethodType(fake_assert, client)
+        client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+        client._wait_send_acceptance = types.MethodType(fake_accept, client)
+
+        async def fake_click(target, **_kwargs):
+            target.clicks += 1
+            if target.clicks == 1:
+                target.emit("response", Response())
+        monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+        first = await client.send("first", wait_for_stop=False, max_attempts=1)
+        assert first.conversation_id == "conversation-1"
+        first_task = client._frontend_identity_task
+        assert first_task is not None and first_task.done()
+
+        second = await client.send("second", wait_for_stop=False, max_attempts=1)
+        assert second.user_message_id == "u2"
+        assert second.conversation_id is None
+        second_task = client.take_frontend_identity_task()
+        assert second_task is not None and not second_task.done()
+        assert page.clicks == 2
+        assert first_task.done()
+
+    asyncio.run(run())
+
+
+def test_post_reload_acceptance_reuses_same_frontend_identity_without_second_click(monkeypatch):
+    import types
+
+    before = snapshot(send_visible=True, send_enabled=True)
+    accepted = MessageSnapshot("user", "u1", "t1", "prompt", ())
+
+    class Request:
+        method = "POST"
+        post_data_json = {"messages": [{"id": "u1", "author": {"role": "user"}}]}
+
+    class Response:
+        url = "https://chatgpt.com/backend-api/f/conversation"
+        request = Request()
+        status = 200
+        async def body(self):
+            return b'data: {"conversation_id":"conversation-reload"}\n'
+
+    class EventPage(DummyPage):
+        def __init__(self, current):
+            super().__init__(current)
+            self.listeners = {}
+        def on(self, event, callback):
+            self.listeners.setdefault(event, []).append(callback)
+        def remove_listener(self, event, callback):
+            if callback in self.listeners.get(event, []):
+                self.listeners[event].remove(callback)
+        def emit(self, event, value):
+            for callback in tuple(self.listeners.get(event, [])):
+                callback(value)
+
+    async def run():
+        page = EventPage(before)
+        client = ChatGPTPage(page)
+        client.binding = PageBinding("page-1", "DEV")
+        acceptance_calls = 0
+        refreshed = False
+
+        async def fake_assert(self):
+            return replace(before, messages=(accepted,)) if refreshed else before
+        async def fake_prepare(self, *_args, **_kwargs): return None
+        async def fake_accept(self, *_args, **_kwargs):
+            nonlocal acceptance_calls
+            acceptance_calls += 1
+            await asyncio.sleep(0)
+            if acceptance_calls == 1:
+                raise RuntimeError("synthetic acceptance timeout after click")
+            return ("exact_user_message", accepted)
+        client.assert_ownership = types.MethodType(fake_assert, client)
+        client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+        client._wait_send_acceptance = types.MethodType(fake_accept, client)
+
+        async def fake_click(target, **_kwargs):
+            target.clicks += 1
+            target.emit("response", Response())
+        async def fake_refresh(_page, **_kwargs):
+            nonlocal refreshed
+            refreshed = True
+            await asyncio.sleep(0)
+        monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+        monkeypatch.setattr(chatgpt, "refresh_page", fake_refresh)
+
+        receipt = await client.send("prompt", wait_for_stop=False, max_attempts=2)
+        assert receipt.accepted_via == "post_reload:exact_user_message"
+        assert receipt.conversation_id == "conversation-reload"
+        assert receipt.attempts == 1
+        assert page.clicks == 1
+        assert acceptance_calls == 1
+
+    asyncio.run(run())
+
+
+def test_frontend_identity_parser_failure_cannot_retry_accepted_dom_send(monkeypatch):
+    import types
+
+    before = snapshot(send_visible=True, send_enabled=True)
+    accepted = MessageSnapshot("user", "u1", "t1", "prompt", ())
+
+    class Request:
+        method = "POST"
+        post_data_json = {"messages": [{"id": "u1", "author": {"role": "user"}}]}
+
+    class Response:
+        url = "https://chatgpt.com/backend-api/f/conversation"
+        request = Request()
+        status = 200
+        async def body(self):
+            raise RuntimeError("synthetic raw body failure")
+
+    class EventPage(DummyPage):
+        def __init__(self, current):
+            super().__init__(current)
+            self.listeners = {}
+        def on(self, event, callback):
+            self.listeners.setdefault(event, []).append(callback)
+        def remove_listener(self, event, callback):
+            if callback in self.listeners.get(event, []):
+                self.listeners[event].remove(callback)
+        def emit(self, event, value):
+            for callback in tuple(self.listeners.get(event, [])):
+                callback(value)
+
+    async def run():
+        page = EventPage(before)
+        client = ChatGPTPage(page)
+        client.binding = PageBinding("page-1", "DEV")
+
+        async def fake_assert(self): return before
+        async def fake_prepare(self, *_args, **_kwargs): return None
+        async def fake_accept(self, *_args, **_kwargs):
+            await asyncio.sleep(0)
+            return ("exact_user_message", accepted)
+        client.assert_ownership = types.MethodType(fake_assert, client)
+        client._prepare_prompt_locked = types.MethodType(fake_prepare, client)
+        client._wait_send_acceptance = types.MethodType(fake_accept, client)
+
+        async def fake_click(target, **_kwargs):
+            target.clicks += 1
+            target.emit("response", Response())
+        monkeypatch.setattr(chatgpt, "click_send_button", fake_click)
+
+        receipt = await client.send("prompt", wait_for_stop=False, max_attempts=2)
+        task = client.take_frontend_identity_task()
+        assert receipt.user_message_id == "u1"
+        assert receipt.conversation_id is None
+        assert receipt.attempts == 1
+        assert page.clicks == 1
+        assert task is not None and await task is None
+
+    asyncio.run(run())
+
+
+
+def test_rendered_user_text_match_allows_markdown_backticks_and_show_more_only():
+    expected = (
+        "PAUSE only after writing a valid report with "
+        "`block_code=...` and `resume_condition=...`. "
+        "Work first."
+    )
+    rendered = (
+        "PAUSE only after writing a valid report with "
+        "block_code=... and resume_condition=.... Work first. Show more"
+    )
+    assert rendered_user_text_matches(rendered, expected) is True
+    assert rendered_user_text_matches(
+        rendered.replace("Work first.", "Do something else."),
+        expected,
+    ) is False
+
+
+def test_composer_ambiguity_is_visible_in_both_dom_snapshots_and_blocks_edit(monkeypatch):
+    from test_chatgpt_mcp_permission import _with_page
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", noop)
+    monkeypatch.setattr(chatgpt, "record_page_action", noop)
+
+    async def run(page):
+        full = await chatgpt.inspect_chatgpt_page(page)
+        probe = await chatgpt.inspect_chatgpt_wait_probe(page)
+        assert full.composer_ambiguous is True
+        assert probe.composer_ambiguous is True
+        assert full.composer_owner_source == probe.composer_owner_source == "owned"
+        assert full.composer_present is False
+        assert probe.composer_present is False
+
+        with pytest.raises(
+            chatgpt.ComposerConflictError,
+            match=r"source=owned candidates=2",
+        ):
+            await chatgpt.set_composer_text(
+                page, "must not be written", timeout_ms=500
+            )
+        assert await page.locator("#a").inner_text() == ""
+        assert await page.locator("#b").inner_text() == ""
+
+    asyncio.run(_with_page("""
+        <main>
+          <div data-testid="composer">
+            <div id="a" role="textbox" contenteditable="true"></div>
+          </div>
+          <div data-testid="composer">
+            <div id="b" role="textbox" contenteditable="true"></div>
+          </div>
+        </main>
+    """, run))

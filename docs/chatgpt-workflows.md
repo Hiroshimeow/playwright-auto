@@ -2,6 +2,8 @@
 
 The workflow layer is built for deterministic browser automation. A user workflow is a plain ordered list of blocks; selectors, recovery and ownership checks stay inside the block/client implementation.
 
+> **CDPA runtime note (2026-09-09):** this document describes the standalone block/workflow API. CDPA workflow roles now use the shared operational `RoleController`; an accepted Send receipt prevents replay but does not require later assistant output to retain exact original-prompt lineage. Current stable output is admitted from the exact owned task/team/role conversation, while full-conversation/history reads remain optional recovery information.
+
 ## One-file durable workflow
 
 Copy or edit `workflows/chatgpt_durable_loop.py`:
@@ -72,7 +74,7 @@ cached completion
 per-request process lock
 ```
 
-A durable request never automatically re-clicks after entering `SENDING` unless the transcript proves that the exact marker was accepted.
+A durable request never automatically re-clicks after entering `SENDING`. Reconcile the exact request and transcript read-only; accepted or ambiguous evidence forbids replay, and only durable proof that the prior attempt was not applied may authorize a new bounded attempt.
 
 The idempotency key includes role, normalized prompt, `source_context`, role-prompt hash and file identities. Repeating the same inputs returns the cached request. When each loop iteration represents a distinct external job, include that stable job ID:
 
@@ -177,7 +179,7 @@ SendPromptBlock(
 
 For practical workflows prefer `DurableSendBlock`, which computes file identity and owns the upload/send state machine.
 
-Upload readiness requires the exact marker, expected attachment count, editable composer, no active response, and visible enabled Send. Transport tries a file input first and a bounded drag/drop payload fallback second.
+Upload readiness requires the exact marker, expected attachment count, editable composer, no active response, and visible enabled Send. Before the irreversible boundary, transport may try a file input first and a bounded drag/drop payload fallback second; after accepted or ambiguous upload/Send evidence, it must not repeat or substitute the action.
 
 ## Multi-role workspace
 

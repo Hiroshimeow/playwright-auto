@@ -70,10 +70,6 @@ http {
       proxy_send_timeout 86400;
     }
 
-    location ^~ /webrtc/ {
-      return 410;
-    }
-
     location / {
       try_files \$uri \$uri/ =404;
     }
