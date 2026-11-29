@@ -703,9 +703,10 @@ async def set_composer_text(page: Any, text: str, timeout_ms: int = 5_000) -> No
 
 async def open_new_chat(page: Any, timeout_ms: int = 8_000) -> str:
     """Open a new chat using the live DOM, with direct navigation as fallback."""
+    temporary = "temporary-chat=true" in str(getattr(page, "url", "") or "")
     await action_delay(page, "new_chat", NAVIGATION_DELAY_MULTIPLIER)
     await record_page_action(page, "new_chat", "click")
-    clicked = await page.evaluate(
+    clicked = False if temporary else await page.evaluate(
         """selector => {
           const candidates = [...document.querySelectorAll(selector)];
           const target = candidates.find((element) => {
@@ -734,7 +735,8 @@ async def open_new_chat(page: Any, timeout_ms: int = 8_000) -> str:
         except Exception:
             pass
 
-    await page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
+    target_url = "https://chatgpt.com/?temporary-chat=true" if temporary else "https://chatgpt.com/"
+    await page.goto(target_url, wait_until="domcontentloaded")
     await page.wait_for_function(
         """() => Boolean((__CDPA_COMPOSER_RESOLVER__)().element)"""
         .replace('__CDPA_COMPOSER_RESOLVER__', _COMPOSER_RESOLVER_JS),

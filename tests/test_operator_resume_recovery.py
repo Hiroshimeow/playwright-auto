@@ -297,7 +297,7 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
             snapshot = replace(snapshot, messages=(user, replace(user, message_id="other", turn_id="other")))
         elif recovery == "idle_duplicate":
             snapshot = replace(snapshot, messages=(user, user))
-    if mode == "persistent" and recovery in {"repair", "completion_later"}:
+    if recovery in {"repair", "repair_malformed", "completion_later", "wrong_nonce", "wrong_path", "wrong_role", "budget"}:
         snapshot = replace(snapshot, state=ChatGPTState.WAITING_PROMPT, send_enabled=False)
 
     _queue_blocked_resume(store, blocked, code=expected_code, reason=blocked["block_reason"])
@@ -532,7 +532,7 @@ def test_resume_pending_mcp_permission_hands_back_to_shared_controller(tmp_path:
     }
     hop["wait"].update(
         mcp_allow_seen_at=(datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat(),
-        mcp_allow_seen_target="resume-mcp-call",
+        mcp_allow_seen_target="current-dom-surface" if dom_permission else "resume-mcp-call",
     )
     calls = []
 
@@ -5116,3 +5116,204 @@ def test_recovering_resume_control_survives_worker_restart_and_observes_active_p
     assert resumed["status"] == "applied"
     assert resumed["result"]["action"] == "observe_existing_response"
     assert resumed["result"]["postcondition"] == "response_observation_started"
+
+
+@pytest.mark.parametrize("mode", ["temporary", "persistent"])
+def test_clean_empty_terminal_auto_repairs_immediately_option_b(tmp_path: Path, monkeypatch, mode: str):
+    from test_cdpa_temporary_workflow import TemporaryWorkflowActions
+
+    store, state, worker, path, hop, receipt, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id=f"task-opt-b-{mode}", conversation_mode=mode,
+    )
+    original_url = "https://chatgpt.com/c/exact-opt-b" + ("?temporary-chat=true" if mode == "temporary" else "")
+    hop["conversation_url"] = original_url
+    state["roles"]["PLAN"]["page_url"] = original_url
+    state = store.save(path, state)
+    hop = _active_hop(state)
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    assistant = MessageSnapshot("assistant", "blank-assistant", "blank-turn", "", ("copy",))
+    snapshot = replace(
+        ready_client(state, "PLAN").assert_ownership.return_value,
+        url=original_url,
+        state=ChatGPTState.WAITING_PROMPT,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user, assistant),
+    )
+
+    class Client:
+        binding = receipt.binding
+        page = SimpleNamespace(
+            evaluate=AsyncMock(return_value=state["roles"]["PLAN"].get("temporary_document_id"))
+        )
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+        def page_observation(self):
+            return {"status": "IS_STREAMING"}
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, original_url, False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    browser = SimpleNamespace(pages=[])
+
+    first = asyncio.run(worker.advance(path, browser))
+    assert _active_hop(first)["wait"]["controller_reason"] == "empty_terminal_observing"
+
+    second = asyncio.run(worker.advance(path, browser))
+    repair = _active_hop(second)
+    assert second["status"] == "RUNNING"
+    assert repair["kind"] == "route_repair"
+    assert repair["parent_hop_id"] == hop["hop_id"]
+    parent = next(item for item in second["hops"] if item["hop_id"] == hop["hop_id"])
+    assert parent["wait"]["controller_reason"] == "empty_terminal_report_repair"
+    assert parent["receipt"] == receipt.to_dict()
+
+
+@pytest.mark.parametrize("stale_report", [False, True])
+def test_resume_valid_route_json_missing_or_stale_report_queues_report_repair(
+    tmp_path: Path, monkeypatch, stale_report: bool
+):
+    store, state, worker, path, plan, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-resume-missing-report-json", conversation_mode="persistent",
+    )
+    plan_path = plan["expected_report_path"]
+    (tmp_path / plan_path).write_text(
+        f"# PLAN handoff\n\nCDPA-RESULT {plan['report_result']['key']}: "
+        + json.dumps({"route": "DEV", "handoff": plan_path})
+        + "\n",
+        encoding="utf-8",
+    )
+    asyncio.run(worker._waiting(state, plan, None, path))
+    hop = _active_hop(state)
+    asyncio.run(worker._pre_send(state, hop, FakeActions()))
+    receipt, _ = _accept_test_hop(state, hop)
+    hop["conversation_url"] = "https://chatgpt.com/c/dev-report-repair"
+    state["roles"]["DEV"]["page_url"] = hop["conversation_url"]
+    if stale_report:
+        stale_file = tmp_path / hop["expected_report_path"]
+        stale_file.parent.mkdir(parents=True, exist_ok=True)
+        stale_file.write_text("# Stale prior report content\nROUTE: PAUSE\n", encoding="utf-8")
+        worker._prepare_report_result(state, hop, hop["expected_report_path"])
+    worker._start_wait_budget_from_sent(hop)
+    hop["wait"]["controller_progress_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    blocked = store.save(path, {**state, "status": "BLOCKED", "block_code": "accepted_report_latest_turn_unverified", "block_reason": "missing"})
+    _queue_blocked_resume(store, blocked, code="accepted_report_latest_turn_unverified", reason="missing")
+
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    reply = MessageSnapshot(
+        "assistant", "turn4-assistant", "turn4-a",
+        json.dumps({"route": "PLAN", "handoff": hop["expected_report_path"]}),
+        (),
+    )
+    snapshot = replace(
+        ready_client(state, "DEV").assert_ownership.return_value,
+        url=hop["conversation_url"],
+        state=ChatGPTState.WAITING_PROMPT,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user, reply),
+    )
+
+    class Client:
+        binding = receipt.binding
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, hop["conversation_url"], False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+    if resumed["controls"][-1]["status"] == "recovering":
+        resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+
+    control = resumed["controls"][-1]
+    repair = _active_hop(resumed)
+    assert control["status"] == "applied"
+    assert resumed["status"] == "RUNNING"
+    assert resumed["block_code"] is None
+    assert repair["kind"] == "report_repair"
+    assert repair["locked_route"] == "PLAN"
+    assert repair["locked_handoff"] == hop["expected_report_path"]
+
+
+def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_path: Path, monkeypatch):
+    from playwright_auto.chatgpt_models import classify_chatgpt_state
+
+    store, state, worker, path, hop, receipt, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-resume-submitting-user", conversation_mode="temporary",
+    )
+    original_url = "https://chatgpt.com/c/mcd-flex-exact?temporary-chat=true"
+    hop["conversation_url"] = original_url
+    state["roles"]["PLAN"]["page_url"] = original_url
+    worker._start_wait_budget_from_sent(hop)
+    hop["wait"]["controller_progress_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    blocked = store.save(
+        path, {**state, "status": "BLOCKED", "block_code": "response_terminal_missing", "block_reason": "timeout"}
+    )
+    _queue_blocked_resume(store, blocked, code="response_terminal_missing", reason="timeout")
+
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    real_dom_state = classify_chatgpt_state(
+        {"composer_present": True, "composer_text": "", "messages": [user.to_dict()]}
+    )
+    assert real_dom_state is ChatGPTState.SUBMITTING
+    snapshot = replace(
+        ready_client(state, "PLAN").assert_ownership.return_value,
+        url=original_url,
+        state=real_dom_state,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user,),
+    )
+
+    class Client:
+        binding = receipt.binding
+        page = SimpleNamespace(
+            evaluate=AsyncMock(return_value=state["roles"]["PLAN"].get("temporary_document_id"))
+        )
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+        def page_observation(self):
+            return {"status": "IS_STREAMING"}
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, original_url, False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+    if resumed["controls"][-1]["status"] == "recovering":
+        resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+
+    control = resumed["controls"][-1]
+    repair = _active_hop(resumed)
+    assert control["status"] == "applied"
+    assert control["result"]["postcondition"] == "route_repair_queued"
+    assert resumed["status"] == "RUNNING"
+    assert resumed["block_code"] is None
+    assert repair["kind"] == "route_repair"
+    assert repair["parent_hop_id"] == hop["hop_id"]

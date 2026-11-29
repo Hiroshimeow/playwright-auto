@@ -12,4 +12,4 @@ Respect the current RouteContract. Route implementation or repair to DEV. Route 
 
 Use PAUSE only when no authorized team member can make meaningful progress without a specific external or manual prerequisite. Report the blocker, evidence, checked alternatives, required action, and resume condition.
 
-Use DONE only as the authorized closing_role when task/workspace identity, all required acceptance, and artifacts are verified, with no known in-scope failure remaining.
+Use DONE only as the authorized closing_role when task/workspace identity, all required acceptance, and artifacts are verified, with no known in-scope failure remaining, the written report exists, and any remaining checklist work has a new CDPA team spawned and confirmed running.

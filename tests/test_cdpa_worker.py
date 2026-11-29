@@ -1859,6 +1859,121 @@ def test_normal_workflow_send_preserves_late_operator_input(tmp_path, draft, att
     assert client.set_calls == client.send_calls == []
 
 
+def test_routed_handoff_clears_target_composer_before_fill_and_send(tmp_path):
+    from dataclasses import replace
+
+    _, store, state, worker = setup_task(tmp_path)
+    state["roles"]["PLAN"]["page_id"] = "page-PLAN"
+    state["roles"]["PLAN"]["page_url"] = "https://chatgpt.com/c/cdpa-send"
+    state["roles"]["PLAN"]["conversation_generation"] = 1
+    hop = worker._append_hop(
+        state,
+        source_role="DEV",
+        target_role="PLAN",
+        handoff=".plan/dev_turn1.md",
+        kind="handoff",
+    )
+    state["active_hop_id"] = hop["hop_id"]
+    state["active_role"] = "PLAN"
+    handoff_file = tmp_path / ".plan" / "dev_turn1.md"
+    handoff_file.parent.mkdir(parents=True, exist_ok=True)
+    handoff_file.write_text("# DEV report\n", encoding="utf-8")
+
+    acquire_clean_flags = []
+
+    class ClearingClient(RecordingCDPASendClient):
+        def __init__(self, *, task_id, team):
+            super().__init__(task_id=task_id, team=team)
+            self.events = []
+            self.clear_calls = []
+
+        async def clear(self, *, force=False, **_kwargs):
+            self.events.append("clear")
+            self.clear_calls.append(force)
+            self.current = replace(self.current, composer_text="", state=ChatGPTState.WAITING_PROMPT)
+
+        async def set_text(self, text):
+            self.events.append("set_text")
+            await super().set_text(text)
+
+        async def send(self, text, **kwargs):
+            self.events.append("send")
+            return await super().send(text, **kwargs)
+
+    client = ClearingClient(task_id=state["task_id"], team=state["team"])
+
+    class RoutedActions(RecordingCDPASendActions):
+        async def acquire(self, _state, role, *, clean_for_send=False):
+            acquire_clean_flags.append((role, clean_for_send))
+            return AcquiredRole(
+                client=self.client,
+                page_id="page-PLAN",
+                url="https://chatgpt.com/c/cdpa-send",
+                created=False,
+                new_chat=False,
+            )
+
+    asyncio.run(worker._pre_send(state, hop, RoutedActions(client)))
+    assert acquire_clean_flags == [("PLAN", True)]
+
+    client.current = replace(
+        client.current,
+        composer_text="stale target draft from earlier interaction",
+        state=ChatGPTState.DRAFT,
+    )
+    asyncio.run(worker._sending(state, hop, RoutedActions(client)))
+
+    record = RequestLedger(hop["ledger_path"]).get(hop["request_id"])
+    assert client.clear_calls == [True]
+    assert client.events == ["clear", "set_text", "send"]
+    assert client.set_calls == [record.rendered_prompt]
+    assert len(client.send_calls) == 1
+    assert record is not None and record.status is RequestStatus.SENT and record.attempts == 1
+    assert hop["state"] == "sent"
+
+
+def test_solo_resume_preserves_manual_draft_without_clean_on_acquire(tmp_path):
+    from dataclasses import replace
+
+    _, _store, state, worker = setup_task(tmp_path)
+    state["workflow_mode"] = "solo"
+    state["context_policy"] = "reuse"
+    state["roles"]["PLAN"]["page_id"] = "page-PLAN"
+    state["roles"]["PLAN"]["page_url"] = "https://chatgpt.com/c/cdpa-send"
+    state["roles"]["PLAN"]["conversation_generation"] = 1
+    hop = _active_hop(state)
+    hop["kind"] = "solo_resume"
+    hop["source_role"] = None
+
+    acquire_clean_flags = []
+    client = RecordingCDPASendClient(task_id=state["task_id"], team=state["team"])
+    client.current = replace(
+        client.current,
+        composer_text="operator draft to keep",
+        state=ChatGPTState.DRAFT,
+    )
+
+    class SoloActions(RecordingCDPASendActions):
+        async def acquire(self, _state, role, *, clean_for_send=False):
+            acquire_clean_flags.append((role, clean_for_send))
+            return AcquiredRole(
+                client=self.client,
+                page_id="page-PLAN",
+                url="https://chatgpt.com/c/cdpa-send",
+                created=False,
+                new_chat=False,
+            )
+
+    asyncio.run(worker._pre_send(state, hop, SoloActions(client)))
+
+    assert acquire_clean_flags == [("PLAN", False)]
+    assert hop["wait"]["manual_draft_present"] is True
+    assert state["active_action"] == "queued"
+    assert client.current.composer_text == "operator draft to keep"
+    store_record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
+    assert store_record is None
+
+
 def test_reused_cdpa_role_persistent_empty_history_blocks_retryably_preboundary(
     tmp_path: Path,
 ):

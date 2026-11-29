@@ -170,6 +170,8 @@ def test_effective_workflow_role_contract_and_frozen_snapshot(tmp_path: Path, mo
         assert "resume condition" in prompt
         assert "task/workspace identity, all required acceptance, and artifacts are verified" in prompt
         assert "no known in-scope failure remaining" in prompt
+        assert "written report exists" in prompt
+        assert "new CDPA team spawned and confirmed running" in prompt
         assert "new evidence, a changed approach, or a concrete corrective action" in prompt
         assert "COMPLETE/FIX" not in prompt
         assert "PRESERVE" not in prompt

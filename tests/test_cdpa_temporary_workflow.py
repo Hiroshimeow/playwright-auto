@@ -890,6 +890,50 @@ def test_report_contract_checks_the_file_before_any_response_repair(
         assert state["status"] == "BLOCKED" and _active_hop(state) is hop
 
 
+@pytest.mark.parametrize("report_state", ["missing", "unchanged_empty"])
+@pytest.mark.parametrize("solo", [False, True])
+@pytest.mark.parametrize("conversation_mode", ["temporary", "persistent"])
+def test_option_b_clean_empty_terminal_without_report_queues_route_repair_immediately(
+    tmp_path, report_state, solo, conversation_mode,
+):
+    _store, state, worker, _path, hop, receipt, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-opt-b-clean-empty", conversation_mode=conversation_mode, solo=solo,
+    )
+    worker.role_controller.policy = replace(worker.role_controller.policy, response_stable_seconds=0)
+    assistant = MessageSnapshot("assistant", "answer-id", "answer-turn", "", ("copy",))
+    now = datetime.now(timezone.utc)
+    hop["wait"]["empty_terminal_seen"] = {
+        "identity": [assistant.message_id, assistant.turn_id],
+        "since": (now - timedelta(seconds=10)).isoformat(),
+    }
+    hop["report_result"]["checked_at"] = now.isoformat()
+    expected = hop["expected_report_path"]
+    if report_state == "unchanged_empty":
+        (tmp_path / expected).write_bytes(b"")
+        worker._prepare_report_result(state, hop, expected)
+    client = ready_client(state, hop["target_role"])
+    url = "https://chatgpt.com/c/exact" + ("?temporary-chat=true" if conversation_mode == "temporary" else "")
+    hop["conversation_url"] = url
+    snapshot = replace(
+        client.assert_ownership.return_value,
+        url=url,
+        state=ChatGPTState.WAITING_PROMPT,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ()), assistant),
+    )
+    acquired = SimpleNamespace(client=client, page_id=snapshot.page_id)
+    decision = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=snapshot,
+    ))
+    assert decision.action.value == "repair"
+    assert decision.reason == "empty_terminal_report_repair"
+    repair = _active_hop(state)
+    assert repair["kind"] == "route_repair"
+    assert repair["parent_hop_id"] == hop["hop_id"]
+    assert state["status"] == "RUNNING"
+
+
 @pytest.mark.parametrize("report_restored", [False, True])
 def test_resume_after_unavailable_read_only_repair_checks_exact_report(tmp_path, report_restored):
     store, state, worker = _temporary_task(tmp_path, task_id="restore-read-only-repair-report")

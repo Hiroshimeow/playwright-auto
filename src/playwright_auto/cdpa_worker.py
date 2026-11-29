@@ -4,8 +4,6 @@ import argparse
 import asyncio
 import copy
 import hashlib
-import inspect
-import inspect
 import json
 import os
 import random
@@ -2746,6 +2744,14 @@ class CDPAWorker:
         require_clean_ready = hop_state not in {"sent", "waiting"}
         return hop, expected_conversation, expected_page_id, require_clean_ready
 
+    @staticmethod
+    def _is_routed_handoff_hop(hop: Mapping[str, Any]) -> bool:
+        """Return True when a hop routes work directly from one role to another."""
+        return (
+            str(hop.get("kind") or "") == "handoff"
+            and bool(str(hop.get("source_role") or "").strip())
+        )
+
     async def _recover_active_role(
         self,
         state: dict[str, Any],
@@ -2754,7 +2760,7 @@ class CDPAWorker:
         *,
         foreground: bool = False,
     ) -> AcquiredRole:
-        _, expected_conversation, expected_page_id, require_clean_ready = (
+        hop, expected_conversation, expected_page_id, require_clean_ready = (
             self._active_recovery_context(state, role)
         )
         if expected_conversation is None:
@@ -2777,9 +2783,12 @@ class CDPAWorker:
                 "automatic role recovery did not restore the recorded page identity"
             )
         if require_clean_ready:
-            await acquired.client.wait_until_clean_ready(
-                timeout_ms=round(self.config.workspace_timeout_seconds * 1000)
-            )
+            timeout_ms = round(self.config.workspace_timeout_seconds * 1000)
+            clean_target = getattr(actions, "_clean_target_composer", None)
+            if self._is_routed_handoff_hop(hop) and callable(clean_target):
+                await clean_target(acquired.client, timeout_ms=timeout_ms)
+            else:
+                await acquired.client.wait_until_clean_ready(timeout_ms=timeout_ms)
         self._record_acquired(state, role, acquired)
         return acquired
 
@@ -3344,6 +3353,77 @@ class CDPAWorker:
                 return True
         return False
 
+    async def _temporary_writer_target_provably_closed(
+        self,
+        state: Mapping[str, Any],
+        selected_actions: CDPATabActions,
+        endpoint: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """Prove an ephemeral temporary tab is dead on its exact live Chromium process."""
+        if (
+            self._endpoint_pool is None
+            or state.get("conversation_mode") != "temporary"
+            or binding.get("temporary_chat") is not True
+        ):
+            return False
+        target_id = str(binding.get("page_target_identity") or "").strip()
+        cdp_url = str(binding.get("endpoint_cdp_url") or "").strip()
+        expected_physical = str(binding.get("physical_browser_id") or "").strip()
+        if not target_id or not cdp_url or not expected_physical:
+            return False
+        context = self._endpoint_pool.contexts.get(endpoint)
+        browser = getattr(context, "browser", None) if context is not None else None
+        if (
+            context is None
+            or browser is None
+            or not callable(getattr(browser, "is_connected", None))
+            or not browser.is_connected()
+        ):
+            return False
+        version = await self._endpoint_pool.version_probe(cdp_url)
+        if self._endpoint_pool._physical_identity(version, cdp_url) != expected_physical:
+            return False
+        session = await browser.new_browser_cdp_session()
+        try:
+            payload = await session.send("Target.getTargets")
+        finally:
+            try:
+                await asyncio.wait_for(session.detach(), timeout=0.5)
+            except Exception:
+                pass
+        infos = payload.get("targetInfos") if isinstance(payload, Mapping) else None
+        if not isinstance(infos, list):
+            return False
+        if any(
+            isinstance(info, Mapping) and str(info.get("targetId") or "") == target_id
+            for info in infos
+        ):
+            return False
+        if await selected_actions.preflight_team(state):
+            return False
+        doc_id = str(binding.get("temporary_document_id") or "").strip()
+        if doc_id:
+            for page in tuple(getattr(context, "pages", ()) or ()):
+                is_closed = getattr(page, "is_closed", None)
+                if callable(is_closed) and is_closed():
+                    continue
+                if not str(getattr(page, "url", "") or "").startswith("https://chatgpt.com"):
+                    continue
+                try:
+                    token = await asyncio.wait_for(
+                        page.evaluate("() => window.__cdpaTemporaryDocument || null"),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    return False
+                if token == doc_id:
+                    return False
+        return (
+            self._endpoint_pool.contexts.get(endpoint) is context
+            and browser.is_connected()
+        )
+
     async def _continue_stop_writer_cleanup(
         self,
         state: dict[str, Any],
@@ -3408,6 +3488,15 @@ class CDPAWorker:
                             raise RoleOwnershipError("Stop endpoint identity changed")
                     acquired = await selected_actions.locate_owned(exact_state, role)
                     if acquired is None:
+                        if (
+                            binding is not None
+                            and await self._temporary_writer_target_provably_closed(
+                                state, selected_actions, endpoint, binding,
+                            )
+                        ):
+                            writer.close_binding(str(binding["binding_id"]))
+                            released.append(str(binding["binding_id"]))
+                            continue
                         raise RoleOwnershipError("Stop has no exact owned page evidence")
 
                     async def verify_page() -> Any:
@@ -4586,7 +4675,6 @@ class CDPAWorker:
         action = str(control.get("action") or "")
         control_id = control.get("control_id")
         baseline = json.loads(json.dumps(state, ensure_ascii=False, default=str))
-        baseline_control_id = control.get("control_id")
         role = str(control.get("role") or state.get("active_role") or "PLAN").upper()
         guard_blocked = (
             str(baseline.get("status") or "").upper() == "BLOCKED"
@@ -5158,6 +5246,10 @@ class CDPAWorker:
                             ) or None,
                         )
                     self._record_acquired(state, role, acquired)
+                    if state.get("conversation_mode") == "temporary":
+                        state["roles"][role]["temporary_document_id"] = (
+                            await self._temporary_document_token(acquired.client, create=True)
+                        )
                     state["roles"][role]["constructor_sent_generation"] = None
                     if (
                         not blocked_restart
@@ -5256,6 +5348,10 @@ class CDPAWorker:
                     acquired = await actions.new_chat(state, role)
                     await self._dismiss_known_rate_limit_on_existing(acquired)
                     self._record_acquired(state, role, acquired)
+                    if state.get("conversation_mode") == "temporary":
+                        state["roles"][role]["temporary_document_id"] = (
+                            await self._temporary_document_token(acquired.client, create=True)
+                        )
                     state["roles"][role]["constructor_sent_generation"] = None
                     if (
                         hop is not None
@@ -6123,6 +6219,8 @@ class CDPAWorker:
         state: dict[str, Any],
         role: str,
         actions: CDPATabActions,
+        *,
+        clean_for_send: bool = True,
     ) -> AcquiredRole | None:
         existing = await actions.locate_owned(state, role)
         if existing is not None:
@@ -6142,7 +6240,7 @@ class CDPAWorker:
             state["active_action"] = "rate_limit_cooldown"
             return None
         try:
-            acquired = await actions.acquire(state, role, clean_for_send=True)
+            acquired = await actions.acquire(state, role, clean_for_send=clean_for_send)
             await self._dismiss_known_rate_limit_on_existing(acquired)
             return acquired
         except RoleOwnershipError as exc:
@@ -6466,6 +6564,8 @@ class CDPAWorker:
         state: dict[str, Any],
         role: str,
         actions: CDPATabActions,
+        *,
+        clean_for_send: bool = True,
     ) -> AcquiredRole | None:
         """Acquire one workflow role without bootstrap branching.
 
@@ -6480,7 +6580,12 @@ class CDPAWorker:
             or int(role_record.get("conversation_generation") or 0) > 0
         )
         if has_durable_context:
-            return await self._acquire_existing_role(state, role, actions)
+            return await self._acquire_existing_role(
+                state,
+                role,
+                actions,
+                clean_for_send=clean_for_send,
+            )
 
         owned = await actions.locate_owned(state, role)
         if owned is not None:
@@ -6947,7 +7052,12 @@ class CDPAWorker:
             independent["new_chat_deferred_task_id"] = None
         else:
             try:
-                acquired = await self._acquire_workflow_role(state, role, actions)
+                acquired = await self._acquire_workflow_role(
+                    state,
+                    role,
+                    actions,
+                    clean_for_send=not (solo_resume or repair_kind),
+                )
             except Exception as exc:
                 if (
                     not isinstance(exc, (TimeoutError, PlaywrightTimeoutError))
@@ -7976,7 +8086,7 @@ class CDPAWorker:
             # create an ambiguous second send. Reload is never safe for CDPA normal workflow.
             max_attempts=1,
             recovery_reload=False,
-            preserve_manual_input=True,
+            preserve_manual_input=not self._is_routed_handoff_hop(hop),
             after_send_click=gate_c_after_send_click,
         )
         try:
@@ -8359,6 +8469,10 @@ class CDPAWorker:
                 turn=int(hop["turn"]),
                 task_id=str(state["task_id"]),
             )
+            observation = hop.get("report_result")
+            prior_sha256 = observation.get("prior_sha256") if isinstance(observation, Mapping) else None
+            if prior_sha256 and evidence.sha256 == prior_sha256:
+                raise RouteContractError("the report is unchanged from before Send")
             return handoff, evidence.sha256, evidence.size
         return self._validated_remote_report_mirror(state, hop, decision_handoff=handoff)
 
@@ -8691,10 +8805,13 @@ class CDPAWorker:
         parent = self._empty_terminal_repair_parent(state, hop)
         return parent if parent and parent["wait"]["controller_reason"] == "idle_accepted_report_repair" else None
 
-    def _check_idle_report_repair(self, state, hop, acquired, snapshot, *, prepared_request=None) -> bool:
+    def _check_idle_report_repair(
+        self, state, hop, acquired, snapshot, *, prepared_request=None, block_on_failure: bool = True,
+    ) -> bool:
         """Require positive, current evidence before a separate report-only request."""
         def refuse(code: str, reason: str) -> bool:
-            self._block(state, reason, code=code)
+            if block_on_failure:
+                self._block(state, reason, code=code)
             return False
 
         if not self._accepted_blank_route_request(state, hop) or hop.get("response") or hop.get("response_record"):
@@ -8730,18 +8847,30 @@ class CDPAWorker:
         )
         if (signals.draft_present or getattr(snapshot, "manual_input_pending", False)) and not owned_draft:
             return refuse("accepted_report_draft_present", "Preserve the draft or attachment on the accepted page before resuming.")
+        # Missing assistant output ends with the exact accepted user message as
+        # the last DOM message, which classifies as SUBMITTING even when Stop is off.
+        unanswered_accepted_user = (
+            snapshot.state == ChatGPTState.SUBMITTING
+            and bool(messages)
+            and messages[-1] is latest_user
+            and not bool(getattr(snapshot, "stop_visible", False))
+        )
         if (
             signals.transport_active
-            or snapshot.state == ChatGPTState.SUBMITTING
+            or (snapshot.state == ChatGPTState.SUBMITTING and not unanswered_accepted_user)
             or any(segment.active for segment in snapshot.response_segments)
-            or signals.network_status in {"IS_STREAMING", "IS_STOP_REQUESTED"}
         ):
             return refuse("accepted_report_generation_active", "The accepted page has active or unsettled generation.")
         wait = hop["wait"]
         if snapshot.retry_visible or wait.get("provider_retry") or wait.get("retry_seen_at"):
             return refuse("accepted_report_retry_present", "The accepted page has a Retry control or a recorded Retry attempt.")
+        allowed_states = {ChatGPTState.WAITING_PROMPT}
+        if owned_draft:
+            allowed_states.add(ChatGPTState.DRAFT)
+        if unanswered_accepted_user:
+            allowed_states.add(ChatGPTState.SUBMITTING)
         if (
-            snapshot.state not in ({ChatGPTState.WAITING_PROMPT, ChatGPTState.DRAFT} if owned_draft else {ChatGPTState.WAITING_PROMPT})
+            snapshot.state not in allowed_states
             or not signals.composer_ready
             or (snapshot.send_enabled and not owned_draft)
             or snapshot.requires_login
@@ -8751,8 +8880,6 @@ class CDPAWorker:
             or snapshot.connection_interrupted_visible
             or snapshot.mcp_provider_risk
             or signals.permission_present
-            or signals.permission
-            or signals.network_status == "FAILURE"
             or wait.get("mcp_allow_pending_at")
         ):
             return refuse("accepted_report_page_not_clean", "The accepted page does not have a clean, idle composer.")
@@ -9176,8 +9303,11 @@ class CDPAWorker:
             return False
         else:
             if evidence.sha256 == hop["report_result"].get("prior_sha256"):
-                return False
-            problem = "is empty" if evidence.size == 0 else "has an invalid or missing final route line"
+                if not allow_missing:
+                    return False
+                problem = "was not updated after Send"
+            else:
+                problem = "is empty" if evidence.size == 0 else "has an invalid or missing final route line"
         self._repair_route(
             state, hop,
             RouteContractError(f"The exact report {problem}. Fix the report before replying."),
@@ -9639,7 +9769,7 @@ class CDPAWorker:
                 retryable=False,
             )
             return
-        repair = self._append_hop(
+        self._append_hop(
             state,
             source_role=role,
             target_role=role,
@@ -10670,7 +10800,16 @@ class CDPAWorker:
         if operator_resume and (
             hop.get("kind") == "route_repair"
             or (isinstance(hop.get("report_result"), Mapping) and (
-                before.get("status") == "PAUSED" or prior_block in REPORT_RECOVERABLE_BLOCK_CODES
+                before.get("status") == "PAUSED"
+                or prior_block in REPORT_RECOVERABLE_BLOCK_CODES
+                or (
+                    before.get("status") == "BLOCKED"
+                    and prior_block not in {
+                        "accepted_send_provenance_unverified",
+                        "accepted_send_receipt_missing",
+                    }
+                    and self._accepted_blank_route_request(state, hop)
+                )
             ))
         ):
             try:
@@ -10789,6 +10928,14 @@ class CDPAWorker:
         state["kanban_column"] = _column_for(role)
         if hop.get("state") == "responded":
             self._responded(state, hop)
+            if state.get("status") == "BLOCKED":
+                self._require_resume_recovery(
+                    state, control, action="observe_saved_tab",
+                    reason_code=str(state.get("block_code") or "report_validation_exhausted"),
+                    reason=str(state.get("block_reason") or "Report repair cannot continue automatically."),
+                    next_safe_action="Write or restore the exact verified report, then Resume. Do not resend.",
+                )
+                return
         self._finish_resume_control(
             state, control, outcome="continued", action="resume_role_controller",
             reason_code=None, reason="The saved conversation is handled by the shared role controller.",
@@ -13853,6 +14000,8 @@ class CDPAWorker:
                         raise ValueError("Restart command provenance differs from its Stop waiter")
                     if existing is None:
                         linked.append(entry)
+                        if bool(cleanup.get("retry_suppressed")):
+                            self._reset_cleanup_retry_gate(cleanup)
                     self.store._record_external_command(current, command_id)
                     return current
 

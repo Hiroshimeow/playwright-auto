@@ -230,3 +230,21 @@ def test_soda_legacy_goal_revision_is_preserved_without_inventing_old_report(tmp
     assert task_goal_for_hop(state, 2) == revised
     assert Path(hop["ledger_path"]).read_bytes() == before
     assert actions.lookups == 0
+
+
+def test_valid_report_wins_on_operator_resume_even_from_nonrecoverable_block_code(tmp_path):
+    _, state, worker, _, hop = accepted_task(tmp_path)
+    expected = hop["expected_report_path"]
+    report = tmp_path / expected
+    report.parent.mkdir(parents=True, exist_ok=True)
+    route = json.dumps({"route": "DONE", "handoff": expected})
+    report.write_text("# Verified report\n\nCDPA-RESULT " + hop["report_result"]["key"] + ": " + route + "\n", encoding="utf-8")
+    control = resume_control(state, hop)
+    control["result"]["before"]["block_code"] = "role_offline"
+    actions = LostPage()
+
+    asyncio.run(worker._recover_resume_waiting(state, hop, control, actions))
+
+    assert state["status"] == "DONE"
+    assert control["result"]["postcondition"] == "report_route_recovered"
+    assert actions.lookups == 0

@@ -48,6 +48,7 @@ def test_first_turn_normal_prompt_is_goal_route_report_only(tmp_path: Path):
     assert "Constructor for PLAN" not in prompt
     assert "TEST_BASE_CONTEXT" not in prompt
     assert "Establish the root cause before changing or judging code" not in prompt
+    assert "Confirm the exact report exists on disk before closure; if work or checklist items remain, spawn a new CDPA team and confirm it is running before choosing DONE." in prompt
     assert len(prompt) <= 2200
 
 

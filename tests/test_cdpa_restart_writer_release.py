@@ -326,3 +326,85 @@ def test_direct_restart_waits_for_existing_stop_at_boundary_without_new_stop(tmp
     assert len(successors(store, state)) == 1
     assert writers.get_binding("PLAN")["binding_status"] == "sealed"
     assert actions.stop_calls == 0
+
+
+def test_restart_team_rearms_suppressed_temporary_stop_and_carries_retained_reports(tmp_path):
+    _, store, state, worker = setup_task(tmp_path, conversation_mode="temporary")
+    path = Path(state["manifest_path"])
+    report_rel = ".plan/alpha/alpha-plan_turn1_test.md"
+    report_file = tmp_path / report_rel
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    report_file.write_text("# Retained report\n", encoding="utf-8")
+    state["reports"] = [{
+        "report_id": 1, "role": "PLAN", "physical_role": "alpha-plan",
+        "turn": 1, "path": report_rel, "hop_id": 1,
+    }]
+    store.save(path, state)
+
+    endpoint_id = state["browser_endpoint_id"]
+    endpoint = store.endpoints.get(endpoint_id)
+    cdp_url = endpoint["cdp_url"]
+    physical = "devtools:temp-live"
+    writers = owned_binding(worker, state, "PLAN", provisional=False)[0]
+    writers.close_binding("PLAN")
+    writers.bind(
+        binding_id="TEMP-PLAN", provider_id="chatgpt_web", endpoint_id=endpoint_id,
+        endpoint_cdp_url=cdp_url, physical_browser_id=physical,
+        page_target_identity="closed-temp-target",
+        conversation_url="https://chatgpt.com/?temporary-chat=true",
+        verified_new_chat=True, task_id=state["task_id"], role_key="PLAN",
+        temporary_chat=True, temporary_document_id="doc-temp-1",
+    )
+    writers.acquire("TEMP-PLAN")
+
+    # First Stop runs without pool (simulates historical suppressed failure streak).
+    stopped = stop(store, state, worker, StopActions(missing=True))
+    stopped["cleanup"].update(retry_count=3, same_failure_count=3, retry_suppressed=True, next_retry_at=None)
+    stopped = store.save(path, stopped)
+    worker.hydrate_runtime()
+
+    class _Session:
+        async def send(self, method, params=None):
+            return {"targetInfos": []}
+
+        async def detach(self):
+            return None
+
+    class _Browser:
+        def is_connected(self):
+            return True
+
+        async def new_browser_cdp_session(self):
+            return _Session()
+
+    class _Context:
+        pages = []
+        browser = _Browser()
+
+    class _Pool:
+        contexts = {endpoint_id: _Context()}
+
+        @staticmethod
+        def _physical_identity(version, _cdp):
+            return physical
+
+        def snapshot(self, **_kwargs):
+            return {"endpoints": [{"endpoint_id": endpoint_id, "health": "online", "physical_browser_id": physical}]}
+
+        async def version_probe(self, _address):
+            return {"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/temp-live"}
+
+    worker._endpoint_pool = _Pool()
+    command = enqueue_restart(worker, stopped, key="restart-after-suppress")
+    result = worker.dispatch_command_once()
+    assert result["status"] == "running"
+    rearmed = store.load(path)
+    assert rearmed["cleanup"]["retry_suppressed"] is False
+
+    saved = asyncio.run(worker.advance(path, _Context(), scheduling_tasks=store.discover()))
+    assert saved["cleanup"]["state"] == "STOP_RELEASED"
+    final_cmd = worker.runtime_db.get_command(command["command_id"])
+    assert final_cmd["status"] == "applied", final_cmd
+    children = successors(store, state)
+    assert len(children) == 1
+    assert report_rel in children[0]["hops"][0]["handoff"]

@@ -725,9 +725,12 @@ def test_branch_from_anchor_preserves_rate_limit_without_clearing_draft(tmp_path
 
 
 @pytest.mark.parametrize("draft,attachments", [
-    ("operator draft", ()), ("", ("operator.pdf",)), ("", ()),
+    ("stale target draft", ()),
+    ("", ("stale.txt",)),
+    ("stale target draft", ("stale.txt",)),
+    ("", ()),
 ])
-def test_acquire_preserves_routed_target_composer(tmp_path, monkeypatch, draft, attachments):
+def test_acquire_cleans_only_routed_target_before_task_binding(tmp_path, monkeypatch, draft, attachments):
     config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
     target = FakePage(
         page_id="recorded-page",
@@ -755,32 +758,50 @@ def test_acquire_preserves_routed_target_composer(tmp_path, monkeypatch, draft, 
     async def matches(*_args, **_kwargs):
         return [(client, target.snapshot_value)]
 
+    async def fake_clear_composer(page, **_kwargs):
+        order.append("clear")
+        page.snapshot_value.composer_text = ""
+        page.snapshot_value.manual_input_pending = False
+
+    original_clear = client.clear
+
+    async def ordered_clear(**kwargs):
+        order.append("clear")
+        await original_clear(**kwargs)
+        target.snapshot_value.manual_input_pending = False
+
     original_bind = client.bind_task_identity
+
     async def ordered_bind(task_id, team):
         assert target.snapshot_value.composer_text == ""
         assert target.snapshot_value.attachment_markers == ()
         order.append("bind")
         return await original_bind(task_id, team)
 
+    client.clear = ordered_clear
     client.bind_task_identity = ordered_bind
     monkeypatch.setattr(actions, "_matching_clients", matches)
+    monkeypatch.setattr(actions_module, "clear_composer", fake_clear_composer)
 
     state = manifest(
         physical_role="new-team-plan",
         page_id="recorded-page",
         page_url=target.url,
     )
+    acquired = asyncio.run(actions.acquire(state, "PLAN", clean_for_send=True))
+    assert acquired.client is client
     if draft or attachments:
-        with pytest.raises(ManualInputPendingError, match="draft or attachments"):
-            asyncio.run(actions.acquire(state, "PLAN", clean_for_send=True))
-        assert order == []
+        assert order[:2] == ["clear", "bind"]
     else:
-        acquired = asyncio.run(actions.acquire(state, "PLAN", clean_for_send=True))
-        assert acquired.client is client
-        assert order == ["bind"]
-    assert client.clear_calls == []
-    assert target.snapshot_value.composer_text == draft
-    assert target.snapshot_value.attachment_markers == attachments
+        assert order[:1] == ["bind"]
+    if attachments:
+        assert client.clear_calls == [
+            (True, True, round(config.workspace_timeout_seconds * 1000))
+        ]
+    else:
+        assert client.clear_calls == []
+    assert target.snapshot_value.composer_text == ""
+    assert target.snapshot_value.attachment_markers == ()
     assert target.snapshot_value.page_task_id == "task-1"
     assert target.snapshot_value.page_team == "new-team"
     assert unrelated.snapshot_value.stop_visible is True
@@ -1859,3 +1880,24 @@ def test_automatic_reopen_activates_lifecycle_without_focus(tmp_path, monkeypatc
     assert [call[1:3] for call in actions.browser_context.lifecycle_calls] == [
         ("Page.setWebLifecycleState", {"state": "active"})
     ]
+
+
+def test_restart_temporary_mode_preserves_temporary_url_and_binding_id(tmp_path, monkeypatch):
+    config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
+    monkeypatch.setattr(actions_module, "ChatGPTPage", FakeClient)
+    monkeypatch.setattr(actions_module, "ChatGPTWorkspace", FakeWorkspace)
+    monkeypatch.setattr(
+        actions_module,
+        "random_delay",
+        lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+    state = manifest(page_id="closed-page")
+    state["conversation_mode"] = "temporary"
+    state["roles"]["PLAN"]["binding_id"] = "temp-binding-1"
+
+    restarted = asyncio.run(
+        CDPATabActions(FakeContext(), config).restart(state, "PLAN")
+    )
+
+    assert restarted.url == "https://chatgpt.com/?temporary-chat=true"
+    assert restarted.client.binding.binding_id == "temp-binding-1"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from ..cdpa_response import parse_time
 from .model import Action, Context, Decision
 from .response import current_assistant, fingerprint
 
@@ -20,6 +21,8 @@ def activity(snapshot: Any) -> tuple[str, int]:
 def handle(ctx: Context) -> Decision | None:
     wait = ctx.wait
     if not ctx.permission_present:
+        wait.pop("mcp_allow_seen_target", None)
+        wait.pop("mcp_allow_seen_at", None)
         wait.pop("mcp_allow_clicked_target", None)
         wait.pop("mcp_allow_clicked_at", None)
         wait.pop("mcp_allow_pending_target", None)
@@ -40,4 +43,11 @@ def handle(ctx: Context) -> Decision | None:
         # Same permission was already dispatched. Do not click-loop; ordinary
         # response timeout/recovery continues to run.
         return None
+    seen_at = parse_time(wait.get("mcp_allow_seen_at"))
+    if wait.get("mcp_allow_seen_target") != target or seen_at is None:
+        wait["mcp_allow_seen_target"] = target
+        wait["mcp_allow_seen_at"] = ctx.now.isoformat()
+        seen_at = ctx.now
+    if (ctx.now - seen_at).total_seconds() < ctx.policy.allow_stable_seconds:
+        return Decision(Action.WAIT, "mcp_allow_observing")
     return Decision(Action.ALLOW, "mcp_allow_ready")

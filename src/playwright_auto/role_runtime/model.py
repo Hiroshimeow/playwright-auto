@@ -31,7 +31,7 @@ class Decision:
 
 @dataclass(frozen=True)
 class Policy:
-    allow_stable_seconds: float = 5.0
+    allow_stable_seconds: float = 3.0
     post_allow_seconds: float = 5.0
     response_stable_seconds: float = 5.0
     minimum_samples: int = 2

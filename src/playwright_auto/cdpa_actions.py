@@ -711,9 +711,15 @@ class CDPATabActions:
         if created:
             await random_delay(action_delay_multiplier("open_tab"))
             workspace = ChatGPTWorkspace()
+            open_url = (
+                "https://chatgpt.com/?temporary-chat=true"
+                if manifest.get("conversation_mode") == "temporary"
+                else "https://chatgpt.com/"
+            )
             client = await workspace.open_role(
                 self.browser_context,
                 physical,
+                url=open_url,
                 timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
             )
             snapshot = await client.assert_ownership()
@@ -722,7 +728,9 @@ class CDPATabActions:
                     client,
                     timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
                 )
-            await client.bind_task_identity(task_id, team)
+            await client.bind_task_identity(
+                task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
+            )
             new_chat = True
         else:
             client, snapshot = matches[0]
@@ -734,13 +742,8 @@ class CDPATabActions:
                 manifest, logical_role, client, observed_url=snapshot.url
             )
             if clean_for_send:
-                if snapshot.stop_visible:
-                    raise UnsafePageStateError("page is already responding")
-                if snapshot.manual_input_pending:
-                    raise ManualInputPendingError(
-                        "The owned tab contains a draft or attachments. Resolve them before Resume."
-                    )
-                await client.wait_until_clean_ready(
+                await self._clean_target_composer(
+                    client,
                     timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
                 )
             self._assert_existing_saved_conversation(manifest, logical_role, client)
@@ -933,9 +936,15 @@ class CDPATabActions:
 
         await random_delay(action_delay_multiplier("open_tab"))
         workspace = ChatGPTWorkspace()
+        open_url = (
+            "https://chatgpt.com/?temporary-chat=true"
+            if manifest.get("conversation_mode") == "temporary"
+            else "https://chatgpt.com/"
+        )
         client = await workspace.open_role(
             self.browser_context,
             physical,
+            url=open_url,
             timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
         )
         try:
@@ -944,7 +953,9 @@ class CDPATabActions:
                 await client.new_chat(
                     expected_draft_text=known_automated_draft,
                 )
-            await client.bind_task_identity(task_id, team)
+            await client.bind_task_identity(
+                task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
+            )
             snapshot = await client.assert_ownership()
             assert client.binding is not None
             return AcquiredRole(

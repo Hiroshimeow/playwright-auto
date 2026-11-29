@@ -145,6 +145,7 @@ class PromptBuilder:
             + " If the same issue returns, state what changed or what action or decision could move it forward."
             + " route_seq counts past role transitions; max_routes is historical metadata, not an enforced cap."
             + " Do not hand off or stop solely because these counts meet."
+            + " Confirm the exact report exists on disk before closure; if work or checklist items remain, spawn a new CDPA team and confirm it is running before choosing DONE."
         )
         if normalized == "PLAN":
             directive += " When assigning work, give the next role an implementable scope and explicit acceptance checks."

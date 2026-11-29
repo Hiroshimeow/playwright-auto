@@ -219,6 +219,9 @@ class PageObserver:
             response = await request.response()
             if response is None or response.status >= 400:
                 self.metrics["http_error"] += 1
+                if kind == "live":
+                    self._settle_stale_streaming_status()
+                    self.network_wake.set()
                 return
             # This is already requestfinished: no long-lived body await in a wait loop.
             body = await asyncio.wait_for(response.body(), 5)
@@ -237,9 +240,13 @@ class PageObserver:
             for item in decoder.feed(body, final=True):
                 self.publish(item, epoch=epoch, source="response_body")
             self.metrics["parse_errors"] += decoder.errors
+            if kind == "live":
+                self._settle_stale_streaming_status()
         except (ValueError, TimeoutError) as exc:
             self.metrics["parse_errors"] += 1
             self._trace_error("response_body_decode", exc)
+            if kind == "live":
+                self._settle_stale_streaming_status()
 
     def _on_cdp_response(self, params) -> None:
         response = params.get("response") or {}
@@ -302,6 +309,10 @@ class PageObserver:
             if stream["ready"]:
                 self._finish_stream(request_id)
 
+    def _settle_stale_streaming_status(self) -> None:
+        if not self.streams and self.status in {"IS_STREAMING", "IS_STOP_REQUESTED"}:
+            self.status = "COMPLETE" if self.response else None
+
     def _finish_stream(self, request_id) -> None:
         stream = self.streams.pop(request_id, None)
         if stream is None:
@@ -309,10 +320,12 @@ class PageObserver:
         for item in stream["decoder"].feed(b"", final=True):
             self.publish(item, epoch=stream["epoch"], source="network_chunk")
         self.metrics["parse_errors"] += stream["decoder"].errors
+        self._settle_stale_streaming_status()
 
     def _on_failed(self, params) -> None:
         self.streams.pop(params.get("requestId"), None)
         self.metrics["request_failed"] += 1
+        self._settle_stale_streaming_status()
         self.network_wake.set()
 
     def _on_websocket(self, socket) -> None:

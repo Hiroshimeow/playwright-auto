@@ -831,3 +831,86 @@ def test_stop_released_never_idle_closes_but_subsequent_explicit_clear_works(tmp
     assert cleared['controls'][-1]['status'] == 'applied'
     assert cleared['cleanup']['closed_tabs'] == 1
     assert actions.foreign_pages == ['foreign-page']
+
+
+@pytest.mark.parametrize('case', ['closed_temporary', 'target_still_open', 'browser_restarted', 'persistent_closed'])
+def test_stop_seals_temporary_binding_only_when_live_browser_proves_target_closed(tmp_path, case):
+    _, store, state, worker = setup_task(
+        tmp_path, conversation_mode='persistent' if case == 'persistent_closed' else 'temporary',
+    )
+    endpoint_id = state['browser_endpoint_id']
+    endpoint = store.endpoints.get(endpoint_id)
+    cdp_url = endpoint['cdp_url']
+    expected_physical = 'devtools:browser-expected'
+    live_physical = 'devtools:browser-restarted' if case == 'browser_restarted' else expected_physical
+    target_id = 'temp-target-1'
+
+    class _Session:
+        async def send(self, method, params=None):
+            assert method == 'Target.getTargets'
+            return {
+                'targetInfos': (
+                    [{'targetId': target_id, 'type': 'page', 'url': 'https://chatgpt.com/?temporary-chat=true'}]
+                    if case == 'target_still_open'
+                    else [{'targetId': 'other-tab', 'type': 'page', 'url': 'https://example.com'}]
+                )
+            }
+
+        async def detach(self):
+            return None
+
+    class _Browser:
+        def is_connected(self):
+            return True
+
+        async def new_browser_cdp_session(self):
+            return _Session()
+
+    class _Context:
+        def __init__(self):
+            self.pages = []
+            self.browser = _Browser()
+
+    class _Pool:
+        def __init__(self):
+            self.contexts = {endpoint_id: _Context()}
+
+        @staticmethod
+        def _physical_identity(version, _cdp):
+            return 'devtools:' + str(version['webSocketDebuggerUrl']).rsplit('/', 1)[-1]
+
+        def snapshot(self, **_kwargs):
+            return {'endpoints': [{
+                'endpoint_id': endpoint_id, 'health': 'online', 'physical_browser_id': expected_physical,
+            }]}
+
+        async def version_probe(self, _address):
+            return {'webSocketDebuggerUrl': f'ws://127.0.0.1:9222/devtools/browser/{live_physical.removeprefix("devtools:")}'}
+
+    worker._endpoint_pool = _Pool()
+    writers = ConversationWriterLease(worker.runtime_db)
+    writers.bind(
+        binding_id='temp-binding', provider_id='chatgpt_web', endpoint_id=endpoint_id,
+        endpoint_cdp_url=cdp_url, physical_browser_id=expected_physical,
+        page_target_identity=target_id,
+        conversation_url=(
+            'https://chatgpt.com/' if case == 'persistent_closed'
+            else 'https://chatgpt.com/?temporary-chat=true'
+        ),
+        verified_new_chat=True, task_id=state['task_id'], role_key='PLAN',
+        temporary_chat=(case != 'persistent_closed'),
+        temporary_document_id=None if case == 'persistent_closed' else 'doc-1',
+    )
+    writers.acquire('temp-binding')
+    actions = StopActions(missing=True)
+    stopped = stop(store, state, worker, actions)
+    assert stopped['status'] == 'STOPPED'
+    if case == 'closed_temporary':
+        assert stopped['cleanup']['state'] == 'STOP_RELEASED'
+        assert stopped['cleanup']['phase'] == 'writer_released'
+        assert stopped['cleanup']['released_bindings'] == ['temp-binding']
+        assert writers.get_binding('temp-binding')['binding_status'] == 'sealed'
+    else:
+        assert stopped['cleanup']['state'] == 'CLEARING'
+        assert stopped['cleanup']['phase'] == 'writer_stop_pending'
+        assert writers.get_binding('temp-binding')['binding_status'] != 'sealed'

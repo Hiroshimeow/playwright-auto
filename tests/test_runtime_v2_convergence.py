@@ -75,7 +75,8 @@ def test_a5_visible_mcp_permission_precedes_retry_and_invalid_repair():
     def invalid(_message):
         raise ValueError("invalid route")
     wait = {}
-    assert decide(current, wait, validate=invalid).action is Action.ALLOW
+    assert decide(current, wait, validate=invalid).reason == "mcp_allow_observing"
+    assert decide(current, wait, 3, validate=invalid).action is Action.ALLOW
     assert decide(current, wait, 6, validate=invalid).action is Action.ALLOW
     assert "retry_seen_at" not in wait
 
