@@ -2101,6 +2101,112 @@ def test_missing_local_file_report_preserves_route_and_queues_report_repair(tmp_
     assert _active_hop(state)["kind"] == "handoff"
 
 
+def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Path):
+    from datetime import timedelta
+    from playwright_auto.role_runtime.model import Action
+
+    _store, state, worker, _path, hop, receipt, _sent_at = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-delayed-local-report"
+    )
+    handoff = str(hop["expected_report_path"])
+    reply = json.dumps({"route": "DEV", "handoff": handoff})
+    current = replace(
+        send_snapshot(
+            messages=(
+                MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ()),
+                MessageSnapshot("assistant", "a-delayed", "ta-delayed", reply, ("copy",)),
+            ),
+            task_id=state["task_id"],
+            team=state["team"],
+        ),
+        url=f"https://chatgpt.com/c/{receipt.conversation_id or 'cdpa-send'}",
+        page_id=receipt.binding.page_id,
+        page_role=receipt.binding.role,
+    )
+    acquired = AcquiredRole(
+        client=SimpleNamespace(
+            clear_page_response_state=lambda: None,
+            page_observation=lambda: {},
+        ),
+        page_id=receipt.binding.page_id,
+        url=current.url,
+        created=False,
+        new_chat=False,
+    )
+    first_probe = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert (first_probe.action, first_probe.reason) == (Action.WAIT, "result_stability")
+    hop["wait"]["result_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat()
+
+    settling = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert (settling.action, settling.reason) == (Action.WAIT, "report_file_settling")
+    assert _active_hop(state)["hop_id"] == hop["hop_id"]
+    assert hop["wait"].get("report_file_settling_since")
+
+    report = tmp_path / handoff
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("# PLAN report\n\nDelayed MCP flush completed.\n", encoding="utf-8")
+
+    accepted = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert accepted.action is Action.ACCEPT
+    assert "report_file_settling_since" not in hop["wait"]
+    assert hop["state"] == "responded"
+    worker._responded(state, hop)
+    assert _active_hop(state)["target_role"] == "DEV"
+    assert _active_hop(state)["kind"] == "handoff"
+
+    # When the report never arrives even after report_settle_seconds, report_repair still runs.
+    expired_root = tmp_path / "expired"
+    expired_root.mkdir()
+    _s2, state2, worker2, _p2, hop2, receipt2, _ = _prepare_sent_waiting_task(
+        expired_root, task_id="task-expired-local-report"
+    )
+    handoff2 = str(hop2["expected_report_path"])
+    reply2 = json.dumps({"route": "DEV", "handoff": handoff2})
+    current2 = replace(
+        current,
+        page_id=receipt2.binding.page_id,
+        page_role=receipt2.binding.role,
+        page_task_id=state2["task_id"],
+        page_team=state2["team"],
+        messages=(
+            MessageSnapshot("user", receipt2.user_message_id, receipt2.user_turn_id, receipt2.prompt, ()),
+            MessageSnapshot("assistant", "a-expired", "ta-expired", reply2, ("copy",)),
+        ),
+    )
+    acquired2 = AcquiredRole(
+        client=SimpleNamespace(clear_page_response_state=lambda: None, page_observation=lambda: {}),
+        page_id=receipt2.binding.page_id,
+        url=current2.url,
+        created=False,
+        new_chat=False,
+    )
+    first_probe2 = asyncio.run(worker2.role_controller.run(
+        worker2, state2, hop2, acquired2, FakeActions(), snapshot=current2, wait_ms=0,
+    ))
+    assert (first_probe2.action, first_probe2.reason) == (Action.WAIT, "result_stability")
+    hop2["wait"]["result_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat()
+    hop2["wait"]["report_file_settling_since"] = (datetime.now(timezone.utc) - timedelta(seconds=11)).isoformat()
+
+    expired = asyncio.run(worker2.role_controller.run(
+        worker2, state2, hop2, acquired2, FakeActions(), snapshot=current2, wait_ms=0,
+    ))
+    assert expired.action is Action.ACCEPT
+    assert hop2["state"] == "responded"
+    worker2._responded(state2, hop2)
+    repair2 = _active_hop(state2)
+    assert repair2["kind"] == "report_repair"
+    assert repair2["target_role"] == "PLAN"
+    asyncio.run(worker2._pre_send(state2, repair2, FakeActions()))
+    assert repair2["prompt"].startswith("CDPA_REPORT_REPAIR — Reason: report file is missing")
+    assert "FILESYSTEM_SCOPE:" not in repair2["prompt"]
+
+
 
 def test_report_repair_cannot_change_prior_nonpause_route(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(

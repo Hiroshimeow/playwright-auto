@@ -38,7 +38,29 @@ def test_report_repair_repeats_exact_workspace_destination(tmp_path):
     absolute = str(tmp_path / path)
     assert hop["prompt"].count(absolute) == 1
     assert f"{path}/{path}" not in hop["prompt"]
-    assert "CDPA_REPORT_REPAIR" in hop["prompt"]
+    assert hop["prompt"].startswith("CDPA_REPORT_REPAIR — Reason: report missing")
+    assert "FILESYSTEM_SCOPE:" not in hop["prompt"]
+    assert "ROUTE_CONTRACT" not in hop["prompt"]
     assert hop["prompt"].count(f"Write the complete role report to exactly: {path}") == 1
     assert "Authorized endpoint tools:" not in hop["prompt"]
     assert "@mcp-thinkbook" not in hop["prompt"]
+    assert len(hop["prompt"]) <= 1000
+
+
+def test_route_repair_leads_with_role_and_validation_error_without_filesystem_scope_prefix(tmp_path):
+    import asyncio
+    from playwright_auto.cdpa_routes import expected_report_relative
+    from playwright_auto.cdpa_worker import _active_hop
+    from test_cdpa_worker import setup_task, FakeActions
+
+    config, _store, state, worker = setup_task(tmp_path)
+    hop = _active_hop(state)
+    path = expected_report_relative(repository_root=tmp_path, plans_root=config.plans_root,
+        team=state["team"], physical_role=hop["physical_role"], turn=hop["turn"], task_id=state["task_id"])
+    hop.update(kind="route_repair", validation_error="response must contain only one route JSON object")
+    asyncio.run(worker._pre_send(state, hop, FakeActions()))
+    absolute = str(tmp_path / path)
+    assert hop["prompt"].startswith(f"You are {hop['physical_role']} repairing the route response")
+    assert "FILESYSTEM_SCOPE:" not in hop["prompt"]
+    assert f"Destination: {absolute}" in hop["prompt"]
+    assert "Validation error: response must contain only one route JSON object" in hop["prompt"]

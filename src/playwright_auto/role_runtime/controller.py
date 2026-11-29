@@ -329,6 +329,56 @@ class RoleController:
         return Decision(Action.REPAIR, reason)
 
     @staticmethod
+    def _report_file_settling_decision(
+        policy: Any,
+        worker: Any,
+        state: dict[str, Any],
+        hop: dict[str, Any],
+        decision: Decision,
+        wait: dict[str, Any],
+        *,
+        now: datetime,
+        expects_report_result: bool,
+        persistent_report_resume: bool,
+        terminal_recheck: bool,
+        bounded_repair_reply: bool,
+    ) -> Decision | None:
+        stable_seconds = float(getattr(policy, "response_stable_seconds", 0.0) or 0.0)
+        settle_seconds = float(getattr(policy, "report_settle_seconds", 0.0) or 0.0)
+        eligible = (
+            decision.action is Action.ACCEPT and decision.reason != "verified_report_result"
+        ) or (expects_report_result and decision.reason == "empty_terminal_response")
+        if not eligible:
+            wait.pop("report_file_settling_since", None)
+            return None
+        if (
+            stable_seconds <= 0
+            or settle_seconds <= 0
+            or persistent_report_resume
+            or terminal_recheck
+            or bounded_repair_reply
+            or bool(wait.get("terminal_continuation_unresolved"))
+            or not callable(getattr(worker, "_local_report_file_pending", None))
+        ):
+            return None
+        response_arg = decision.response if decision.action is Action.ACCEPT else None
+        if not worker._local_report_file_pending(state, hop, response_arg):
+            wait.pop("report_file_settling_since", None)
+            return None
+        if callable(getattr(worker, "_poll_running_report_result", None)) and worker._poll_running_report_result(
+            state, hop, force=True,
+        ):
+            wait.pop("report_file_settling_since", None)
+            return Decision(Action.ACCEPT, "verified_report_result")
+        since = parse_time(wait.get("report_file_settling_since"))
+        if since is None:
+            wait["report_file_settling_since"] = now.isoformat()
+            since = now
+        if (now - since).total_seconds() < settle_seconds:
+            return Decision(Action.WAIT, "report_file_settling")
+        return None
+
+    @staticmethod
     def _remember(ctx: Context, decision: Decision) -> Decision:
         ctx.wait["controller_reason"] = decision.reason
         ctx.wait["controller_decision"] = decision.action.value
@@ -559,6 +609,24 @@ class RoleController:
                 return Decision(Action.ACCEPT, "verified_report_result")
         if bounded_repair_reply:
             decision = Decision(Action.BLOCK, "route_repair_invalid_response")
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
+        settling = self._report_file_settling_decision(
+            self.policy,
+            worker,
+            state,
+            hop,
+            decision,
+            wait,
+            now=datetime.now(timezone.utc),
+            expects_report_result=expects_report_result,
+            persistent_report_resume=persistent_report_resume,
+            terminal_recheck=terminal_recheck,
+            bounded_repair_reply=bounded_repair_reply,
+        )
+        if settling is not None:
+            if settling.action is Action.ACCEPT:
+                return settling
+            decision = settling
             wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
         # Waterfall Tiers 3 & 4: valid/malformed DOM responses without a report file
         # fall through to _record_response()->_responded()->_repair_report() or _queue_format_repair().
@@ -1061,6 +1129,7 @@ class RoleController:
         wait["provider_retry"] = record
         wait.pop("retry_seen_at", None)
         wait.pop("empty_terminal_seen", None)
+        wait.pop("report_file_settling_since", None)
         if not intent_created:
             decision = Decision(
                 Action.WAIT,

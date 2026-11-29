@@ -582,6 +582,11 @@ class CDPAWorker:
         self.prompts = PromptBuilder(config)
         self.role_controller = RoleController(Policy(
             response_stable_seconds=config.response_stable_ms / 1000,
+            report_settle_seconds=(
+                max(config.response_stable_ms / 1000 * 2, 10.0)
+                if config.response_stable_ms > 0
+                else 0.0
+            ),
             timeout_seconds=config.response_refresh_after_seconds,
         ))
         self.provider_jobs = ProviderJobManager(self.store)
@@ -7363,7 +7368,7 @@ class CDPAWorker:
                 # Legacy persisted fresh fallbacks may still contain executable context.
                 # Keep donor/endpoint audit evidence, never re-inject abandoned instructions.
                 recovery_metadata.pop("prewarm_context", None)
-        if route_contract is not None:
+        if route_contract is not None and hop.get("kind") != "report_repair":
             contract_context = "ROUTE_CONTRACT\n" + "\n".join(
                 route_contract.prompt_route_lines()
             )
@@ -7407,6 +7412,7 @@ class CDPAWorker:
                 allowed_routes=allowed_routes,
                 report_verified=bool(report_excerpt),
                 report_result_key=report_result_key,
+                workspace=str(state["repository"]),
             )
             if report_excerpt:
                 prompt = (
@@ -7425,10 +7431,7 @@ class CDPAWorker:
                     "selecting exactly one allowed route. Otherwise reply exactly REPORT_UNAVAILABLE."
                 )
             else:
-                prompt = (
-                    self.prompts.filesystem_scope(str(state["repository"]), expected)
-                    + "\n\n" + repair_prompt
-                )
+                prompt = repair_prompt
             included = False
         elif hop.get("kind") == "report_repair":
             locked_route = str(hop.get("locked_route") or "").strip().upper()
@@ -7438,12 +7441,6 @@ class CDPAWorker:
                     "report repair handoff no longer matches the expected role report"
                 )
             repair_sections = [
-                self.prompts.filesystem_scope(str(state["repository"]), expected),
-                self.prompts.tool_authority(),
-            ]
-            if bounded_context:
-                repair_sections.append(bounded_context)
-            repair_sections.append(
                 self.prompts.report_repair(
                     task_id=str(state["task_id"]),
                     team=str(state["team"]),
@@ -7453,8 +7450,11 @@ class CDPAWorker:
                     handoff=locked_handoff,
                     validation_error=str(hop["validation_error"]),
                     report_result_key=report_result_key,
+                    workspace=str(state["repository"]),
                 )
-            )
+            ]
+            if bounded_context:
+                repair_sections.append(bounded_context)
             prompt = "\n\n".join(repair_sections)
             included = False
         else:
@@ -8475,6 +8475,63 @@ class CDPAWorker:
                 raise RouteContractError("the report is unchanged from before Send")
             return handoff, evidence.sha256, evidence.size
         return self._validated_remote_report_mirror(state, hop, decision_handoff=handoff)
+
+    def _local_report_file_pending(
+        self,
+        state: Mapping[str, Any],
+        hop: Mapping[str, Any],
+        response: Any = None,
+    ) -> bool:
+        """Return True when a completed local turn should wait briefly for MCP report flush."""
+        if (
+            is_independent_task(state)
+            or _report_mode(state) != "file"
+            or hop.get("kind") in {"route_repair", "report_repair"}
+            or remote_repository_from_task(str(state.get("task_text") or "")) is not None
+        ):
+            return False
+        expected = str(hop.get("expected_report_path") or "").strip()
+        if not expected:
+            return False
+        solo = str(state.get("workflow_mode") or "team").strip().lower() == "solo"
+        if response is not None:
+            role = str(hop.get("target_role") or "")
+            try:
+                if solo:
+                    allowed_routes: tuple[str, ...] = ("PAUSE", "DONE")
+                    closing_role: str | None = role
+                else:
+                    route_contract = self._frozen_route_contract(state, role)
+                    allowed_routes = (
+                        route_contract.allowed_routes
+                        if route_contract is not None
+                        else tuple(task_workflow_definitions(state, self.config)) + ("PAUSE", "DONE")
+                    )
+                    closing_role = str(state.get("closing_role") or "") or None
+                parsed = parse_role_response(
+                    str(getattr(response, "text", "") or ""),
+                    source_role=role,
+                    report_mode="file",
+                    allowed_routes=allowed_routes,
+                    closing_role=closing_role,
+                )
+            except (RoutePolicyError, RouteContractError, ValueError):
+                return False
+            if (
+                parsed.inline_report is not None
+                or parsed.decision.route == async_continuation.WAIT_ROUTE
+                or (
+                    parsed.decision.route not in {"PAUSE", "DONE"}
+                    and parsed.decision.route not in state.get("roles", {})
+                )
+                or parsed.decision.handoff != expected
+            ):
+                return False
+        try:
+            self._validated_report_evidence(state, hop, expected)
+        except (RouteContractError, OSError):
+            return True
+        return False
 
     def _terminal_route_evidence(
         self,
@@ -10893,7 +10950,11 @@ class CDPAWorker:
             )
         finally:
             wait.pop("resume_allow_missing_completion_action", None)
-        if missing_terminal_result and decision.reason in {"empty_terminal_observing", "result_stability"}:
+        if missing_terminal_result and decision.reason in {
+            "empty_terminal_observing",
+            "result_stability",
+            "report_file_settling",
+        }:
             return  # Keep Resume pending until the controller verifies stability.
         if state.get("status") == "BLOCKED" or (
             missing_terminal_result and decision.action is Action.WAIT
