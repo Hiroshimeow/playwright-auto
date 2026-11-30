@@ -570,6 +570,51 @@ def test_periodic_self_evolution_scheduler_interval_and_active_guard(tmp_path: P
     assert created_next["task_id"] != created["task_id"]
 
 
+@pytest.mark.parametrize(
+    ("team_base", "status", "should_block"),
+    [
+        ("cdpa-self-evolution-followup-p04", "RUNNING", True),
+        ("cdpa-self-evolution-followup-p04", "DONE", False),
+        ("cdpa-self-evolutionary", "RUNNING", False),
+    ],
+)
+def test_periodic_self_evolution_scheduler_recognizes_exact_team_family_boundary(
+    tmp_path: Path,
+    team_base: str,
+    status: str,
+    should_block: bool,
+):
+    config = load_cdpa_config(
+        _enable_retrospective_config(
+            tmp_path,
+            retrospective_enabled=True,
+            evolution_enabled=True,
+            evolution_interval_minutes=180.0,
+            evolution_browser_endpoint_id="9202",
+        ),
+        repository_root=tmp_path,
+    )
+    store = TaskStore(config)
+    store.endpoints.add("http://127.0.0.1:9202", endpoint_id="9202")
+    now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    record_retrospective_feedback(
+        {"task_id": "t-family-guard", "team": "obs-team", "repository": str(tmp_path)},
+        response_text="Status: ISSUES_FOUND\n- **Component:** `CDPA`\n- **Problem & Evidence:** family guard\n",
+        plans_root=config.plans_root,
+        central_report_path=config.retrospective_feedback_path,
+        now=now.isoformat(),
+    )
+
+    created = maybe_schedule_periodic_self_evolution(
+        config=config,
+        store=store,
+        existing_tasks=[{"team_base": team_base, "status": status}],
+        now=now,
+    )
+
+    assert (created is None) is should_block
+
+
 def test_prepare_execution_endpoint_never_blocks_terminal_task_on_endpoint_mismatch(tmp_path: Path):
     config = load_cdpa_config(
         _enable_retrospective_config(tmp_path, retrospective_enabled=True),

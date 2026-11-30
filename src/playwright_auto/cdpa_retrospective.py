@@ -243,7 +243,10 @@ def has_active_evolution_task(tasks: Iterable[Mapping[str, Any]]) -> bool:
         if is_independent_task(task):
             continue
         team_base = str(task.get("team_base") or task.get("team") or "")
-        if team_base != DEFAULT_EVOLUTION_TEAM_BASE:
+        if (
+            team_base != DEFAULT_EVOLUTION_TEAM_BASE
+            and not team_base.startswith(f"{DEFAULT_EVOLUTION_TEAM_BASE}-")
+        ):
             continue
         if str(task.get("status") or "").upper() not in {"DONE", "STOPPED", "CANCELED"}:
             return True
