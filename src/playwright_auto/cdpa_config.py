@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from .chatgpt_model_gate import (
+    DEFAULT_MODEL_PREFERENCE,
+    DEFAULT_THINKING_EFFORT,
+    normalize_model_preference,
+    normalize_thinking_effort,
+)
 from .cdpa_retrospective import (
     DEFAULT_EVOLUTION_INTERVAL_MINUTES,
     DEFAULT_FEEDBACK_REPORT_REL,
@@ -47,6 +53,8 @@ def _positive(value: Any, name: str, *, integer: bool = False) -> float | int:
         parsed = int(value) if integer else float(value)
     except (TypeError, ValueError) as exc:
         raise CDPAConfigError(f"{name} must be numeric") from exc
+    if not math.isfinite(parsed):
+        raise CDPAConfigError(f"{name} must be finite")
     if parsed <= 0:
         raise CDPAConfigError(f"{name} must be positive")
     return parsed
@@ -157,6 +165,8 @@ class CDPAConfig:
     delay_maximum_seconds: float
     delay_multipliers: Mapping[str, float]
     browser_endpoints: tuple[Mapping[str, Any], ...] = ()
+    default_model: str = DEFAULT_MODEL_PREFERENCE
+    default_thinking_effort: str = DEFAULT_THINKING_EFFORT
     retrospective_enabled: bool = False
     retrospective_feedback_path: Path = Path(DEFAULT_FEEDBACK_REPORT_REL)
     evolution_enabled: bool = False
@@ -294,6 +304,13 @@ def load_cdpa_config(
         _resolve(root, value, "repositories.allowed_roots") for value in allowed_raw
     )
 
+    try:
+        default_model = normalize_model_preference(browser.get("default_model"))
+        default_thinking_effort = normalize_thinking_effort(
+            browser.get("default_thinking_effort")
+        )
+    except ValueError as exc:
+        raise CDPAConfigError(str(exc)) from exc
     retrospective_enabled = bool(retrospective.get("enabled", False))
     retrospective_feedback_path = _resolve(
         root,
@@ -307,12 +324,8 @@ def load_cdpa_config(
             "retrospective.evolution_interval_minutes",
         )
     )
-    if not math.isfinite(evolution_interval_minutes):
-        raise CDPAConfigError("retrospective.evolution_interval_minutes must be finite")
     raw_evo_ep = retrospective.get("evolution_browser_endpoint_id")
-    evolution_browser_endpoint_id = (
-        str(raw_evo_ep).strip() or None if raw_evo_ep is not None else None
-    )
+    evolution_browser_endpoint_id = str(raw_evo_ep).strip() or None if raw_evo_ep is not None else None
 
     return CDPAConfig(
         repository_root=root,
@@ -379,6 +392,8 @@ def load_cdpa_config(
         delay_minimum_seconds=minimum,
         delay_maximum_seconds=maximum,
         delay_multipliers=delay_multipliers,
+        default_model=default_model,
+        default_thinking_effort=default_thinking_effort,
         retrospective_enabled=retrospective_enabled,
         retrospective_feedback_path=retrospective_feedback_path,
         evolution_enabled=evolution_enabled,

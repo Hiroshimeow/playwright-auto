@@ -325,7 +325,7 @@ def test_pristine_stop_needs_no_browser_and_survives_reload_and_replacement_retr
     assert first['replacement']['task_id'] == second['replacement']['task_id']
 
 
-def test_restart_team_stops_first_and_replays_to_the_same_fresh_team(tmp_path):
+def test_restart_team_spawns_first_stops_parent_and_replays_to_same_fresh_team(tmp_path):
     from test_cdpa_temporary_workflow import _temporary_task
 
     store, state, worker = _temporary_task(tmp_path, task_id="restart-exact-team")
@@ -343,25 +343,18 @@ def test_restart_team_stops_first_and_replays_to_the_same_fresh_team(tmp_path):
     def enqueue(key, version=None):
         return worker.runtime_db.enqueue_command(
             command_id=key, idempotency_key=key, kind="task_control", task_id=state["task_id"],
-            payload={"action": "restart_team", "confirmed": True}, expected_task_version=version,
+            payload={"action": "restart_team", "confirmed": True, "restart_team_mode": "fresh"},
+            expected_task_version=version,
         )
 
     first = enqueue("restart-first")
-    applied = worker.dispatch_command_once()
-    requested = store.load(path)
-    assert requested["status"] == "BLOCKED"
-    assert requested["controls"] and requested["controls"][-1]["action"] == "stop", applied
-    assert not any(item.get("replaces_task_id") == state["task_id"] for item in store.discover())
-    worker.runtime_db.requeue_running_commands()
     result = worker.dispatch_command_once()
-    assert result["status"] == "running", result
-    asyncio.run(worker._apply_control(requested, StopActions(missing=True), path))
+    assert result["status"] == "applied", result
     stopped = store.load(path)
     assert stopped["status"] == "STOPPED"
-    worker._sync_control_commands(stopped)
-    result = worker.runtime_db.get_command(first["command_id"])
-    assert result["status"] == "applied", result
+    assert stopped["cleanup"]["state"] == "STOP_RELEASED"
     successor = store.load_task_id(result["result"]["task_id"])
+    assert successor["status"] == "INBOX"
     assert successor["team"] != state["team"]
     for field in ("task_text", "repository", "browser_endpoint_id", "conversation_mode", "initial_roles"):
         assert successor[field] == state[field]

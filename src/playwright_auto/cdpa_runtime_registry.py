@@ -154,6 +154,7 @@ class CDPARuntimeRegistry:
     tasks_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     paths_by_id: dict[str, Path] = field(default_factory=dict)
     dependency_children: dict[str, set[str]] = field(default_factory=dict)
+    replacement_children: dict[str, set[str]] = field(default_factory=dict)
     team_members: dict[str, set[str]] = field(default_factory=dict)
     immutable_task_ids: set[str] = field(default_factory=set)
     cleanup_idle_seconds: float = 3600.0
@@ -181,6 +182,9 @@ class CDPARuntimeRegistry:
             registry.team_members.setdefault(team, set()).add(task_id)
             for parent_id in state.get("depends_on_task_ids") or []:
                 registry.dependency_children.setdefault(str(parent_id), set()).add(task_id)
+            replaces_id = str(state.get("replaces_task_id") or "").strip()
+            if replaces_id:
+                registry.replacement_children.setdefault(replaces_id, set()).add(task_id)
         registry.immutable_task_ids = {
             str(state.get("replaces_task_id"))
             for state in registry.tasks_by_id.values()
@@ -231,17 +235,29 @@ class CDPARuntimeRegistry:
         return True
 
     def _deadline(self, task_id: str, state: Mapping[str, Any], now: float) -> float | None:
-        if task_id in self.immutable_task_ids:
-            return None
         controls = state.get("controls") if isinstance(state.get("controls"), list) else []
+        cleanup = state.get("cleanup") if isinstance(state.get("cleanup"), Mapping) else {}
+        cleanup_state = str(cleanup.get("state") or "ACTIVE").upper()
+        status = str(state.get("status") or "INBOX").upper()
+        if task_id in self.immutable_task_ids:
+            if (
+                status == "STOPPED"
+                and cleanup_state == "CLEARING"
+                and any(
+                    isinstance(item, Mapping)
+                    and item.get("status") == "requested"
+                    and item.get("action") == "clear_team"
+                    for item in controls
+                )
+            ):
+                return now + MINIMUM_DEADLINE_SECONDS
+            return None
         if (
             next_recovering_resume_control(state) is not None
             or pause_superseding_recovering_resume(state) is not None
             or any(isinstance(item, Mapping) and item.get("status") == "requested" for item in controls)
         ):
             return now + MINIMUM_DEADLINE_SECONDS
-        cleanup = state.get("cleanup") if isinstance(state.get("cleanup"), Mapping) else {}
-        cleanup_state = str(cleanup.get("state") or "ACTIVE").upper()
         report_check = held_report_check(state, now)
         report_due = max(report_check[1], now + MINIMUM_DEADLINE_SECONDS) if report_check else None
         if bool(cleanup.get("retry_suppressed")):
@@ -252,7 +268,6 @@ class CDPARuntimeRegistry:
             return min(cleanup_due, report_due) if report_due is not None else cleanup_due
         if cleanup_state == "CLEARING":
             return now + MINIMUM_DEADLINE_SECONDS
-        status = str(state.get("status") or "INBOX").upper()
         if status in TERMINAL:
             retro = state.get("retrospective")
             if isinstance(retro, Mapping) and str(retro.get("status") or "").lower() in {
@@ -298,12 +313,35 @@ class CDPARuntimeRegistry:
         ):
             return now + MINIMUM_DEADLINE_SECONDS
         if status == "WAITING":
-            if str(state.get("waiting_code") or "") == "async_callback":
+            waiting_code = str(state.get("waiting_code") or "")
+            if waiting_code == "async_callback":
                 return (
                     now + MINIMUM_DEADLINE_SECONDS
                     if self._teamtask_continuation_ready(state)
                     else None
                 )
+            if waiting_code == "predecessor_stop":
+                predecessor = self.tasks_by_id.get(str(state.get("replaces_task_id") or ""))
+                if predecessor is None:
+                    return now + MINIMUM_DEADLINE_SECONDS
+                pred_cleanup = (
+                    predecessor.get("cleanup")
+                    if isinstance(predecessor.get("cleanup"), Mapping)
+                    else {}
+                )
+                pred_state = str(pred_cleanup.get("state") or "ACTIVE").upper()
+                if pred_state in {"STOP_RELEASED", "CLEARED"}:
+                    return (
+                        now + MINIMUM_DEADLINE_SECONDS
+                        if self._dependencies_ready(state) and self._team_ready(task_id, state)
+                        else None
+                    )
+                if bool(pred_cleanup.get("retry_suppressed")):
+                    return None
+                pred_retry_at = _timestamp(pred_cleanup.get("next_retry_at"))
+                if pred_cleanup.get("next_retry_at") is not None and pred_retry_at is not None:
+                    return max(pred_retry_at, now + MINIMUM_DEADLINE_SECONDS)
+                return now + MINIMUM_DEADLINE_SECONDS
             if self._dependencies_ready(state) and self._team_ready(task_id, state):
                 return now + MINIMUM_DEADLINE_SECONDS
             return None
@@ -327,6 +365,7 @@ class CDPARuntimeRegistry:
     def affected_by(self, task_id: str) -> set[str]:
         affected = {task_id}
         affected.update(self.dependency_children.get(task_id, ()))
+        affected.update(self.replacement_children.get(task_id, ()))
         # TeamTask-source continuation links are derived from canonical task state;
         # do not persist a parallel dependency graph.
         for target_id, target in self.tasks_by_id.items():
@@ -362,12 +401,17 @@ class CDPARuntimeRegistry:
             self.team_members.get(previous_team, set()).discard(task_id)
             for children in self.dependency_children.values():
                 children.discard(task_id)
+            for children in self.replacement_children.values():
+                children.discard(task_id)
         current = dict(state)
         self.tasks_by_id[task_id] = current
         self.paths_by_id[task_id] = Path(str(current["manifest_path"])).expanduser().resolve()
         self.team_members.setdefault(str(current.get("team") or ""), set()).add(task_id)
         for parent_id in current.get("depends_on_task_ids") or []:
             self.dependency_children.setdefault(str(parent_id), set()).add(task_id)
+        replaces_id = str(current.get("replaces_task_id") or "").strip()
+        if replaces_id:
+            self.replacement_children.setdefault(replaces_id, set()).add(task_id)
         self.immutable_task_ids = {
             str(item.get("replaces_task_id"))
             for item in self.tasks_by_id.values()

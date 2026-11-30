@@ -61,6 +61,11 @@ from .chatgpt_response_projection import (
     RESPONSE_PROJECTION_JS,
     RETRY_RESOLVER_JS,
 )
+from .chatgpt_model_gate import (
+    DEFAULT_MODEL_PREFERENCE,
+    DEFAULT_THINKING_EFFORT,
+    ensure_model_and_effort_locked as _ensure_model_and_effort_locked,
+)
 from .chatgpt_models import (
     ChatGPTSnapshot,
     ChatGPTState,
@@ -2411,6 +2416,9 @@ class ChatGPTPage:
         self.timeout_ms = timeout_ms
         self.binding: PageBinding | None = None
         self.model_effort_gate_required = False
+        self.target_model = DEFAULT_MODEL_PREFERENCE
+        self.target_effort = DEFAULT_THINKING_EFFORT
+        self._fallback_model_active = False
         self.temporary_chat = False
         self._owned_composer_text: str | None = None
         self._frontend_identity_task: asyncio.Future[dict[str, str] | None] | None = None
@@ -3787,94 +3795,26 @@ class ChatGPTPage:
         return snapshot
 
     async def verify_model_effort(self) -> str | None:
-        """Read the required model effort on the owned tab without changing it."""
+        """Read the required model/effort on the owned tab without changing it."""
         async with self.mutation_guard():
             snapshot = await self.assert_ownership()
             return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=False)
 
+    async def ensure_model_effort(self) -> str | None:
+        """Ensure required model/effort (or Free Think toggle) on an empty owned tab."""
+        async with self.mutation_guard():
+            snapshot = await self.assert_ownership()
+            return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=True)
+
     async def _ensure_selfrepair_model_effort_locked(
         self, snapshot: ChatGPTSnapshot, *, allow_change: bool = True
     ) -> str | None:
-        """Verify High/Extra High or Pro on this exact G6 Solo page before editing/Send.
-
-        Fail closed when the model picker is missing or ambiguous. No model
-        change after a composer draft or an accepted Send.
-        """
-        if not self.model_effort_gate_required:
-            return None
-
-        picker = self.page.get_by_role("button", name="Select ChatGPT model")
-
-        async def read_effort() -> str | None:
-            try:
-                if await picker.count() != 1 or not await picker.is_visible():
-                    return None
-                text = " ".join((await picker.inner_text()).split())
-            except Exception:
-                return None
-            # The compact picker drops the legacy "Thinking effort" prefix.
-            # Match the whole label so an unknown option ending in "High" cannot pass.
-            match = re.fullmatch(
-                r"(?:Thinking effort )?(?:[0-9]+(?:\.[0-9]+)* )?(Extra High|High|Pro|Medium|Low)",
-                text,
-            )
-            if match is None:
-                return None
-            effort = match[1]
-            return "below_high" if effort in {"Medium", "Low"} else effort
-
-        effort = await read_effort()
-        if effort in {"High", "Extra High", "Pro"}:
-            await record_page_action(self.page, "model_gate", "verified", detail=effort)
-            return effort
-        if effort != "below_high" or not allow_change:
-            raise ModelVerificationError(
-                "model_verification_blocked: exact task tab does not show High/Extra High/Pro"
-            )
-        if str(getattr(snapshot, "composer_text", "") or "").strip() or getattr(
-            snapshot, "attachment_markers", ()
-        ):
-            raise ModelVerificationError(
-                "model_verification_blocked: cannot switch model with a composer draft"
-            )
-
-        # The supported G6 UI has a visible Power menu and a five-position
-        # effort slider. Only the owned page may be changed; reverify after it.
-        stage = "open model picker"
-        try:
-            power = self.page.locator('[role="menuitem"][aria-label="Power"]')
-            slider = power.locator('[role="slider"]')
-            for _ in range(3):
-                stage = "open model picker"
-                await picker.click()
-                if await power.count() != 1:
-                    raise ModelVerificationError("model_verification_blocked: Power menu unavailable")
-                if await slider.count() != 1:
-                    await power.press("Escape")
-                    raise ModelVerificationError("model_verification_blocked: Effort slider unavailable")
-                stage = "change effort and close model picker"
-                await power.press("ArrowRight")
-                # On the compact UI the open picker displays only "Thinking effort".
-                await power.press("Escape")
-                await asyncio.sleep(0.25)
-                effort = await read_effort()
-                if effort != "below_high":
-                    break
-            if effort not in {"High", "Extra High", "Pro"}:
-                raise ModelVerificationError("model_verification_blocked: High selection not observable")
-            stage = "verify owned page after model selection"
-            after = await self.assert_ownership()
-            for name in ("page_id", "page_role", "page_team", "page_task_id"):
-                if getattr(after, name, None) != getattr(snapshot, name, None):
-                    raise PageOwnershipError("owned page identity changed during model selection")
-        except (ModelVerificationError, PageOwnershipError, TaskBindingError):
-            raise
-        except Exception as exc:
-            raise ModelVerificationError(
-                f"model_verification_blocked: could not {stage} ({type(exc).__name__})"
-            ) from exc
-        await record_page_action(self.page, "model_gate", "verified", detail=effort)
-        return effort
+        """Enforce Free Think toggle or Paid model/thinking-effort on this exact tab."""
+        return await _ensure_model_and_effort_locked(
+            self,
+            snapshot,
+            allow_change=allow_change,
+        )
 
     async def set_text(
         self,

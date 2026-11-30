@@ -326,3 +326,17 @@ def test_pending_stop_writer_cleanup_and_attached_clear_keep_retry_deadline():
         registry = CDPARuntimeRegistry.hydrate([stopped], now=1000)
         assert registry.next_due_at() == 1020
         assert registry.due_task_ids(1020) == ('stopped',)
+
+
+def test_immutable_clearing_predecessor_with_requested_clear_team_is_due():
+    old = task('old', status='STOPPED', updated_at='1970-01-01T00:00:00+00:00')
+    old['cleanup'] = {'state': 'CLEARING', 'phase': 'writer_stop_pending', 'retry_suppressed': True}
+    replacement = task('replacement', status='WAITING')
+    replacement['replaces_task_id'] = 'old'
+    replacement['waiting_code'] = 'predecessor_stop'
+    registry = CDPARuntimeRegistry.hydrate([old, replacement], now=1000.0)
+    assert registry.due_task_ids(2000.0) == ()
+
+    old['controls'] = [{'control_id': 9, 'action': 'clear_team', 'status': 'requested'}]
+    registry.update_task(old, now=1001.0)
+    assert registry.due_task_ids(1001.5) == ('old',)

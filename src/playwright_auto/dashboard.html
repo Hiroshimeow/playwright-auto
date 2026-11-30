@@ -143,6 +143,27 @@
           <p class="form-help" data-solo-only hidden>Solo stays pinned to the selected endpoint for its durable conversation.</p>
         </section>
 
+        <section class="create-section" data-create-section="model-effort" aria-labelledby="create-model-title">
+          <div class="create-section-heading">
+            <span class="create-section-index">02b</span>
+            <div><p class="eyebrow">Model &amp; effort</p><h3 id="create-model-title">Select paid model and thinking effort</h3></div>
+          </div>
+          <div class="form-grid">
+            <label>Model<select name="model_preference">
+              <option value="5.6" selected>GPT-5.6 (fallback Latest)</option>
+              <option value="latest">Latest</option>
+              <option value="6.2">GPT-6.2</option>
+              <option value="6">GPT-6</option>
+            </select></label>
+            <label>Thinking effort<select name="thinking_effort">
+              <option value="xhigh" selected>Extra High (xhigh)</option>
+              <option value="high">High</option>
+              <option value="pro">Pro</option>
+            </select></label>
+          </div>
+          <p class="form-help">Paid tabs select GPT-5.6 (falling back to Latest if unavailable) and the chosen effort. Free Think-toggle endpoints enable Think automatically.</p>
+        </section>
+
         <section class="create-section" data-create-section="solo-task" data-solo-only hidden aria-labelledby="create-solo-title">
           <div class="create-section-heading">
             <span class="create-section-index">03</span>
@@ -206,6 +227,33 @@
       <footer class="dialog-actions">
         <button type="button" class="button" data-close-change-goal>Cancel</button>
         <button type="submit" class="button primary">Save goal</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="restart-team-dialog" class="create-dialog">
+    <form id="restart-team-form" method="dialog" class="create-form">
+      <header class="secondary-header">
+        <div><p class="eyebrow">Workflow recovery</p><h2>Restart team</h2></div>
+        <button type="button" class="button icon-button" data-close-restart-team aria-label="Close restart team dialog">Close</button>
+      </header>
+      <input type="hidden" name="task_id">
+      <input type="hidden" name="expected_task_version">
+      <input type="hidden" name="role">
+      <p id="restart-team-caption" class="form-help"></p>
+      <div class="action-options">
+        <label class="mode-option">
+          <input type="radio" name="restart_team_mode" value="fresh" checked>
+          <span><strong>Mode 1 — Fresh team from start role (PLAN)</strong><br><small>Brand-new team, idempotency task ID, and new report folder with the same goal. Starts from the start role (PLAN) so it can inspect existing code on disk and continue cleanly.</small></span>
+        </label>
+        <label class="mode-option">
+          <input type="radio" name="restart_team_mode" value="reuse_reports">
+          <span><strong>Mode 2 — New team reusing prior reports (team-wide Restart Role)</strong><br><small>Brand-new team, task ID, and new report folder, carrying prior verified reports and continuing from the latest active role in fresh browser chats.</small></span>
+        </label>
+      </div>
+      <footer class="dialog-actions">
+        <button type="button" class="button" data-close-restart-team>Cancel</button>
+        <button type="submit" class="button primary">Spawn restarted team</button>
       </footer>
     </form>
   </dialog>

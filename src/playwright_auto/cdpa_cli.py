@@ -19,6 +19,10 @@ from urllib.request import Request, urlopen
 from .cdpa_config import CDPAConfig, load_cdpa_config
 from .cdpa_identity import validate_task_id
 from .cdpa_runtime_db import RuntimeDB
+from .chatgpt_model_gate import (
+    normalize_model_preference,
+    normalize_thinking_effort,
+)
 
 
 _BOOTSTRAP_UNSET = object()
@@ -128,7 +132,15 @@ def submit_task(
     goal: str | None = None,
     conversation_url: str | None = None,
     roles: Sequence[str] = (),
+    model_preference: str | None = None,
+    thinking_effort: str | None = None,
 ) -> Mapping[str, Any]:
+    normalized_model = (
+        normalize_model_preference(model_preference) if model_preference is not None else None
+    )
+    normalized_effort = (
+        normalize_thinking_effort(thinking_effort) if thinking_effort is not None else None
+    )
     mode = str(workflow_mode or "team").strip().lower()
     if mode == "solo":
         if not solo_role or not str(solo_role).strip():
@@ -153,6 +165,10 @@ def submit_task(
             payload["conversation_url"] = str(conversation_url).strip()
         if repository is not None:
             payload["repository"] = str(repository.expanduser().resolve())
+        if normalized_model is not None:
+            payload["model_preference"] = normalized_model
+        if normalized_effort is not None:
+            payload["thinking_effort"] = normalized_effort
         return _post(
             config,
             "/api/tasks",
@@ -182,6 +198,10 @@ def submit_task(
         payload["required_browser_endpoint_id"] = required_browser_endpoint_id
     if bootstrap_id is not _BOOTSTRAP_UNSET:
         payload["bootstrap_id"] = bootstrap_id
+    if normalized_model is not None:
+        payload["model_preference"] = normalized_model
+    if normalized_effort is not None:
+        payload["thinking_effort"] = normalized_effort
     return _post(
         config,
         "/api/tasks",
@@ -769,6 +789,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="pin the whole workflow team to this browser endpoint ID, port, host:port, or CDP URL",
     )
     parser.add_argument(
+        "--model",
+        dest="model_preference",
+        default=None,
+        help="preferred ChatGPT model on paid pickers (default: 5.6, fallback: Latest; options: 5.6, latest, 6.2, 6)",
+    )
+    parser.add_argument(
+        "--effort", "--thinking-effort",
+        dest="thinking_effort",
+        default=None,
+        help="required ChatGPT thinking effort on paid pickers (default: xhigh; options: xhigh, high, pro)",
+    )
+    parser.add_argument(
         "--depends-on",
         action="append",
         default=[],
@@ -971,6 +1003,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 idempotency_key=args.idempotency_key,
                 conversation_url=args.conversation_url,
                 roles=team_roles,
+                model_preference=args.model_preference,
+                thinking_effort=args.thinking_effort,
             )
             mode = "created"
         else:
@@ -989,6 +1023,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--temp and --browser are invalid in taskless resume mode; "
                     "--solo, --goal, and --conversation-url are also invalid"
                 )
+            if args.model_preference is not None or args.thinking_effort is not None:
+                raise ValueError("--model and --effort are invalid in taskless resume mode")
             if new_roles or team_roles or args.new_all or dependencies or args.upload:
                 raise ValueError(
                     "--new, --roles, --new-all, --depends-on, and --upload are invalid in taskless resume mode"

@@ -226,7 +226,9 @@ def test_unresolved_accepted_send_recovers_by_reconciliation_not_resend(tmp_path
     )
     state.update(status="BLOCKED", block_code="accepted_conversation_identity_unresolved", block_retryable=False)
 
-    assert workflow_control_eligibility(state, "restart_role", role="PLAN")["eligible"] is False
+    restart_elig = workflow_control_eligibility(state, "restart_role", role="PLAN")
+    assert restart_elig["eligible"] is True
+    assert restart_elig["requires_confirmation"] is True
     assert workflow_control_eligibility(state, "new_chat", role="PLAN")["eligible"] is False
     assert workflow_control_eligibility(state, "retry")["eligible"] is False
     assert workflow_control_eligibility(state, "route_plan")["eligible"] is True

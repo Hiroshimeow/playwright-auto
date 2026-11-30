@@ -33,6 +33,9 @@ const roots = {
   form: document.querySelector("#create-form"),
   changeGoalDialog: document.querySelector("#change-goal-dialog"),
   changeGoalForm: document.querySelector("#change-goal-form"),
+  restartTeamDialog: document.querySelector("#restart-team-dialog"),
+  restartTeamForm: document.querySelector("#restart-team-form"),
+  restartTeamCaption: document.querySelector("#restart-team-caption"),
   dependencyOptions: document.querySelector("#dependency-options"),
   reuseTeam: document.querySelector('#create-form select[name="reuse_team"]'),
   requestedTeam: document.querySelector('#create-form input[name="requested_team"]'),
@@ -1377,6 +1380,29 @@ function closeChangeGoal() {
   if (roots.changeGoalDialog.open) roots.changeGoalDialog.close();
 }
 
+function openRestartTeam(detail, {taskId, version, role = null} = {}) {
+  if (!detail && !taskId) return;
+  const resolvedTaskId = taskId || detail?.task_id || "";
+  if (!resolvedTaskId || !roots.restartTeamDialog || !roots.restartTeamForm) return;
+  roots.restartTeamForm.elements.task_id.value = resolvedTaskId;
+  roots.restartTeamForm.elements.expected_task_version.value = String(version ?? detail?.version ?? 0);
+  roots.restartTeamForm.elements.role.value = role || "";
+  const hasReports = Boolean((detail?.reports || []).length);
+  const modeInput = roots.restartTeamForm.querySelector('input[name="restart_team_mode"][value="fresh"]');
+  if (modeInput) modeInput.checked = true;
+  if (roots.restartTeamCaption) {
+    const label = detail?.team ? `${detail.team} (${resolvedTaskId})` : resolvedTaskId;
+    roots.restartTeamCaption.textContent = hasReports
+      ? `Spawns replacement team for ${label} first, then stops the old team. Prior reports detected (${detail.reports.length}).`
+      : `Spawns replacement team for ${label} first, then stops the old team. No prior verified reports detected; Mode 1 recommended.`;
+  }
+  roots.restartTeamDialog.showModal();
+}
+
+function closeRestartTeam() {
+  if (roots.restartTeamDialog?.open) roots.restartTeamDialog.close();
+}
+
 function openBrowserManager(focusAdd = false) {
   if (!roots.browserDialog.open) roots.browserDialog.showModal();
   if (focusAdd) requestAnimationFrame(() => roots.browserManager.querySelector('[data-browser-add] input[name="address"]')?.focus());
@@ -1584,8 +1610,19 @@ roots.detail.addEventListener("click", async event => {
       toast(control.dataset.disabledReason);
       return;
     }
-    if (control.dataset.control === "restart_team"
-      && !window.confirm("Stop this team and start a fresh replacement with the same goal and setup?")) return;
+    if (
+      control.dataset.control === "restart_role"
+      && (control.dataset.requiresConfirmation === "true" || detail?.status === "STOPPED")
+      && !window.confirm(control.dataset.confirmReason || "Abandon current active turn and restart this role in a new chat?")
+    ) return;
+    if (control.dataset.control === "restart_team") {
+      openRestartTeam(detail, {
+        taskId,
+        version: control.dataset.version,
+        role: selectedRole(state),
+      });
+      return;
+    }
     if (control.dataset.control === "increase_route_limits") {
       const minimum = Number(control.dataset.minimumLimit);
       const answer = window.prompt(`Enter a new limit of at least ${minimum}.`, String(minimum));
@@ -1636,7 +1673,7 @@ roots.detail.addEventListener("click", async event => {
         action: control.dataset.control,
         role: selectedRole(state),
         expected_task_version: Number(control.dataset.version),
-        confirmed: ["stop", "restart_team", "clear_team", "archive_worktree"].includes(control.dataset.control),
+        confirmed: ["stop", "restart_team", "clear_team", "archive_worktree"].includes(control.dataset.control) || (control.dataset.control === "restart_role" && control.dataset.requiresConfirmation === "true"),
       },
       label: `${control.textContent} · ${detail?.team || taskId}`,
     });
@@ -1902,6 +1939,8 @@ roots.form.addEventListener("submit", event => {
   }
   const requestedTeam = String(values.get("requested_team") || "").trim();
   const browserEndpointId = String(values.get("browser_endpoint_id") || "").trim();
+  const modelPreference = String(values.get("model_preference") || "").trim();
+  const thinkingEffort = String(values.get("thinking_effort") || "").trim();
   let body;
   if (mode === "solo") {
     const role = String(values.get("solo_role") || "").trim();
@@ -1915,6 +1954,8 @@ roots.form.addEventListener("submit", event => {
       goal: String(values.get("goal") || "").trim(),
       browser_endpoint_id: browserEndpointId,
     };
+    if (modelPreference) body.model_preference = modelPreference;
+    if (thinkingEffort) body.thinking_effort = thinkingEffort;
     if (existingSolo) body.conversation_url = conversationUrl;
     else {
       body.task = task;
@@ -1935,6 +1976,8 @@ roots.form.addEventListener("submit", event => {
     };
     body.roles = selectedWorkflowRoles();
     if (browserEndpointId) body.browser_endpoint_id = browserEndpointId;
+    if (modelPreference) body.model_preference = modelPreference;
+    if (thinkingEffort) body.thinking_effort = thinkingEffort;
     if (values.get("temporary") === "on") body.temporary = true;
     if (reuseTeam) body.reuse_team = reuseTeam;
     else if (requestedTeam) body.requested_team = requestedTeam;
@@ -2152,6 +2195,40 @@ for (const close of document.querySelectorAll("[data-close-change-goal]")) {
 roots.changeGoalDialog.addEventListener("click", event => {
   if (event.target === roots.changeGoalDialog) closeChangeGoal();
 });
+
+if (roots.restartTeamForm) {
+  roots.restartTeamForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const values = new FormData(roots.restartTeamForm);
+    const taskId = String(values.get("task_id") || "").trim();
+    const expected = Number(values.get("expected_task_version"));
+    const role = String(values.get("role") || "").trim() || null;
+    const mode = String(values.get("restart_team_mode") || "fresh").trim();
+    if (!taskId) return;
+    queueCommand({
+      kind: "restart_team",
+      taskId,
+      endpoint: `/api/tasks/${encodeURIComponent(taskId)}/controls`,
+      body: {
+        action: "restart_team",
+        role,
+        expected_task_version: expected,
+        confirmed: true,
+        restart_team_mode: mode,
+      },
+      label: `Restart team (${mode === "reuse_reports" ? "reuse reports" : "fresh"}) · ${state.selectedDetail?.team || taskId}`,
+    });
+    closeRestartTeam();
+  });
+}
+for (const close of document.querySelectorAll("[data-close-restart-team]")) {
+  close.addEventListener("click", closeRestartTeam);
+}
+if (roots.restartTeamDialog) {
+  roots.restartTeamDialog.addEventListener("click", event => {
+    if (event.target === roots.restartTeamDialog) closeRestartTeam();
+  });
+}
 
 roots.browserDialog.addEventListener("click", event => {
   if (event.target === roots.browserDialog) closeBrowserManager();

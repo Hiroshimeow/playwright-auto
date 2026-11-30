@@ -782,6 +782,15 @@ class RuntimeDB:
             )
             return int(cursor.rowcount)
 
+    def requeue_command(self, command_id: str) -> bool:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                "UPDATE command_queue SET status='queued', started_at=NULL "
+                "WHERE command_id=? AND status='running'",
+                (command_id,),
+            )
+            return cursor.rowcount > 0
+
     @staticmethod
     def _command_row(row: sqlite3.Row) -> dict[str, Any]:
         status = str(row["status"])

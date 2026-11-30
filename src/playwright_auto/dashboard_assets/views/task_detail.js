@@ -7,7 +7,7 @@ function el(tag, value, className) {
   return node;
 }
 
-function button(action, label, task, {disabled = false, emphasized = false, reason = null} = {}) {
+function button(action, label, task, {disabled = false, emphasized = false, reason = null, requiresConfirmation = false} = {}) {
   const node = el("button", label);
   node.type = "button";
   node.dataset.control = action;
@@ -17,7 +17,15 @@ function button(action, label, task, {disabled = false, emphasized = false, reas
   node.disabled = Boolean(disabled);
   if (reason) {
     node.title = String(reason);
-    node.dataset.disabledReason = String(reason);
+    if (disabled || !requiresConfirmation) {
+      node.dataset.disabledReason = String(reason);
+    }
+    if (requiresConfirmation) {
+      node.dataset.confirmReason = String(reason);
+    }
+  }
+  if (requiresConfirmation) {
+    node.dataset.requiresConfirmation = "true";
   }
   if (emphasized) node.classList.add("control-emphasis");
   return node;
@@ -256,6 +264,10 @@ function operationalStateSection(detail, endpoints = []) {
   ));
   grid.append(operationalField("Active role", detail.active_role || "None"));
   grid.append(operationalField("Action", detail.active_action || "None"));
+  if (detail.model_preference || detail.thinking_effort) {
+    const modelText = [detail.model_preference || "5.6", detail.thinking_effort || "xhigh"].join(" · ");
+    grid.append(operationalField("Model / effort", modelText));
+  }
 
   const dependencyCount = (detail.dependencies || []).length;
   if (dependencyCount) {
@@ -1091,10 +1103,12 @@ function workflowControlButton(detail, action, label) {
     eligible: false,
     reason: "Control eligibility is unavailable; refresh task state.",
   };
-  const replaced = action === "restart_team" && Boolean(detail.replacement_task_id);
+  const replaced = ["restart_team", "restart_role"].includes(action) && Boolean(detail.replacement_task_id);
+  const disabled = replaced || (action !== "restart_role" && eligibility.eligible !== true);
   return button(action, label, detail, {
-    disabled: replaced || (action !== "restart_role" && eligibility.eligible !== true),
+    disabled,
     reason: replaced ? "This team already has a replacement." : eligibility.reason || null,
+    requiresConfirmation: Boolean(eligibility.requires_confirmation),
   });
 }
 

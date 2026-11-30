@@ -925,6 +925,7 @@ class CDPATabActions:
             await existing.client.bind_task_identity(
                 task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
             )
+            await self._activate_page_lifecycle(existing.client.page)
             snapshot = await existing.client.assert_ownership()
             return AcquiredRole(
                 client=existing.client,
@@ -956,6 +957,7 @@ class CDPATabActions:
             await client.bind_task_identity(
                 task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
             )
+            await self._activate_page_lifecycle(client.page)
             snapshot = await client.assert_ownership()
             assert client.binding is not None
             return AcquiredRole(
@@ -1087,6 +1089,7 @@ class CDPATabActions:
                 str(manifest["team"]),
                 binding_id=str(record.get("binding_id") or "") or None,
             )
+            await self._activate_page_lifecycle(client.page)
             snapshot = await client.assert_ownership()
             assert client.binding is not None
             return AcquiredRole(

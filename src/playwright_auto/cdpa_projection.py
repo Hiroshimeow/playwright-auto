@@ -1694,6 +1694,8 @@ def build_task_projection(
         "active_hop_id": raw.get("active_hop_id"),
         "active_action": raw.get("active_action"),
         "conversation_mode": raw.get("conversation_mode"),
+        "model_preference": str(raw.get("model_preference") or "").strip() or None,
+        "thinking_effort": str(raw.get("thinking_effort") or "").strip() or None,
         "requested_browser_endpoint_id": (
             None
             if independent is not None

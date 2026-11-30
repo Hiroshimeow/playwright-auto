@@ -169,7 +169,8 @@ def test_projection_splits_public_and_private_data(tmp_path: Path):
     assert eligibility["pause"]["eligible"] is True
     assert eligibility["resume"]["eligible"] is True
     assert eligibility["retry"]["eligible"] is False
-    assert eligibility["restart_role"]["eligible"] is False
+    assert eligibility["restart_role"]["eligible"] is True
+    assert eligibility["restart_role"]["requires_confirmation"] is True
     assert eligibility["new_chat"]["eligible"] is False
     assert eligibility["open_tab"]["eligible"] is True
     assert eligibility["route_plan"]["eligible"] is False

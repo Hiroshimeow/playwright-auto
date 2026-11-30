@@ -1238,27 +1238,42 @@ class ConversationWriterLease:
             connection.commit()
             return self._binding_projection(binding)
 
-    def _attempts_for_binding(
+    def _attempt_records_for_binding(
         self, connection: Any, binding_id: str
     ) -> list[dict[str, Any]]:
         rows = connection.execute(
-            "SELECT payload_json FROM command_queue WHERE kind='browser_send'"
+            "SELECT command_id, idempotency_key, payload_json FROM command_queue WHERE kind='browser_send'"
         ).fetchall()
-        attempts: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         for row in rows:
             try:
                 payload = json.loads(row["payload_json"])
             except json.JSONDecodeError:
                 continue
-            if not isinstance(payload, dict):
-                continue
-            attempt = payload.get("send_attempt")
+            attempt = payload.get("send_attempt") if isinstance(payload, dict) else None
             if (
                 isinstance(attempt, dict)
                 and attempt.get("owner_binding_id") == binding_id
             ):
-                attempts.append(dict(attempt))
-        return attempts
+                records.append({
+                    "command_id": str(row["command_id"]),
+                    "idempotency_key": str(row["idempotency_key"]),
+                    "attempt": dict(attempt),
+                })
+        return records
+
+    def _attempts_for_binding(
+        self, connection: Any, binding_id: str
+    ) -> list[dict[str, Any]]:
+        return [
+            item["attempt"]
+            for item in self._attempt_records_for_binding(connection, binding_id)
+        ]
+
+    def list_binding_attempt_records(self, binding_id: str) -> list[dict[str, Any]]:
+        """Return browser_send command metadata and send_attempt payloads for a binding."""
+        with self.db.connection() as connection:
+            return self._attempt_records_for_binding(connection, binding_id)
 
     @staticmethod
     def _release_page_claim(
@@ -1514,25 +1529,67 @@ class ConversationWriterLease:
             return result
 
     def close_binding(
-        self, binding_id: str, *, abandon: bool = False
+        self,
+        binding_id: str,
+        *,
+        abandon: bool = False,
+        abandon_intent_recorded_only: bool = False,
     ) -> dict[str, Any]:
         with self.db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             state, version = self._load_state(connection)
             binding = self._binding_or_error(state, binding_id)
+            already_sealed = binding.get("binding_status") == "sealed"
             unresolved = [
                 attempt
                 for attempt in self._attempts_for_binding(connection, binding_id)
                 if attempt.get("state") not in _TERMINAL_ATTEMPT_STATES
             ]
             if unresolved:
-                connection.rollback()
-                raise ConversationLeaseError(
-                    "WRITER_LEASE_BUSY",
-                    "writer has unresolved send evidence",
-                    retryable=True,
+                disallowed_dead_abandon = abandon_intent_recorded_only and (
+                    bool(binding.get("canonical_conversation_id"))
+                    or any(
+                        attempt.get("state") != "intent_recorded"
+                        for attempt in unresolved
+                    )
                 )
-            if binding.get("binding_status") == "sealed":
+                if not abandon or disallowed_dead_abandon:
+                    connection.rollback()
+                    raise ConversationLeaseError(
+                        "WRITER_LEASE_BUSY",
+                        "writer has unresolved send evidence",
+                        retryable=True,
+                    )
+                now = _utc_now()
+                for pending_attempt in unresolved:
+                    attempt_id = str(pending_attempt.get("attempt_id") or "")
+                    if not attempt_id:
+                        continue
+                    _, payload, attempt = self._command_attempt(connection, attempt_id)
+                    attempt["state"] = "reconciled_absent"
+                    attempt["abandoned_by_operator_reset"] = True
+                    attempt["updated_at"] = now
+                    payload["send_attempt"] = attempt
+                    connection.execute(
+                        """
+                        UPDATE command_queue
+                        SET status=?, finished_at=?, payload_json=?
+                        WHERE command_id=?
+                        """,
+                        (
+                            "applied",
+                            now,
+                            json.dumps(
+                                payload,
+                                ensure_ascii=False,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
+                            attempt_id,
+                        ),
+                    )
+                self._resolve_quarantine_after_attempt(state, binding_id)
+            elif already_sealed:
                 connection.commit()
                 return self._binding_projection(binding)
             self._release_binding_leases(state, binding)

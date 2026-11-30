@@ -24,7 +24,16 @@ class UnsafePageStateError(ChatGPTAutomationError):
 
 
 class ModelVerificationError(UnsafePageStateError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "model_verification_blocked",
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.retryable = retryable
 
 
 class ConversationTranscriptNotReadyError(UnsafePageStateError):

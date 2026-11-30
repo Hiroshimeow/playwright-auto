@@ -21,7 +21,9 @@
   "browser": {
     "cdp_url": "http://127.0.0.1:9222",
     "workspace_timeout_seconds": 15,
-    "model_effort_gate_required": true
+    "model_effort_gate_required": true,
+    "default_model": "5.6",
+    "default_thinking_effort": "xhigh"
   },
   "dashboard": {
     "url": "http://127.0.0.1:9224",
@@ -47,6 +49,13 @@
     "seed_builtins": true,
     "activation_enabled": false,
     "idle_close_seconds": 60
+  },
+  "retrospective": {
+    "enabled": true,
+    "feedback_report_path": ".plan/cdpa-improvement-feedback.md",
+    "evolution_enabled": true,
+    "evolution_interval_minutes": 180,
+    "evolution_browser_endpoint_id": "http://127.0.0.1:9202"
   },
   "cleanup": {
     "terminal_idle_seconds": 300

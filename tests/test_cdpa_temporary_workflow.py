@@ -1543,11 +1543,13 @@ def test_temporary_model_gate_resume_preserves_exact_request(tmp_path, intent_st
     async def run():
         actions = Actions()
         await worker._pre_send(state, hop, actions)
-        # Save gap: the old durable writer intent exists, but the manifest's
-        # attempt and binding fields were rolled back when the gate raised.
         before = dict(hop)
         with pytest.raises(UnsafePageStateError, match="model_verification_blocked") as error:
             await worker._sending(state, hop, actions)
+        assert worker.runtime_db.get_command_by_idempotency_key(key) is None
+        # Save gap: simulate an old durable writer intent left behind even though
+        # the manifest's attempt and binding fields were rolled back on block.
+        await worker._gate_c_prepare_browser_send(state, hop, "PLAN", actions.current)
         original = actions.current.client
         hop.clear()
         hop.update(before)

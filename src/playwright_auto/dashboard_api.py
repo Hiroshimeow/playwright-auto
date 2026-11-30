@@ -35,6 +35,10 @@ from .cdpa_materials import (
     registered_file_content,
 )
 from .cdpa_provider_runtime import ProviderInvocation, ProviderRuntimeError, select_provider
+from .chatgpt_model_gate import (
+    normalize_model_preference,
+    normalize_thinking_effort,
+)
 from .cdpa_independent import (
     normalize_agent_name,
     normalize_completion_request,
@@ -342,6 +346,8 @@ class DashboardAPI:
             "conversation_url",
             "parent_task_id",
             "start_role",
+            "model_preference",
+            "thinking_effort",
         }
         unknown = set(raw) - allowed
         if unknown:
@@ -549,6 +555,16 @@ class DashboardAPI:
                 raise APIError(400, "invalid_request", "temporary must be a boolean")
             if raw.get("temporary") is True:
                 normalized["conversation_mode"] = "temporary"
+        if "model_preference" in raw and raw.get("model_preference") is not None:
+            try:
+                normalized["model_preference"] = normalize_model_preference(raw.get("model_preference"))
+            except ValueError as exc:
+                raise APIError(400, "invalid_request", str(exc)) from exc
+        if "thinking_effort" in raw and raw.get("thinking_effort") is not None:
+            try:
+                normalized["thinking_effort"] = normalize_thinking_effort(raw.get("thinking_effort"))
+            except ValueError as exc:
+                raise APIError(400, "invalid_request", str(exc)) from exc
         if "browser_endpoint_id" in raw:
             endpoint = raw.get("browser_endpoint_id")
             if not isinstance(endpoint, str) or not endpoint.strip():
@@ -2458,8 +2474,19 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
                         "reason": raw.get("reason"),
                         "confirmed": bool(raw.get("confirmed")),
                     }
-                    if action == "restart_team" and (raw.get("confirmed") is not True or expected is None):
-                        raise APIError(400, "invalid_request", "Restart team requires confirmation and the expected task version")
+                    if action == "restart_team":
+                        if raw.get("confirmed") is not True or expected is None:
+                            raise APIError(400, "invalid_request", "Restart team requires confirmation and the expected task version")
+                        raw_mode = raw.get("restart_team_mode")
+                        if raw_mode is not None:
+                            normalized_mode = str(raw_mode).strip().lower()
+                            if normalized_mode not in {"fresh", "reuse_reports"}:
+                                raise APIError(
+                                    400,
+                                    "invalid_request",
+                                    "restart_team_mode must be 'fresh' or 'reuse_reports'",
+                                )
+                            control_payload["restart_team_mode"] = normalized_mode
                     if action == "change_role_url":
                         url = raw.get("conversation_url")
                         if expected is None or not isinstance(url, str) or not 1 <= len(url.strip()) <= 2048:

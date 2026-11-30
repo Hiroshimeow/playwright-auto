@@ -1,4 +1,4 @@
-"""Restart must wait for the existing Stop owner to release every writer."""
+"""Spawn-first Restart team preserves team continuity while serializing writer release."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from playwright_auto.cdpa_commands import workflow_control_eligibility
+from playwright_auto.cdpa_runtime_registry import CDPARuntimeRegistry
 from playwright_auto.cdpa_store import TaskStore
 from playwright_auto.cdpa_worker import CDPAWorker
 from test_cdpa_stop_writer_cleanup import StopActions, owned_binding, stop
@@ -30,7 +32,7 @@ def successors(store, state):
     return [item for item in store.discover() if item.get("replaces_task_id") == state["task_id"]]
 
 
-def pending_stop(tmp_path, *, restart_first=False):
+def pending_stop(tmp_path):
     config, store, state, worker = setup_task(tmp_path)
     path = Path(state["manifest_path"])
     writers, _ = owned_binding(worker, state, "PLAN", provisional=True)
@@ -42,45 +44,18 @@ def pending_stop(tmp_path, *, restart_first=False):
     writers.transition_attempt(attempt["attempt_id"], "accepted")
     evidence = copy.deepcopy(writers.db.get_command(attempt["attempt_id"]))
     actions = StopActions(missing=True)
-    command = None
-    if restart_first:
-        state.update(status="BLOCKED", kanban_column="BLOCKED", block_code="test")
-        state = store.save(path, state)
-        worker.hydrate_runtime()
-        command = enqueue_restart(worker, state)
-        assert worker.dispatch_command_once()["status"] == "running"
-        requested = store.load(path)
-        assert requested["controls"][-1]["action"] == "stop"
-        asyncio.run(worker._apply_control(requested, actions, path))
-        state = store.load(path)
-    else:
-        state = stop(store, state, worker, actions)
-        worker.hydrate_runtime()
-    assert state["status"] == "STOPPED"
-    assert state["cleanup"]["state"] == "CLEARING"
-    assert state["cleanup"]["phase"] == "writer_stop_pending"
-    assert state["controls"][-1]["status"] == "applied"
-    assert state["controls"][-1]["result"]["writer_cleanup_pending"] is True
-    assert not successors(store, state)
-    return config, store, state, worker, writers, actions, attempt["attempt_id"], evidence, command
-
-
-def release(store, state, worker, actions):
-    actions.missing = False
-    current = store.load(state["manifest_path"])
-    assert asyncio.run(worker._continue_cleanup(
-        current, actions, Path(state["manifest_path"]), force_retry=True,
-    ))
-    result = store.load(state["manifest_path"])
-    assert result["cleanup"]["state"] == "STOP_RELEASED"
-    assert result["cleanup"]["phase"] == "writer_released"
-    assert result["controls"][-1]["result"]["writer_cleanup_pending"] is False
-    return result
+    stopped = stop(store, state, worker, actions)
+    worker.hydrate_runtime()
+    assert stopped["status"] == "STOPPED"
+    assert stopped["cleanup"]["state"] == "CLEARING"
+    assert stopped["cleanup"]["phase"] == "writer_stop_pending"
+    assert not successors(store, stopped)
+    return config, store, stopped, worker, writers, actions, attempt["attempt_id"], evidence
 
 
 @pytest.mark.parametrize("restart_team", [False, True])
-def test_store_refuses_to_make_pending_stop_parent_immutable(tmp_path, restart_team):
-    _, store, state, _, writers, _, attempt_id, evidence, _ = pending_stop(tmp_path)
+def test_store_refuses_direct_replacement_while_writer_stop_pending(tmp_path, restart_team):
+    _, store, state, _, writers, _, attempt_id, evidence = pending_stop(tmp_path)
     path = Path(state["manifest_path"])
     before = path.read_bytes()
     catalog_before = store.catalog_path.read_bytes()
@@ -97,101 +72,122 @@ def test_store_refuses_to_make_pending_stop_parent_immutable(tmp_path, restart_t
     assert writers.get_binding("PLAN")["binding_status"] != "sealed"
 
 
-@pytest.mark.parametrize("entrypoint", ["already_stopped", "restart_then_stop"])
-def test_restart_waits_for_stop_cleanup_and_creates_exactly_one_successor(tmp_path, entrypoint):
-    _, store, state, worker, writers, actions, attempt_id, evidence, command = pending_stop(
-        tmp_path, restart_first=entrypoint == "restart_then_stop",
-    )
-    original_hops = copy.deepcopy(state["hops"])
-    stop_count = len([c for c in state["controls"] if c["action"] == "stop"])
-    if command is None:
-        command = enqueue_restart(worker, state)
-        result = worker.dispatch_command_once()
-    else:
-        worker._sync_control_commands(state)
-        result = worker.runtime_db.get_command(command["command_id"])
-    assert result["status"] == "running", result
-    assert not successors(store, state)
-    assert writers.get_binding("PLAN")["binding_status"] != "sealed"
-    pending = store.load(state["manifest_path"])
-    assert pending["cleanup"]["phase"] == "writer_stop_pending"
-    assert pending["hops"] == original_hops
-    assert len([c for c in pending["controls"] if c["action"] == "stop"]) == stop_count
+@pytest.mark.parametrize("entrypoint", ["already_stopped", "blocked_with_active_writer"])
+def test_restart_spawns_immediately_in_predecessor_stop_wait_until_writer_released(tmp_path, entrypoint):
+    _, store, state, worker, writers, actions, attempt_id, evidence = pending_stop(tmp_path)
+    if entrypoint == "blocked_with_active_writer":
+        # Fresh BLOCKED task owning an active Gate C writer binding.
+        blocked_dir = tmp_path / "blocked"
+        blocked_dir.mkdir(parents=True, exist_ok=True)
+        _, store, base_state, worker = setup_task(blocked_dir)
+        writers, _ = owned_binding(worker, base_state, "PLAN", provisional=True)
+        lease = writers.acquire("PLAN")
+        attempt, _ = writers.record_send_intent(
+            lease, idempotency_key="accepted-before-restart", text="already accepted",
+            baseline_last_user_message_id=None, baseline_user_turn_count=0,
+        )
+        writers.transition_attempt(attempt["attempt_id"], "accepted")
+        attempt_id = attempt["attempt_id"]
+        evidence = copy.deepcopy(writers.db.get_command(attempt_id))
+        base_state.update(status="BLOCKED", kanban_column="BLOCKED", block_code="test")
+        state = store.save(base_state["manifest_path"], base_state)
+        worker.hydrate_runtime()
+        actions = StopActions(missing=True)
 
-    released = release(store, state, worker, actions)
-    worker._sync_control_commands(released)
-    result = worker.runtime_db.get_command(command["command_id"])
+    original_hops = copy.deepcopy(state["hops"])
+    command = enqueue_restart(worker, state)
+    result = worker.dispatch_command_once()
     assert result["status"] == "applied", result
+    assert result["result"]["waiting_for_predecessor_stop"] is True
+
     children = successors(store, state)
     assert len(children) == 1
-    assert result["result"]["task_id"] == children[0]["task_id"]
-    assert children[0]["replacement_incident_id"] == f"restart-team:{state['task_id']}"
+    successor = children[0]
+    assert result["result"]["task_id"] == successor["task_id"]
+    assert successor["status"] == "WAITING"
+    assert successor["waiting_code"] == "predecessor_stop"
+    assert successor["replacement_incident_id"] == f"restart-team:{state['task_id']}"
+    assert workflow_control_eligibility(successor, "resume")["eligible"] is False
+
+    # Predecessor is STOPPED with writer cleanup still pending and unsealed Gate C lease.
+    parent = store.load(state["manifest_path"])
+    assert parent["status"] == "STOPPED"
+    assert parent["cleanup"]["phase"] == "writer_stop_pending"
+    assert parent["hops"] == original_hops
+    assert writers.get_binding("PLAN")["binding_status"] != "sealed"
+
+    # While predecessor page is still missing, advance keeps successor safely WAITING.
+    held = asyncio.run(
+        worker._release_predecessor_stop_wait(
+            Path(successor["manifest_path"]), successor, actions, store.discover(),
+        )
+    )
+    assert held["status"] == "WAITING"
+    assert held["waiting_code"] == "predecessor_stop"
+
+    # Once cleanup backoff is due and live browser reveals/stops old writer -> successor launches to INBOX.
+    store.update(
+        state["manifest_path"],
+        lambda current: current["cleanup"].update(next_retry_at=None) or current,
+        allow_stopped_cleanup=True,
+    )
+    actions.missing = False
+    released_successor = asyncio.run(
+        worker._release_predecessor_stop_wait(
+            Path(successor["manifest_path"]), held, actions, store.discover(),
+        )
+    )
+    assert released_successor["status"] == "INBOX"
+    assert released_successor["waiting_code"] is None
+    assert store.load(state["manifest_path"])["cleanup"]["state"] == "STOP_RELEASED"
     assert store.load(state["manifest_path"])["hops"] == original_hops
     assert writers.get_binding("PLAN")["binding_status"] == "sealed"
     assert writers.db.get_command(attempt_id) == evidence
     assert actions.closed_teams == 0
 
-    frozen_parent = Path(state["manifest_path"]).read_bytes()
-    same = enqueue_restart(worker, state, command["command_id"],
-                           version=command["expected_task_version"])
+    # Replay with exact same key & duplicate retry key resolves to the single replacement.
+    same = enqueue_restart(worker, state, command["command_id"], version=command["expected_task_version"])
     assert same["status"] == "applied"
-    # A second operator key must resolve the already-created replacement.
     second = enqueue_restart(worker, state, "restart-retry-new-key", version=None)
-    result = worker.dispatch_command_once()
-    assert result["command_id"] == second["command_id"]
-    assert result["status"] == "applied"
-    assert result["result"]["task_id"] == children[0]["task_id"]
+    second_res = worker.dispatch_command_once()
+    assert second_res["status"] == "applied"
+    assert second_res["result"]["task_id"] == successor["task_id"]
     assert len(successors(store, state)) == 1
-    assert Path(state["manifest_path"]).read_bytes() == frozen_parent
 
 
-@pytest.mark.parametrize("cleanup_before_reload", [False, True])
-def test_direct_pending_restart_survives_reload_and_release_save_gap(tmp_path, cleanup_before_reload):
-    config, store, state, worker, writers, actions, attempt_id, evidence, _ = pending_stop(tmp_path)
-    original_stop = copy.deepcopy(state["controls"][-1])
+def test_spawn_first_restart_survives_reload_and_releases_predecessor(tmp_path):
+    config, store, state, worker, writers, actions, attempt_id, evidence = pending_stop(tmp_path)
     command = enqueue_restart(worker, state)
-    assert worker.dispatch_command_once()["status"] == "running"
-    saved = store.load(state["manifest_path"])
-    assert len(saved["controls"]) == len(state["controls"])
-    assert saved["controls"][-1]["reason"] == original_stop["reason"]
-    assert saved["controls"][-1]["confirmed"] == original_stop["confirmed"]
-    assert command["command_id"] in saved["applied_command_ids"]
-    if cleanup_before_reload:
-        saved = release(store, state, worker, actions)
+    assert worker.dispatch_command_once()["status"] == "applied"
+    successor = successors(store, state)[0]
+    assert successor["status"] == "WAITING" and successor["waiting_code"] == "predecessor_stop"
 
     restarted_store = TaskStore(config)
     restarted = CDPAWorker(config, store=restarted_store)
     restarted.hydrate_runtime()
-    assert restarted.runtime_db.get_task_version(state["task_id"]) != command["expected_task_version"]
-    restarted.runtime_db.requeue_running_commands()
-    result = restarted.dispatch_command_once()
-    if not cleanup_before_reload:
-        assert result["status"] == "running", result
-        assert not successors(restarted_store, state)
-        saved = release(restarted_store, state, restarted, actions)
-        restarted._sync_control_commands(saved)
-        result = restarted.runtime_db.get_command(command["command_id"])
-    assert result["status"] == "applied", result
-    assert len(successors(restarted_store, state)) == 1
-    assert writers.db.get_command(attempt_id) == evidence
+    registry = CDPARuntimeRegistry.hydrate(restarted_store.discover(), now=1000.0)
+    assert state["task_id"] in registry.immutable_task_ids
+    assert successor["task_id"] in registry.due_task_ids(1001.0)
+
+    actions.missing = False
+    released = asyncio.run(
+        restarted._release_predecessor_stop_wait(
+            Path(successor["manifest_path"]),
+            restarted_store.load(successor["manifest_path"]),
+            actions,
+            restarted_store.discover(),
+        )
+    )
+    assert released["status"] == "INBOX"
+    assert restarted_store.load(state["manifest_path"])["cleanup"]["state"] == "STOP_RELEASED"
     assert writers.get_binding("PLAN")["binding_status"] == "sealed"
-
-
-def test_verified_stop_release_keeps_existing_direct_restart_path(tmp_path):
-    _, store, state, worker, writers, actions, attempt_id, evidence, _ = pending_stop(tmp_path)
-    released = release(store, state, worker, actions)
-    worker._publish_command_state(released)
-    command = enqueue_restart(worker, released)
-    result = worker.dispatch_command_once()
-    assert result["status"] == "applied", result
-    assert result["command_id"] == command["command_id"]
-    assert len(successors(store, state)) == 1
     assert writers.db.get_command(attempt_id) == evidence
-    assert writers.get_binding("PLAN")["binding_status"] == "sealed"
+    same = enqueue_restart(restarted, state, command["command_id"], version=command["expected_task_version"])
+    assert same["status"] == "applied"
 
 
-def test_stale_initial_restart_never_links_or_creates_successor(tmp_path):
-    _, store, state, worker, writers, _, attempt_id, evidence, _ = pending_stop(tmp_path)
+def test_stale_initial_restart_never_spawns_successor(tmp_path):
+    _, store, state, worker, writers, _, attempt_id, evidence = pending_stop(tmp_path)
     before = Path(state["manifest_path"]).read_bytes()
     version = worker.runtime_db.get_task_version(state["task_id"])
     enqueue_restart(worker, state, version=version - 1)
@@ -203,129 +199,113 @@ def test_stale_initial_restart_never_links_or_creates_successor(tmp_path):
     assert writers.db.get_command(attempt_id) == evidence
 
 
-def test_unlinked_command_cannot_bypass_version_after_claim_crash(tmp_path):
-    _, store, state, worker, _, actions, _, _, _ = pending_stop(tmp_path)
-    command = enqueue_restart(worker, state)
-    assert worker.runtime_db.claim_next_command()["command_id"] == command["command_id"]
-    # The process died before admission/manifest linkage. Cleanup independently retries.
-    current = store.load(state["manifest_path"])
-    asyncio.run(worker._continue_cleanup(
-        current, actions, Path(state["manifest_path"]), force_retry=True,
-    ))
-    worker._publish_command_state(store.load(state["manifest_path"]))
-    before = Path(state["manifest_path"]).read_bytes()
-    worker.runtime_db.requeue_running_commands()
-    result = worker.dispatch_command_once()
-    assert result["status"] == "failed"
-    assert "stale task version" in result["error"]
-    assert Path(state["manifest_path"]).read_bytes() == before
-    assert not successors(store, state)
+def test_restarted_chrome_seals_dead_writer_and_launches_replacement(tmp_path):
+    _, store, state, worker, writers, _, _, _ = pending_stop(tmp_path)
+    endpoint_id = state["browser_endpoint_id"]
+    endpoint = store.endpoints.get(endpoint_id)
+    cdp_url = endpoint["cdp_url"]
+    new_physical = "devtools:chrome-restarted-999"
 
+    class _Browser:
+        def is_connected(self):
+            return True
 
-@pytest.mark.parametrize("change", ["reason", "confirmation", "role", "stop_identity", "cleanup_phase"])
-def test_pending_restart_replay_requires_exact_admitted_provenance(tmp_path, change):
-    _, store, state, worker, _, _, _, _, _ = pending_stop(tmp_path)
-    command = enqueue_restart(worker, state)
-    assert worker.dispatch_command_once()["status"] == "running"
-    replay = copy.deepcopy(worker.runtime_db.get_command(command["command_id"]))
-    if change == "reason":
-        replay["payload"]["reason"] = "Different authorization"
-    elif change == "confirmation":
-        replay["payload"]["confirmed"] = False
-    elif change == "role":
-        replay["payload"]["role"] = "DEV"
-    elif change == "stop_identity":
-        store.update(state["manifest_path"], lambda current: (
-            current["cleanup"].update(stop_control_id=999) or current
-        ))
-    else:
-        def invalidate_release(current):
-            current["cleanup"].update(state="ACTIVE", phase=None)
-            return current
-        store.update(state["manifest_path"], invalidate_release)
-    with pytest.raises(RuntimeError, match="provenance|Stop|restart|cleanup"):
-        worker._command_replay_state(replay)
-    assert not successors(store, state)
+    class _Context:
+        pages = []
+        browser = _Browser()
 
+    class _Pool:
+        contexts = {endpoint_id: _Context()}
 
-def test_different_unlinked_restart_key_does_not_inherit_admitted_version(tmp_path):
-    _, store, state, worker, _, _, _, _, _ = pending_stop(tmp_path)
-    admitted = enqueue_restart(worker, state)
-    assert worker.dispatch_command_once()["status"] == "running"
-    before = Path(state["manifest_path"]).read_bytes()
-    enqueue_restart(worker, state, "foreign-restart", version=admitted["expected_task_version"])
-    result = worker.dispatch_command_once()
-    assert result["status"] == "failed"
-    assert "stale task version" in result["error"]
-    assert Path(state["manifest_path"]).read_bytes() == before
-    assert not successors(store, state)
+        @staticmethod
+        def _physical_identity(version, _cdp):
+            return new_physical
 
+        def snapshot(self, **_kwargs):
+            return {"endpoints": [{
+                "endpoint_id": endpoint_id, "health": "online", "physical_browser_id": new_physical,
+            }]}
 
-def test_pending_restart_with_missing_stop_identity_fails_closed(tmp_path):
-    _, store, state, worker, _, _, _, _, _ = pending_stop(tmp_path)
-    broken = store.update(state["manifest_path"], lambda current: (
-        current["cleanup"].update(stop_control_id=999) or current
-    ))
-    worker._publish_command_state(broken)
-    before = Path(state["manifest_path"]).read_bytes()
-    enqueue_restart(worker, broken)
-    result = worker.dispatch_command_once()
-    assert result["status"] in {"failed", "recovery_required"}, result
-    assert "Stop" in result["error"] or "cleanup" in result["error"]
-    assert Path(state["manifest_path"]).read_bytes() == before
-    assert not successors(store, state)
+        async def version_probe(self, _address):
+            return {"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/chrome-restarted-999"}
 
+    worker._endpoint_pool = _Pool()
+    command = enqueue_restart(worker, state, key="restart-dead-chrome")
+    res = worker.dispatch_command_once()
+    assert res["status"] == "applied", res
+    successor = store.load_task_id(res["result"]["task_id"])
+    assert successor["waiting_code"] == "predecessor_stop"
 
-def test_restart_completion_rechecks_waiter_provenance_after_release(tmp_path):
-    _, store, state, worker, writers, actions, _, _, _ = pending_stop(tmp_path)
-    command = enqueue_restart(worker, state)
-    assert worker.dispatch_command_once()["status"] == "running"
-    released = release(store, state, worker, actions)
-
-    def change_saved_waiter(current):
-        stop_control = next(
-            c for c in current["controls"]
-            if c["control_id"] == current["cleanup"]["stop_control_id"]
+    released = asyncio.run(
+        worker.advance(
+            Path(successor["manifest_path"]),
+            _Context(),
+            scheduling_tasks=store.discover(),
         )
-        waiter = next(
-            c for c in stop_control["external_commands"]
-            if c["command_id"] == command["command_id"]
-        )
-        waiter["reason"] = "Changed authority after release"
-        return current
-
-    changed = store.update(released["manifest_path"], change_saved_waiter)
-    worker._sync_control_commands(changed)
-    result = worker.runtime_db.get_command(command["command_id"])
-    assert result["status"] == "recovery_required", result
-    assert "provenance" in result["error"]
-    assert not successors(store, state)
+    )
+    assert released["status"] == "INBOX"
+    assert store.load(state["manifest_path"])["cleanup"]["state"] == "STOP_RELEASED"
     assert writers.get_binding("PLAN")["binding_status"] == "sealed"
 
 
-def test_direct_restart_waits_for_existing_stop_at_boundary_without_new_stop(tmp_path):
-    _, store, state, worker = setup_task(tmp_path)
-    writers, _ = owned_binding(worker, state, "PLAN", provisional=True)
+def test_restart_team_modes_fresh_vs_reuse_reports(tmp_path):
+    _, store, state, worker = setup_task(tmp_path, roles=("PLAN", "DEV", "REVIEW"))
     path = Path(state["manifest_path"])
-    requested = store.request_control(path, "stop_at_boundary", reason="finish safely")
-    actions = StopActions(missing=True)
-    asyncio.run(worker._apply_control(requested, actions, path))
-    stopped = store.load(path)
-    assert stopped["status"] == "STOPPED"
-    assert stopped["cleanup"]["phase"] == "writer_stop_pending"
+    report_rel = ".plan/alpha/alpha-plan_turn1_test.md"
+    report_file = tmp_path / report_rel
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    report_file.write_text("# Plan output\n", encoding="utf-8")
+    state["reports"] = [{
+        "report_id": 1, "role": "PLAN", "physical_role": "alpha-plan",
+        "turn": 1, "path": report_rel, "hop_id": 1,
+    }]
+    worker._append_hop(state, source_role="PLAN", target_role="DEV", handoff="Implement feature X per plan.")
+    state["status"] = "BLOCKED"
+    state["kanban_column"] = "BLOCKED"
+    state["block_code"] = "test"
+    state = store.save(path, state)
     worker.hydrate_runtime()
-    command = enqueue_restart(worker, stopped)
-    assert worker.dispatch_command_once()["status"] == "running"
-    worker.runtime_db.requeue_running_commands()
-    assert worker.dispatch_command_once()["status"] == "running"
-    assert len(store.load(path)["controls"]) == 1
-    released = release(store, stopped, worker, actions)
-    worker._sync_control_commands(released)
-    result = worker.runtime_db.get_command(command["command_id"])
-    assert result["status"] == "applied", result
-    assert len(successors(store, state)) == 1
-    assert writers.get_binding("PLAN")["binding_status"] == "sealed"
-    assert actions.stop_calls == 0
+
+    # Mode 1: fresh starts from start role (PLAN) and asks PLAN to inspect disk.
+    cmd_m1 = enqueue_restart(worker, state, key="restart-mode-1", restart_team_mode="fresh")
+    res_m1 = worker.dispatch_command_once()
+    assert res_m1["status"] == "applied", res_m1
+    m1_task = store.load_task_id(res_m1["result"]["task_id"])
+    assert m1_task["start_role"] == "PLAN"
+    assert m1_task["active_role"] == "PLAN"
+    assert "mode=fresh" in m1_task["hops"][0]["handoff"]
+    assert report_rel not in m1_task["hops"][0]["handoff"]
+    assert m1_task["status"] == "INBOX"
+
+    # Mode 2 on a second team at DEV reuses DEV role, arriving handoff, and prior report path.
+    m2_dir = tmp_path / "m2"
+    m2_dir.mkdir(parents=True, exist_ok=True)
+    _, store2, state2, worker2 = setup_task(m2_dir, roles=("PLAN", "DEV", "REVIEW"))
+    path2 = Path(state2["manifest_path"])
+    report_rel2 = ".plan/beta/beta-plan_turn1_test.md"
+    report_file2 = (tmp_path / "m2") / report_rel2
+    report_file2.parent.mkdir(parents=True, exist_ok=True)
+    report_file2.write_text("# Plan M2\n", encoding="utf-8")
+    state2["reports"] = [{
+        "report_id": 1, "role": "PLAN", "physical_role": "beta-plan",
+        "turn": 1, "path": report_rel2, "hop_id": 1,
+    }]
+    worker2._append_hop(state2, source_role="PLAN", target_role="DEV", handoff="Build module Y cleanly.")
+    state2["status"] = "BLOCKED"
+    state2["kanban_column"] = "BLOCKED"
+    state2["block_code"] = "test"
+    state2 = store2.save(path2, state2)
+    worker2.hydrate_runtime()
+
+    cmd_m2 = enqueue_restart(worker2, state2, key="restart-mode-2", restart_team_mode="reuse_reports")
+    res_m2 = worker2.dispatch_command_once()
+    assert res_m2["status"] == "applied", res_m2
+    m2_task = store2.load_task_id(res_m2["result"]["task_id"])
+    assert m2_task["start_role"] == "DEV"
+    assert m2_task["active_role"] == "DEV"
+    assert "mode=reuse_reports" in m2_task["hops"][0]["handoff"]
+    assert "Build module Y cleanly." in m2_task["hops"][0]["handoff"]
+    assert report_rel2 in m2_task["hops"][0]["handoff"]
 
 
 def test_restart_team_rearms_suppressed_temporary_stop_and_carries_retained_reports(tmp_path):
@@ -397,14 +377,297 @@ def test_restart_team_rearms_suppressed_temporary_stop_and_carries_retained_repo
     worker._endpoint_pool = _Pool()
     command = enqueue_restart(worker, stopped, key="restart-after-suppress")
     result = worker.dispatch_command_once()
-    assert result["status"] == "running"
+    assert result["status"] == "applied"
     rearmed = store.load(path)
     assert rearmed["cleanup"]["retry_suppressed"] is False
 
-    saved = asyncio.run(worker.advance(path, _Context(), scheduling_tasks=store.discover()))
-    assert saved["cleanup"]["state"] == "STOP_RELEASED"
-    final_cmd = worker.runtime_db.get_command(command["command_id"])
-    assert final_cmd["status"] == "applied", final_cmd
     children = successors(store, state)
     assert len(children) == 1
-    assert report_rel in children[0]["hops"][0]["handoff"]
+    successor = children[0]
+    assert report_rel in successor["hops"][0]["handoff"]
+    assert successor["status"] == "WAITING" and successor["waiting_code"] == "predecessor_stop"
+
+    saved_successor = asyncio.run(
+        worker.advance(Path(successor["manifest_path"]), _Context(), scheduling_tasks=store.discover())
+    )
+    assert saved_successor["status"] == "INBOX"
+    assert store.load(path)["cleanup"]["state"] == "STOP_RELEASED"
+
+
+def test_phase4_crash_recovery_completes_target_stop_and_replacement(tmp_path, monkeypatch):
+    from playwright_auto import cdpa_store as cdpa_store_module
+    from playwright_auto.cdpa_store import TaskStore
+
+    class _SimulatedCrash(BaseException):
+        pass
+
+    _, store, state, worker = setup_task(tmp_path)
+    child = store.create_task("Child task", task_id="child-phase4", depends_on_task_ids=(state["task_id"],))
+    state["status"] = "BLOCKED"
+    state["kanban_column"] = "BLOCKED"
+    state["block_code"] = "test"
+    store.save(state["manifest_path"], state)
+
+    real_replace = cdpa_store_module.atomic_replace
+
+    def crash_on_catalog(src, dst):
+        if Path(dst).resolve() == store.catalog_path.resolve():
+            raise _SimulatedCrash("simulated mid-install crash before catalog commit")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cdpa_store_module, "atomic_replace", crash_on_catalog)
+    with pytest.raises(_SimulatedCrash):
+        store.replace_task_and_rewire(
+            state["task_id"],
+            "Restart after crash",
+            reuse_team=False,
+            rewire_children=True,
+            incident_id="crash-target-write",
+            restart_team=True,
+            restart_mode="fresh",
+            stop_target_for_restart=True,
+            has_active_writer_for_restart=False,
+            restart_stop_reason="Restart crash recovery",
+            restart_command_id="cmd-crash-1",
+        )
+    monkeypatch.undo()
+    assert store.phase4_journal_path.exists()
+    # Recover from the durable Phase-4 journal on reload.
+    recovered_store = TaskStore(store.config)
+    bundle = recovered_store.recover_phase4_replacement()
+    assert bundle is not None
+    assert not recovered_store.phase4_journal_path.exists()
+    replacement = bundle["replacement"]
+    assert replacement["replaces_task_id"] == state["task_id"]
+    parent_after = recovered_store.load(state["manifest_path"])
+    assert parent_after["status"] == "STOPPED"
+    assert parent_after["cleanup"]["state"] == "STOP_RELEASED"
+    assert recovered_store.load(child["manifest_path"])["depends_on_task_ids"] == [replacement["task_id"]]
+
+
+def test_restart_team_preserves_model_effort_and_reconcile_stopped_writer_proof(tmp_path):
+    _, store, state, worker = setup_task(tmp_path, conversation_mode="persistent")
+    path = Path(state["manifest_path"])
+    state["model_preference"] = "latest"
+    state["thinking_effort"] = "pro"
+    state["options"]["retrospective_opt_out"] = True
+    state["status"] = "BLOCKED"
+    state["kanban_column"] = "BLOCKED"
+    state["block_code"] = "test"
+    store.save(path, state)
+
+    writers, _ = owned_binding(worker, state, "PLAN", provisional=False)
+    lease = writers.acquire("PLAN")
+    attempt, _ = writers.record_send_intent(
+        lease, idempotency_key="accepted-before-restart-proof", text="already accepted",
+        baseline_last_user_message_id=None, baseline_user_turn_count=0,
+    )
+    writers.transition_attempt(attempt["attempt_id"], "accepted")
+    worker.hydrate_runtime()
+
+    cmd = enqueue_restart(worker, state, key="restart-with-options", restart_team_mode="fresh")
+    res = worker.dispatch_command_once()
+    assert res["status"] == "applied", res
+    replacement = store.load_task_id(res["result"]["task_id"])
+    assert replacement["model_preference"] == "latest"
+    assert replacement["thinking_effort"] == "pro"
+    assert replacement["options"]["retrospective_opt_out"] is True
+    assert replacement["waiting_code"] == "predecessor_stop"
+
+    stopped = store.load(path)
+    stop_control = next(c for c in stopped["controls"] if c["action"] == "stop")
+    assert stop_control["confirmed"] is True
+    assert stop_control["command_state"] == "APPLIED"
+    assert stop_control["command"]["task_id"] == state["task_id"]
+    assert stop_control["external_command_id"]
+
+
+def test_registry_update_on_predecessor_wakes_predecessor_stop_replacement(tmp_path):
+    _, store, state, worker = setup_task(tmp_path)
+    path = Path(state["manifest_path"])
+    writers, _ = owned_binding(worker, state, "PLAN", provisional=True)
+    lease = writers.acquire("PLAN")
+    attempt, _ = writers.record_send_intent(
+        lease, idempotency_key="accepted-wake-test", text="already accepted",
+        baseline_last_user_message_id=None, baseline_user_turn_count=0,
+    )
+    writers.transition_attempt(attempt["attempt_id"], "accepted")
+    state.update(status="BLOCKED", kanban_column="BLOCKED", block_code="test")
+    store.save(path, state)
+    worker.hydrate_runtime()
+
+    cmd = enqueue_restart(worker, state, key="restart-wake-test", restart_team_mode="fresh")
+    res = worker.dispatch_command_once()
+    assert res["status"] == "applied"
+    succ = store.load_task_id(res["result"]["task_id"])
+
+    # Mark predecessor retry_suppressed -> successor is unscheduled.
+    store.update(
+        path,
+        lambda cur: cur["cleanup"].update(retry_suppressed=True, next_retry_at=None) or cur,
+        allow_stopped_cleanup=True,
+    )
+    suppressed_pred = store.load(path)
+    reg = CDPARuntimeRegistry.hydrate([suppressed_pred, store.load(succ["manifest_path"])], now=1000.0)
+    assert succ["task_id"] not in reg.due_task_ids(1001.0)
+
+    # Releasing predecessor cleanup and calling registry.update_task(pred) wakes successor immediately.
+    store.update(
+        path,
+        lambda cur: cur["cleanup"].update(state="STOP_RELEASED", phase="writer_released", retry_suppressed=False) or cur,
+        allow_stopped_cleanup=True,
+    )
+    released_pred = store.load(path)
+    affected = reg.update_task(released_pred, now=1002.0)
+    assert succ["task_id"] in affected
+    assert succ["task_id"] in reg.due_task_ids(1003.0)
+
+
+@pytest.mark.parametrize("attempt_state", ["intent_recorded", "submitted"])
+def test_dead_restarted_browser_releases_unclicked_provisional_intent_not_submitted(
+    tmp_path, monkeypatch, attempt_state
+):
+    from playwright_auto.cdpa_conversations import ConversationWriterLease
+    from playwright_auto.durable import RequestLedger
+
+    _, store, state, worker = setup_task(tmp_path, conversation_mode="persistent")
+    path = Path(state["manifest_path"])
+    endpoint_id = state["browser_endpoint_id"]
+    cdp_url = store.endpoints.get(endpoint_id)["cdp_url"]
+    old_physical = "devtools:old-dead-chrome"
+    live_physical = "devtools:new-live-chrome"
+    hop = state["hops"][0]
+    RequestLedger(hop["ledger_path"]).begin(
+        role=hop["physical_role"],
+        prompt="prompt",
+        request_id=hop["request_id"],
+    )
+    writers = ConversationWriterLease(worker.runtime_db)
+    writers.bind(
+        binding_id="dead-provisional-plan",
+        provider_id="chatgpt_web",
+        endpoint_id=endpoint_id,
+        endpoint_cdp_url=cdp_url,
+        physical_browser_id=old_physical,
+        page_target_identity="dead-page-1",
+        conversation_url="https://chatgpt.com/",
+        verified_new_chat=True,
+        task_id=state["task_id"],
+        role_key="PLAN",
+        temporary_chat=False,
+    )
+    lease = writers.acquire("dead-provisional-plan")
+    attempt, _ = writers.record_send_intent(
+        lease,
+        idempotency_key=f"browser-send:{hop['request_id']}",
+        text="prompt",
+        baseline_last_user_message_id=None,
+        baseline_user_turn_count=0,
+    )
+    if attempt_state != "intent_recorded":
+        writers.transition_attempt(attempt["attempt_id"], attempt_state)
+
+    class _Browser:
+        def is_connected(self):
+            return True
+
+    class _Context:
+        pages = []
+        browser = _Browser()
+
+    class _Pool:
+        contexts = {endpoint_id: _Context()}
+
+        @staticmethod
+        def _physical_identity(version, _cdp):
+            return "devtools:" + str(version["webSocketDebuggerUrl"]).rsplit("/", 1)[-1]
+
+        def snapshot(self, **_kwargs):
+            return {"endpoints": [{"endpoint_id": endpoint_id, "health": "online", "physical_browser_id": live_physical}]}
+
+        async def version_probe(self, _address):
+            return {"webSocketDebuggerUrl": f"ws://127.0.0.1:9222/devtools/browser/{live_physical.removeprefix('devtools:')}"}
+
+    worker._endpoint_pool = _Pool()
+    state["status"] = "BLOCKED"
+    state["kanban_column"] = "BLOCKED"
+    state["block_code"] = "test"
+    store.save(path, state)
+    worker.hydrate_runtime()
+
+    cmd = enqueue_restart(worker, state, key=f"restart-dead-{attempt_state}", restart_team_mode="fresh")
+    res = worker.dispatch_command_once()
+    assert res["status"] == "applied", res
+    assert res["result"]["waiting_for_predecessor_stop"] is True
+    succ = store.load_task_id(res["result"]["task_id"])
+    assert succ["status"] == "WAITING" and succ["waiting_code"] == "predecessor_stop"
+
+    saved_succ = asyncio.run(
+        worker.advance(Path(succ["manifest_path"]), _Context(), scheduling_tasks=store.discover())
+    )
+    reloaded = store.load(path)
+    if attempt_state == "intent_recorded":
+        assert reloaded["cleanup"]["state"] == "STOP_RELEASED", reloaded["cleanup"]
+        assert writers.get_binding("dead-provisional-plan")["binding_status"] == "sealed"
+        assert writers.db.get_command(attempt["attempt_id"])["payload"]["send_attempt"]["state"] == "reconciled_absent"
+        assert saved_succ["status"] == "INBOX"
+    else:
+        assert reloaded["cleanup"]["state"] == "CLEARING", reloaded["cleanup"]
+        assert reloaded["cleanup"]["phase"] == "writer_stop_pending"
+        assert writers.get_binding("dead-provisional-plan")["binding_status"] != "sealed"
+        assert saved_succ["status"] == "WAITING" and saved_succ["waiting_code"] == "predecessor_stop"
+
+
+def test_clear_team_retries_replaced_suppressed_cleanup_and_wakes_successor(tmp_path, monkeypatch):
+    import playwright_auto.cdpa_worker as cdpa_worker_mod
+    from test_cdpa_stop_writer_cleanup import OwnedClearActions
+
+    _, store, state, worker = setup_task(tmp_path, conversation_mode="persistent")
+    path = Path(state["manifest_path"])
+    writers, _ = owned_binding(worker, state, "PLAN", provisional=True)
+    lease = writers.acquire("PLAN")
+    attempt, _ = writers.record_send_intent(
+        lease,
+        idempotency_key="clear-retry-intent",
+        text="prompt",
+        baseline_last_user_message_id=None,
+        baseline_user_turn_count=0,
+    )
+    state.update(status="BLOCKED", kanban_column="BLOCKED", block_code="test")
+    store.save(path, state)
+    worker.hydrate_runtime()
+
+    cmd = enqueue_restart(worker, state, key="restart-clear-retry", restart_team_mode="fresh")
+    res = worker.dispatch_command_once()
+    assert res["status"] == "applied", res
+    succ = store.load_task_id(res["result"]["task_id"])
+
+    # Simulate suppressed failure streak after predecessor entered STOPPED/CLEARING.
+    store.update(
+        path,
+        lambda cur: cur["cleanup"].update(retry_suppressed=True, next_retry_at=None, same_failure_count=3) or cur,
+        allow_stopped_cleanup=True,
+    )
+    # Resolve the blocker so explicit clear_team retry can complete cleanup.
+    writers.transition_attempt(attempt["attempt_id"], "reconciled_absent")
+    version = worker.runtime_db.get_task_version(state["task_id"])
+    clear_cmd = worker.runtime_db.enqueue_command(
+        command_id="clear-suppressed-pred",
+        idempotency_key="clear-suppressed-pred",
+        kind="task_control",
+        task_id=state["task_id"],
+        expected_task_version=version,
+        payload={"action": "clear_team", "confirmed": True, "reason": "Retry suppressed cleanup"},
+    )
+    dispatch_res = worker.dispatch_command_once()
+    assert dispatch_res["command_id"] == clear_cmd["command_id"]
+    assert dispatch_res["error"] is None, dispatch_res
+    worker.hydrate_runtime()
+    actions = OwnedClearActions(streaming=False)
+    monkeypatch.setattr(cdpa_worker_mod, "CDPATabActions", lambda *_a, **_k: actions)
+    cleared = asyncio.run(worker.advance(path, None, scheduling_tasks=store.discover()))
+    assert cleared["cleanup"]["state"] in {"CLEARED", "STOP_RELEASED"}, cleared["cleanup"].get("last_error")
+    worker.registry.update_task(cleared, now=2000.0)
+    assert succ["task_id"] in worker.registry.due_task_ids(2005.0)
+    saved_succ = asyncio.run(worker.advance(Path(succ["manifest_path"]), None, scheduling_tasks=store.discover()))
+    assert saved_succ["status"] == "INBOX"
