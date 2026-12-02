@@ -1111,53 +1111,27 @@ class CDPAWorker:
             hop = _active_hop(state)
         except RuntimeError:
             return False
-        if str(hop.get("state") or "") == "pre_send":
-            if not self._execution_is_pristine_pre_send(state):
-                return False
-            if current is None:
-                return True
-            request_id = str(hop.get("request_id") or "").strip()
-            ledger_path = str(hop.get("ledger_path") or "").strip()
-            if not request_id or not ledger_path:
-                return False
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            return (
-                durable is not None
-                and durable.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
-                and int(durable.attempts or 0) == 0
-            )
+        # The pristine sending-record proof excludes independent tasks.
         if (
-            str(hop.get("state") or "") != "sending"
-            or hop.get("receipt") is not None
-            or hop.get("message_identity") is not None
+            str(hop.get("state") or "") != "pre_send"
+            or not self._execution_is_pristine_pre_send(state)
         ):
             return False
-        uploaded_generation = record.get("attachments_uploaded_generation")
-        if uploaded_generation is not None and uploaded_generation == record.get("conversation_generation"):
-            return False
+        if current is None:
+            return True
         request_id = str(hop.get("request_id") or "").strip()
         ledger_path = str(hop.get("ledger_path") or "").strip()
-        if str(hop.get("state") or "") == "sending":
-            if not request_id or not ledger_path:
-                return False
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            return self._is_pristine_preboundary_sending_record(
-                state, hop, durable
-            )
-        if request_id and ledger_path:
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            if durable is not None:
-                return False
-        return True
+        if not request_id or not ledger_path:
+            return False
+        try:
+            durable = RequestLedger(ledger_path).peek(request_id)
+        except Exception:
+            return False
+        return (
+            durable is not None
+            and durable.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
+            and int(durable.attempts or 0) == 0
+        )
 
     def _prepare_execution_endpoint(
         self, state: dict[str, Any], endpoint_id: str
