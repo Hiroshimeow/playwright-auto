@@ -2757,10 +2757,8 @@ def test_pristine_resume_late_ledger_read_fault_fails_closed_before_owner_action
 
     assert state["status"] == "BLOCKED"
     assert control["status"] == "recovery_required"
-    assert control["result"]["reason_code"] == "durable_send_provenance_missing"
-    assert control["result"]["reason"] == (
-        "Resume cannot prove pristine pre-Send ownership because the durable request record is missing."
-    )
+    assert control["result"]["reason_code"] == "request_ledger_unreadable"
+    assert control["result"]["reason"] == "Resume could not read the exact durable Send request record."
     assert actions.located_roles == []
     assert ledger.path.read_bytes() == ledger_before
     assert (record := ledger.get(request_id)).status == RequestStatus.NEW and not record.attempts
@@ -3082,6 +3080,57 @@ def test_resume_retries_writer_settlement_after_durable_acceptance(tmp_path, mon
     assert ledger.path.read_bytes() == ledger_before
 
 
+def test_resume_preintent_lease_error_is_a_failed_recovery(tmp_path, monkeypatch):
+    store, state, worker, _, _, ledger, _, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-preintent-lease-error",
+    )
+    ledger.path.unlink()
+    state = _queue_blocked_resume(store, state)
+    control = state["controls"][-1]
+    monkeypatch.setattr(worker, "_recover_preintent_writer_mismatch", AsyncMock(
+        side_effect=ConversationLeaseError("WRITER_LEASE_QUARANTINED", "pre-intent writer is quarantined"),
+    ))
+
+    asyncio.run(worker._recover_resume_control(state, control, FakeActions()))
+
+    assert control["result"]["outcome"] == "failed"
+    assert control["result"]["reason_code"] == "resume_recovery_failed"
+
+
+def test_resume_settlement_resolves_quarantine_and_requires_winner_baseline(tmp_path):
+    store, state, worker, _, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-quarantine-settlement",
+    )
+    writer, loser, attempt_id, _ = _resume_writer_attempt(
+        worker, state, hop, binding.page_id, "submitted", provisional=True,
+    )
+    binding_id = loser["binding_id"]
+    url = "https://chatgpt.com/c/exact"
+    writer.bind(
+        binding_id="winner", provider_id="chatgpt_web", endpoint_id=loser["endpoint_id"],
+        endpoint_cdp_url=writer.get_binding(binding_id)["endpoint_cdp_url"],
+        physical_browser_id=writer.get_binding(binding_id)["physical_browser_id"],
+        page_target_identity="winner-page", conversation_url=url, verified_new_chat=False,
+        task_id="winner-task", role_key="PLAN",
+    )
+    winner = writer.acquire("winner")
+    assert writer.get_binding("winner")["baseline_required"] is False
+    with pytest.raises(ConversationLeaseError, match="collided"):
+        writer.rekey(binding_id, url)
+    receipt = replace(_resume_test_receipt(ledger.peek(hop["request_id"])), conversation_id="exact")
+    ledger.update(hop["request_id"], status=RequestStatus.SENT, accepted_at=1.0, receipt=receipt.to_dict())
+    state = _queue_blocked_resume(store, state)
+    control = state["controls"][-1]
+
+    asyncio.run(worker._recover_resume_control(state, control, FakeActions()))
+
+    assert control["status"] == "applied", control["result"]
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_accepted"
+    assert writer.get_binding(binding_id)["binding_status"] == "sealed"
+    assert writer.get_binding("winner")["baseline_required"] is True
+    assert writer.acquire("winner")["lease_epoch"] == winner["lease_epoch"]
+
+
 def test_resume_same_page_continuation_settles_intent_recorded(tmp_path):
     store, state, worker, _, hop, ledger, binding, _ = _prepare_sending_record(
         tmp_path, task_id="task-resume-writer-owned-draft",
@@ -3153,7 +3202,9 @@ def test_resume_writer_mismatch_preserves_both_stores(tmp_path, mismatch, alread
 
     asyncio.run(worker._recover_resume_control(state, control, actions))
 
-    assert control["result"]["outcome"] == "recovery_required"
+    assert control["result"]["outcome"] == ("recovery_required" if already_sent else "failed")
+    if not already_sent:
+        assert control["result"]["reason_code"] == "resume_recovery_failed"
     assert _active_hop(state)["state"] == "sending"
     assert writer.db.get_command(attempt_id) == command_before
     if predecessor:

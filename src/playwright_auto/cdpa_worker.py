@@ -11202,14 +11202,34 @@ class CDPAWorker:
         self,
         state: dict[str, Any],
         hop: dict[str, Any],
+        control: dict[str, Any],
         ledger: RequestLedger,
         receipt: SendReceipt,
         *,
         settle_writer: bool = True,
-    ) -> None:
-        record = self._gate_c_mark_send_accepted(
-            state, hop, ledger, resume_receipt=receipt, settle_writer=settle_writer,
-        )
+    ) -> bool:
+        from .cdpa_conversations import ConversationLeaseError
+
+        try:
+            record = self._gate_c_mark_send_accepted(
+                state, hop, ledger, resume_receipt=receipt, settle_writer=settle_writer,
+            )
+        except ConversationLeaseError as exc:
+            durable = ledger.peek(hop["request_id"])
+            if (
+                durable is None or durable.request_id != hop["request_id"]
+                or durable.status is not RequestStatus.SENT
+            ):
+                raise
+            self._require_resume_recovery(
+                state,
+                control,
+                action="none",
+                reason_code=exc.code,
+                reason=sanitize_exception(exc),
+                next_safe_action="Resolve the exact Send and writer evidence before Resume.",
+            )
+            return False
         hop["receipt"] = record.receipt
         hop["rendered_prompt_sha256"] = record.receipt["prompt_sha256"]
         hop["state"] = "waiting"
@@ -11227,6 +11247,7 @@ class CDPAWorker:
         state["block_code"] = None
         state["block_retryable"] = False
         state["block_reason"] = None
+        return True
 
     async def _resume_exact_owned_role(
         self,
@@ -12779,7 +12800,8 @@ class CDPAWorker:
         self._arm_passive_request_observer(state, hop, acquired.client, receipt)
         # This replacement page has no Gate C intent. The original page's attempt
         # cannot be attributed to its receipt.
-        self._record_resume_send_acceptance(state, hop, ledger, receipt, settle_writer=False)
+        if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt, settle_writer=False):
+            return
         self._finish_resume_control(
             state,
             control,
@@ -13538,9 +13560,9 @@ class CDPAWorker:
                 state,
                 control,
                 action="none",
-                reason_code="durable_send_provenance_missing",
-                reason="Resume cannot prove pristine pre-Send ownership because the durable request record is missing.",
-                next_safe_action="Restore the durable request record; do not relocate or resend the prompt.",
+                reason_code="request_ledger_unreadable",
+                reason="Resume could not read the exact durable Send request record.",
+                next_safe_action="Restore access to the durable request record; do not relocate or resend the prompt.",
             )
             return
         if record is None:
@@ -13605,7 +13627,8 @@ class CDPAWorker:
             )
             return
         def accept_proven(receipt: SendReceipt, reason: str) -> None:
-            self._record_resume_send_acceptance(state, hop, ledger, receipt)
+            if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+                return
             self._canonicalize_receipt_conversation_url(state, hop)
             self._finish_resume_control(
                 state,
@@ -13862,7 +13885,8 @@ class CDPAWorker:
                 user_message_id=accepted_user.message_id,
                 user_turn_id=accepted_user.turn_id,
             )
-            self._record_resume_send_acceptance(state, hop, ledger, receipt)
+            if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+                return
             try:
                 await acquired.client.clear_exact_owned_composer(record.rendered_prompt)
             except Exception:
@@ -14042,7 +14066,8 @@ class CDPAWorker:
                 next_safe_action="Inspect the transcript; do not click Send again.",
             )
             return
-        self._record_resume_send_acceptance(state, hop, ledger, receipt)
+        if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+            return
         self._finish_resume_control(
             state,
             control,
@@ -14061,8 +14086,6 @@ class CDPAWorker:
         *,
         persist_admission: Callable[[], None] | None = None,
     ) -> None:
-        from .cdpa_conversations import ConversationLeaseError
-
         hop = _active_hop(state)
         hop_state = str(hop.get("state") or "")
         try:
@@ -14373,15 +14396,6 @@ class CDPAWorker:
                 reason_code="role_offline",
                 reason=sanitize_exception(exc),
                 next_safe_action="Open or rebind the exact recorded role tab, then Resume again.",
-            )
-        except ConversationLeaseError as exc:
-            self._require_resume_recovery(
-                state,
-                control,
-                action="none",
-                reason_code=exc.code,
-                reason=sanitize_exception(exc),
-                next_safe_action="Resolve the exact Send and writer evidence before Resume.",
             )
         except Exception as exc:
             self._block(
