@@ -581,6 +581,7 @@ def test_t089_temporary_chat_gate_c_uses_document_scoped_writer_identity(tmp_pat
     from playwright_auto.cdpa_conversations import ConversationWriterLease
     from playwright_auto.cdpa_runtime_db import RuntimeDB
     from playwright_auto.cdpa_worker import CDPAWorker
+    from test_gate_c_fresh_reacquire import persist_gate_c_receipt
 
     db = RuntimeDB(tmp_path / "temporary.sqlite3")
     db.ensure_schema()
@@ -637,9 +638,9 @@ def test_t089_temporary_chat_gate_c_uses_document_scoped_writer_identity(tmp_pat
         assert attempt["state"] == "intent_recorded"
         assert hop["send_attempt_id"] == attempt["attempt_id"]
 
-        worker._gate_c_mark_send_accepted(
-            state, hop, "PLAN", "https://chatgpt.com/?temporary-chat=true"
-        )
+        ledger = persist_gate_c_receipt(tmp_path, state, hop, acquired.page_id)
+        hop["conversation_url"] = "https://chatgpt.com/?temporary-chat=true"
+        worker._gate_c_mark_send_accepted(state, hop, ledger)
         accepted = writer.get_binding(binding_id)
         assert accepted["canonical_conversation_id"] is None
         assert accepted["temporary_chat"] is True

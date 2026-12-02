@@ -9,6 +9,38 @@ import pytest
 from playwright_auto.cdpa_conversations import ConversationWriterLease
 from playwright_auto.cdpa_runtime_db import RuntimeDB
 from playwright_auto.cdpa_worker import CDPAWorker
+from playwright_auto.chatgpt import MessageBaseline, PageBinding, SendReceipt, prompt_digest
+from playwright_auto.durable import RequestLedger, RequestStatus
+
+
+def persist_gate_c_receipt(tmp_path, state, hop, page_id):
+    role = "PLAN"
+    physical_role = "team-plan"
+    state["team"] = "team"
+    state["manifest_path"] = str(tmp_path / "manifest.json")
+    hop.update(
+        target_role=role, physical_role=physical_role, hop_id="first-hop",
+        prompt_sha256=prompt_digest(hop["prompt"]),
+    )
+    ledger = RequestLedger(tmp_path / "requests.json")
+    record = ledger.begin(
+        request_id=hop["request_id"], role=physical_role, prompt=hop["prompt"],
+        source_context={
+            "task_id": state["task_id"], "team": state["team"],
+            "hop_id": hop["hop_id"], "manifest": state["manifest_path"],
+        },
+        render_request_marker=False,
+    )
+    binding = PageBinding(page_id, physical_role)
+    baseline = MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset())
+    receipt = SendReceipt(
+        prompt=record.rendered_prompt, prompt_sha256=prompt_digest(record.rendered_prompt),
+        binding=binding, baseline=baseline, attempts=1, session_id_before=None,
+        accepted_via="exact_user_message", user_message_id="accepted-user",
+    )
+    ledger.update(record.request_id, status=RequestStatus.SENDING, binding=binding, baseline=baseline, attempts=1)
+    ledger.update(record.request_id, status=RequestStatus.SENT, accepted_at=1.0, receipt=receipt.to_dict())
+    return ledger
 
 
 def test_gate_c_preserves_fresh_chat_provenance_across_sending_reacquire(tmp_path):
@@ -122,7 +154,9 @@ def test_gate_c_accepted_fresh_chat_keeps_page_writer_until_canonicalized(tmp_pa
         _writer, lease, attempt = asyncio.run(
             worker._gate_c_prepare_browser_send(state, hop, "PLAN", acquired)
         )
-        worker._gate_c_mark_send_accepted(state, hop, "PLAN", provisional_url)
+        ledger = persist_gate_c_receipt(tmp_path, state, hop, acquired.page_id)
+        hop["conversation_url"] = provisional_url
+        worker._gate_c_mark_send_accepted(state, hop, ledger)
 
         binding = writer.get_binding(state["roles"]["PLAN"]["conversation_binding_id"])
         command = db.get_command(attempt["attempt_id"])
@@ -131,9 +165,8 @@ def test_gate_c_accepted_fresh_chat_keeps_page_writer_until_canonicalized(tmp_pa
         assert binding["provisional_writer_identity_key"] == lease["writer_identity_key"]
         assert command["payload"]["send_attempt"]["state"] == "accepted"
 
-        worker._gate_c_mark_send_accepted(
-            state, hop, "PLAN", "https://chatgpt.com/c/canonical-fresh-chat"
-        )
+        hop["conversation_url"] = "https://chatgpt.com/c/canonical-fresh-chat"
+        worker._gate_c_mark_send_accepted(state, hop, ledger)
         assert writer.get_binding(binding["binding_id"])["canonical_conversation_id"] == "canonical-fresh-chat"
     finally:
         db.close()

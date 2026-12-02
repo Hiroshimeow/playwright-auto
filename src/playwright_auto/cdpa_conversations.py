@@ -721,10 +721,36 @@ class ConversationWriterLease:
             connection.commit()
             return self._binding_projection(binding)
 
-    def get_binding(self, binding_id: str) -> dict[str, Any]:
+    def get_binding(
+        self, binding_id: str, *, send_attempt: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self.db.connection() as connection:
             state, _ = self._load_state(connection)
-        return self._binding_projection(self._binding_or_error(state, binding_id))
+        binding = self._binding_or_error(state, binding_id)
+        if send_attempt is not None:
+            self._require_send_attempt_lease(state, binding, send_attempt)
+        return self._binding_projection(binding)
+
+    @staticmethod
+    def _require_send_attempt_lease(
+        state: Mapping[str, Any], binding: Mapping[str, Any], attempt: Mapping[str, Any],
+    ) -> None:
+        key = attempt.get("writer_identity_key")
+        epoch = attempt.get("lease_epoch")
+        lease = state["leases"].get(key)
+        if (
+            binding.get("binding_status") not in {"active", "blocked"}
+            or binding.get("binding_id") != attempt.get("owner_binding_id")
+            or binding.get("writer_identity_key") != key
+            or binding.get("lease_epoch") != epoch
+            or type(epoch) is not int or epoch < 1
+            or not isinstance(lease, Mapping)
+            or lease.get("writer_identity_key") != key
+            or lease.get("owner_binding_id") != binding.get("binding_id")
+            or lease.get("lease_epoch") != epoch
+            or lease.get("state", "active") != "active"
+        ):
+            raise ConversationLeaseError("WRITER_LEASE_LOST", "Send attempt writer or epoch changed")
 
     def list_bindings(self, *, include_sealed: bool = False) -> list[dict[str, Any]]:
         with self.db.connection() as connection:
@@ -1082,6 +1108,7 @@ class ConversationWriterLease:
         desired_state: str,
         *,
         metadata: Mapping[str, Any] | None = None,
+        expected_writer_attempt: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         desired = str(desired_state)
         updates = dict(metadata or {})
@@ -1104,6 +1131,11 @@ class ConversationWriterLease:
             connection.execute("BEGIN IMMEDIATE")
             state, version = self._load_state(connection)
             _, payload, attempt = self._command_attempt(connection, attempt_id)
+            if expected_writer_attempt is not None:
+                if attempt != expected_writer_attempt:
+                    raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Send attempt changed before settlement")
+                binding = self._binding_or_error(state, attempt["owner_binding_id"])
+                self._require_send_attempt_lease(state, binding, attempt)
             current = str(attempt.get("state") or "")
             if desired not in _ATTEMPT_TRANSITIONS.get(current, frozenset()):
                 connection.rollback()

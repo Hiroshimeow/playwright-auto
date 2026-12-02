@@ -219,10 +219,12 @@ from .connection import is_cdp_disconnect, is_local_cdp_endpoint, normalize_cdp_
 from .durable import (
     DurableRecoveryState,
     DurableRequestError,
+    DurableRequestRecord,
     RequestLedger,
     RequestStatus,
     build_idempotency_key,
     classify_recovery_state,
+    normalize_prompt,
 )
 from .durable_blocks import DurableSendBlock
 from .upload import UploadIdentityChangedError, UploadReceipt, collect_file_identities
@@ -8210,47 +8212,149 @@ class CDPAWorker:
         self,
         state: dict[str, Any],
         hop: dict[str, Any],
-        role: str,
-        conversation_url: str,
-    ) -> None:
-        attempt_id = str(hop.get("send_attempt_id") or "").strip()
-        binding_id = str(hop.get("conversation_binding_id") or "").strip()
-        if not attempt_id or not binding_id:
-            return
+        ledger: RequestLedger,
+        *,
+        resume_receipt: SendReceipt | None = None,
+        settle_writer: bool = True,
+    ) -> DurableRequestRecord:
         from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
 
-        writer = ConversationWriterLease(self.runtime_db)
-        command = self.runtime_db.get_command(attempt_id)
-        payload = (command or {}).get("payload") if isinstance(command, Mapping) else None
-        attempt = payload.get("send_attempt") if isinstance(payload, Mapping) else None
-        current = str((attempt or {}).get("state") or "")
-        if current in {"intent_recorded", "submitted", "unconfirmed"}:
-            writer.transition_attempt(attempt_id, "accepted")
-        binding = writer.get_binding(binding_id)
-        if binding.get("temporary_chat") is True:
-            expected_document_id = str(
-                state["roles"][role].get("temporary_document_id") or ""
-            ).strip()
-            if (
-                not expected_document_id
-                or expected_document_id != str(binding.get("temporary_document_id") or "")
-            ):
-                raise ConversationLeaseError(
-                    "CONVERSATION_IDENTITY_MISMATCH",
-                    "Temporary Chat document identity changed at the accepted Send boundary",
-                )
-            # Temporary Chat has no canonical conversation ID. Keep its
-            # document-scoped writer identity; never call canonical rekey().
-        elif not binding.get("canonical_conversation_id"):
-            # ChatGPT can accept the first prompt before assigning a saved URL.
-            same_verified_new_chat = (
-                binding.get("verified_new_chat") is True
-                and conversation_url == binding.get("conversation_url")
+        request_id = str(hop["request_id"])
+        record = ledger.peek(request_id)
+        if record is None or record.request_id != request_id or (
+            record.status is not RequestStatus.SENT
+            and (record.status is not RequestStatus.SENDING or resume_receipt is None)
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Exact durable Send record is missing")
+        payload = record.receipt
+        if payload is None and resume_receipt is not None:
+            payload = resume_receipt.to_dict()
+        try:
+            receipt = SendReceipt.from_dict(payload) if payload is not None else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Durable Send receipt is malformed") from exc
+        if (
+            receipt is None
+            or (record.status is RequestStatus.SENT and (record.receipt is None or record.accepted_at is None))
+            or receipt.binding != record.binding or receipt.baseline != record.baseline
+            or receipt.prompt != record.rendered_prompt
+            or receipt.attempts != max(1, record.attempts)
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Receipt does not prove the exact Send")
+
+        writer = None
+        attempt_and_binding = None
+        if (
+            settle_writer and not is_independent_task(state)
+            and str(state.get("workflow_mode") or "team").strip().lower() == "team"
+        ):
+            if self.runtime_db.path.is_file():
+                writer = ConversationWriterLease(self.runtime_db)
+                attempt_and_binding = self._gate_c_acceptance_attempt(writer, state, hop, record, receipt)
+            elif hop.get("send_attempt_id"):
+                raise ConversationLeaseError("SEND_ATTEMPT_NOT_FOUND", "Exact Send attempt store is missing")
+        if record.status is RequestStatus.SENDING:
+            # Validate the writer first. Once SENT is durable, a failed runtime
+            # settlement leaves the receipt available for the next Resume.
+            written = ledger.update(
+                request_id, status=RequestStatus.SENT,
+                accepted_at=record.accepted_at or time.time(),
+                attempts=max(1, record.attempts), receipt=payload, error=None,
             )
-            if not same_verified_new_chat and not _provisional_conversation_url(conversation_url):
+            record = ledger.peek(request_id)
+            if record != written:
+                raise ConversationLeaseError(
+                    "SEND_ATTEMPT_INVALID", "Exact Send receipt was not durable after acceptance",
+                )
+        if writer is None or attempt_and_binding is None:
+            return record
+
+        attempt, binding = attempt_and_binding
+        attempt_id = attempt["attempt_id"]
+        binding_id = binding["binding_id"]
+        already_settled = attempt["state"] in {"accepted", "reconciled_accepted"}
+        if not already_settled:
+            writer.transition_attempt(
+                attempt_id, "reconciled_accepted" if resume_receipt is not None else "accepted",
+                expected_writer_attempt=attempt,
+            )
+        if not binding["temporary_chat"] and not binding.get("canonical_conversation_id"):
+            # ChatGPT can accept the first prompt before assigning a saved URL.
+            conversation_url = ""
+            if receipt.conversation_id:
+                conversation_url = f"https://chatgpt.com/c/{receipt.conversation_id}"
+            elif resume_receipt is None:
+                conversation_url = str(hop.get("conversation_url") or "")
+            if conversation_url and not _provisional_conversation_url(conversation_url) and (
+                conversation_url != binding.get("conversation_url") or not binding.get("verified_new_chat")
+            ):
+                if already_settled:
+                    writer.get_binding(binding_id, send_attempt=attempt)
                 binding = writer.rekey(binding_id, conversation_url)
-        state["roles"][role]["conversation_binding_id"] = binding_id
-        hop["writer_identity_key"] = binding.get("writer_identity_key")
+        state["roles"][hop["target_role"]]["conversation_binding_id"] = binding_id
+        hop.update(
+            send_attempt_id=attempt_id, conversation_binding_id=binding_id,
+            writer_identity_key=binding.get("writer_identity_key"),
+            writer_lease_epoch=attempt["lease_epoch"],
+        )
+        return record
+
+    def _gate_c_acceptance_attempt(
+        self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        record: DurableRequestRecord, receipt: SendReceipt,
+    ) -> tuple[Mapping[str, Any], dict[str, Any]] | None:
+        from .cdpa_conversations import ConversationLeaseError
+
+        hop_attempt_id = hop.get("send_attempt_id")
+        slot, command = self._gate_c_send_slot(hop)
+        if command is None and not hop_attempt_id:
+            return None
+        attempt = (command or {}).get("payload", {}).get("send_attempt")
+        prompt = str(hop.get("prompt") or "")
+        role = str(hop["target_role"])
+        role_record = state["roles"][role]
+        if (
+            command is None or command["idempotency_key"] != slot
+            or command["kind"] != "browser_send" or command["task_id"] != state["task_id"]
+            or not isinstance(attempt, Mapping) or attempt.get("attempt_id") != command["command_id"]
+            or hop_attempt_id not in {None, command["command_id"]}
+            or attempt.get("state") not in {
+                "intent_recorded", "submitted", "unconfirmed", "accepted", "reconciled_accepted",
+            }
+            or self.runtime_db.get_command_by_idempotency_key(
+                f"browser-send:{record.request_id}:after:{command['command_id']}"
+            ) is not None
+            or not prompt or attempt.get("text_hash") != _sha(prompt)
+            or hop.get("prompt_sha256") != attempt["text_hash"]
+            or normalize_prompt(prompt) != record.prompt or record.rendered_prompt != record.prompt
+            or record.source_context != {
+                "task_id": state["task_id"], "team": state.get("team"),
+                "hop_id": hop.get("hop_id"), "manifest": state.get("manifest_path"),
+            }
+            or record.role != receipt.binding.role
+            or hop.get("writer_lease_epoch") not in {None, attempt.get("lease_epoch")}
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Send acceptance has no unique matching writer attempt")
+        binding_id = str(attempt.get("owner_binding_id") or "")
+        terminal = attempt["state"] in {"accepted", "reconciled_accepted"}
+        if terminal and record.status is not RequestStatus.SENT:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Accepted attempt has no durable SENT record")
+        binding = writer.get_binding(binding_id, send_attempt=None if terminal else attempt)
+        if (
+            binding.get("task_id") != state["task_id"] or binding.get("role_key") != role
+            or binding.get("page_target_identity") != receipt.binding.page_id
+            or (receipt.conversation_id and binding.get("canonical_conversation_id")
+                not in {None, receipt.conversation_id})
+            or hop.get("conversation_binding_id") not in {None, binding_id}
+            or role_record.get("conversation_binding_id") not in {None, binding_id}
+            or binding.get("temporary_chat") is not (state.get("conversation_mode") == "temporary")
+            or binding["temporary_chat"] and (
+                not role_record.get("temporary_document_id")
+                or role_record["temporary_document_id"] != binding.get("temporary_document_id")
+            )
+        ):
+            raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "Send receipt does not match the exact writer binding")
+        return attempt, binding
 
     def _gate_c_finish_role_turn(
         self,
@@ -8557,14 +8661,9 @@ class CDPAWorker:
         if isinstance(hop.get("preboundary_recovery"), dict):
             hop["preboundary_recovery"]["phase"] = "complete"
         self._canonicalize_receipt_conversation_url(state, hop)
-        if str(hop.get("send_attempt_id") or "").strip():
+        if gate_c_prepare_send_intent is not None and self._gate_c_has_send_intent(hop):
             try:
-                self._gate_c_mark_send_accepted(
-                    state,
-                    hop,
-                    role,
-                    str(hop.get("conversation_url") or ""),
-                )
+                self._gate_c_mark_send_accepted(state, hop, ledger)
             except ConversationLeaseError as exc:
                 self._block(
                     state,
@@ -11104,29 +11203,23 @@ class CDPAWorker:
         state: dict[str, Any],
         hop: dict[str, Any],
         ledger: RequestLedger,
-        record: Any,
         receipt: SendReceipt,
+        *,
+        settle_writer: bool = True,
     ) -> None:
-        accepted_at = time.time()
-        ledger.update(
-            record.request_id,
-            status=RequestStatus.SENT,
-            accepted_at=accepted_at,
-            attempts=max(1, int(record.attempts or 0)),
-            receipt=receipt.to_dict(),
-            error=None,
+        record = self._gate_c_mark_send_accepted(
+            state, hop, ledger, resume_receipt=receipt, settle_writer=settle_writer,
         )
-        hop["receipt"] = receipt.to_dict()
-        hop["rendered_prompt_sha256"] = receipt.prompt_sha256
+        hop["receipt"] = record.receipt
+        hop["rendered_prompt_sha256"] = record.receipt["prompt_sha256"]
         hop["state"] = "waiting"
         hop.setdefault("timestamps", {})["sent_at"] = datetime.fromtimestamp(
-            accepted_at, timezone.utc
+            record.accepted_at, timezone.utc
         ).isoformat()
         hop["timestamps"]["waiting_at"] = utc_now()
         start_wait_budget(
             hop["wait"],
             timeout_seconds=self.config.response_timeout_seconds,
-            now=datetime.fromtimestamp(accepted_at, timezone.utc),
         )
         state["status"] = "RUNNING"
         state["kanban_column"] = _column_for(str(hop["target_role"]))
@@ -12684,7 +12777,9 @@ class CDPAWorker:
             )
             return
         self._arm_passive_request_observer(state, hop, acquired.client, receipt)
-        self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+        # This replacement page has no Gate C intent. The original page's attempt
+        # cannot be attributed to its receipt.
+        self._record_resume_send_acceptance(state, hop, ledger, receipt, settle_writer=False)
         self._finish_resume_control(
             state,
             control,
@@ -13436,8 +13531,18 @@ class CDPAWorker:
         persist_admission: Callable[[], None] | None = None,
     ) -> None:
         ledger = RequestLedger(str(hop.get("ledger_path") or ""))
-        ledger_exists = ledger.path.exists()
-        record = ledger.get(str(hop.get("request_id") or "")) if ledger_exists else None
+        try:
+            record = ledger.peek(str(hop.get("request_id") or ""))
+        except (DurableRequestError, OSError, ValueError, KeyError, TypeError):
+            self._require_resume_recovery(
+                state,
+                control,
+                action="none",
+                reason_code="durable_send_provenance_missing",
+                reason="Resume cannot prove pristine pre-Send ownership because the durable request record is missing.",
+                next_safe_action="Restore the durable request record; do not relocate or resend the prompt.",
+            )
+            return
         if record is None:
             if await self._recover_preintent_writer_mismatch(state, hop, control, actions, ledger):
                 return
@@ -13500,7 +13605,7 @@ class CDPAWorker:
             )
             return
         def accept_proven(receipt: SendReceipt, reason: str) -> None:
-            self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+            self._record_resume_send_acceptance(state, hop, ledger, receipt)
             self._canonicalize_receipt_conversation_url(state, hop)
             self._finish_resume_control(
                 state,
@@ -13757,7 +13862,7 @@ class CDPAWorker:
                 user_message_id=accepted_user.message_id,
                 user_turn_id=accepted_user.turn_id,
             )
-            self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+            self._record_resume_send_acceptance(state, hop, ledger, receipt)
             try:
                 await acquired.client.clear_exact_owned_composer(record.rendered_prompt)
             except Exception:
@@ -13937,7 +14042,7 @@ class CDPAWorker:
                 next_safe_action="Inspect the transcript; do not click Send again.",
             )
             return
-        self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+        self._record_resume_send_acceptance(state, hop, ledger, receipt)
         self._finish_resume_control(
             state,
             control,
@@ -13956,6 +14061,8 @@ class CDPAWorker:
         *,
         persist_admission: Callable[[], None] | None = None,
     ) -> None:
+        from .cdpa_conversations import ConversationLeaseError
+
         hop = _active_hop(state)
         hop_state = str(hop.get("state") or "")
         try:
@@ -14266,6 +14373,15 @@ class CDPAWorker:
                 reason_code="role_offline",
                 reason=sanitize_exception(exc),
                 next_safe_action="Open or rebind the exact recorded role tab, then Resume again.",
+            )
+        except ConversationLeaseError as exc:
+            self._require_resume_recovery(
+                state,
+                control,
+                action="none",
+                reason_code=exc.code,
+                reason=sanitize_exception(exc),
+                next_safe_action="Resolve the exact Send and writer evidence before Resume.",
             )
         except Exception as exc:
             self._block(
