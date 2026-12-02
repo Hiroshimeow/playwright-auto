@@ -1777,18 +1777,17 @@ class CDPAWorker:
         ledger_status = None
         accepted_at = None
         attempts = 0
-        response = None
+        record = None
         ledger_path = str(hop.get("ledger_path") or "").strip()
         if request_id and ledger_path:
             try:
                 record = RequestLedger(ledger_path).peek(request_id)
             except Exception:
-                record = None
-            if record is not None:
-                ledger_status = record.status.value
-                accepted_at = record.accepted_at
-                attempts = int(record.attempts or 0)
-                response = dict(record.response) if isinstance(record.response, Mapping) else None
+                pass
+        if record is not None:
+            ledger_status = record.status.value
+            accepted_at = record.accepted_at
+            attempts = int(record.attempts or 0)
         receipt = hop.get("receipt") if isinstance(hop.get("receipt"), Mapping) else None
         crossed = bool(
             receipt
@@ -1798,97 +1797,23 @@ class CDPAWorker:
         )
         role = str(hop.get("target_role") or state.get("active_role") or "").upper()
         endpoint_id = self._execution_endpoint_id(state, role) or self.store.endpoint_id_for(state)
-        reports = [
-            {
-                key: item.get(key)
-                for key in ("path", "role", "turn", "sha256", "size", "created_at")
-                if key in item
-            }
-            for item in (state.get("reports") or [])[-12:]
-            if isinstance(item, Mapping)
-        ]
         repository = str(state.get("repository") or "")
         compact_receipt = {
             key: copy.deepcopy(receipt[key])
             for key in ("prompt_sha256", "binding", "user_message_id", "user_turn_id", "conversation_id", "accepted_via", "attempts", "session_id_before")
             if receipt is not None and key in receipt
         } if receipt is not None else None
-        manifest_path = str(state.get("manifest_path") or "").strip()
-        if compact_continuation:
-            report_ref = str(hop.get("report_path") or hop.get("expected_report_path") or "").strip()
-            if not report_ref:
-                report_ref = next(
-                    (
-                        str(item.get("path") or "").strip()
-                        for item in reversed(state.get("reports") or [])
-                        if isinstance(item, Mapping) and str(item.get("path") or "").strip()
-                    ),
-                    "",
-                )
-            compact_snapshot = {
-                "schema_version": 1,
-                "reason": sanitize_text(reason, max_chars=600),
-                "task": {
-                    "task_id": str(state.get("task_id") or ""),
-                    "team": str(state.get("team") or ""),
-                },
-                "execution": {
-                    "role": role,
-                    "physical_role": str(hop.get("physical_role") or ""),
-                    "hop_id": hop.get("hop_id"),
-                    "turn": hop.get("turn"),
-                    "request_id": request_id,
-                    "endpoint_id": endpoint_id,
-                    "recovery_of_request_id": request_id,
-                },
-                "send_provenance": {
-                    "classification": "accepted_or_ambiguous" if crossed else "pre_send",
-                    "boundary": "accepted" if receipt or accepted_at else "ambiguous" if crossed else "not_sent",
-                    "ledger_status": ledger_status,
-                    "attempts": attempts,
-                    "accepted_at": accepted_at,
-                    "receipt": compact_receipt,
-                },
-                "durable_paths": {
-                    "workspace": str(Path(repository).expanduser().resolve()) if repository else "",
-                    "manifest": manifest_path,
-                    "ledger": ledger_path,
-                    "report": report_ref or None,
-                },
-                "instruction": (
-                    "Read durable workspace/manifest/ledger/report state, continue only unfinished work, "
-                    "and never replay the accepted original request or completed irreversible actions."
-                ),
-            }
-            encoded = json.dumps(
-                compact_snapshot,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if len(encoded) > _EXECUTION_RECOVERY_SNAPSHOT_MAX_CHARS:
-                raise ValueError(
-                    "compact execution recovery snapshot exceeds the safe continuation bound"
-                )
-            return compact_snapshot
-        compact_response = {
-            key: (str(response[key])[:8000] if key == "text" else response[key])
-            for key in ("role", "text", "message_id", "turn_id") if response is not None and key in response
-        } if response is not None else None
-        goal = task_goal_for_hop(state, int(hop["hop_id"]))
-        task_text_ref = f"{manifest_path}#task_text" if manifest_path else f"task:{state.get('task_id') or ''}#task_text"
-        snapshot = {
-            "schema_version": 1,
-            "source_of_truth": ["workspace_reports_checkpoints_git", "durable_request_ledger", "assistant_progress_advisory"],
-            "reason": sanitize_text(reason, max_chars=1000),
+        manifest_path = str(state.get("manifest_path") or "")
+        snapshot: dict[str, Any] = {"schema_version": 1}
+        if not compact_continuation:
+            snapshot["source_of_truth"] = [
+                "workspace_reports_checkpoints_git", "durable_request_ledger", "assistant_progress_advisory"
+            ]
+        snapshot.update({
+            "reason": sanitize_text(reason, max_chars=600 if compact_continuation else 1000),
             "task": {
                 "task_id": str(state.get("task_id") or ""),
                 "team": str(state.get("team") or ""),
-                "goal": sanitize_text(goal, max_chars=_RECOVERY_GOAL_MAX_CHARS),
-                "goal_truncated": len(goal) > _RECOVERY_GOAL_MAX_CHARS,
-                "task_text_ref": task_text_ref,
-                "context_policy": state.get("context_policy"),
-                "conversation_mode": str(state.get("conversation_mode") or "persistent"),
             },
             "execution": {
                 "role": role,
@@ -1897,9 +1822,6 @@ class CDPAWorker:
                 "turn": hop.get("turn"),
                 "request_id": request_id,
                 "endpoint_id": endpoint_id,
-                "hop_state": str(hop.get("state") or ""),
-                "handoff": str(hop.get("handoff") or "")[:4000],
-                "handoff_truncated": len(str(hop.get("handoff") or "")) > 4000,
             },
             "send_provenance": {
                 "classification": "accepted_or_ambiguous" if crossed else "pre_send",
@@ -1909,13 +1831,73 @@ class CDPAWorker:
                 "accepted_at": accepted_at,
                 "receipt": compact_receipt,
             },
-            "durable_paths": {"manifest": str(state.get("manifest_path") or ""), "ledger": ledger_path,
+        })
+        if compact_continuation:
+            report_ref = str(hop.get("report_path") or hop.get("expected_report_path") or "").strip()
+            if not report_ref:
+                for item in reversed(state.get("reports") or []):
+                    if isinstance(item, Mapping):
+                        report_ref = str(item.get("path") or "").strip()
+                        if report_ref:
+                            break
+            snapshot["execution"]["recovery_of_request_id"] = request_id
+            snapshot["durable_paths"] = {
+                "workspace": str(Path(repository).expanduser().resolve()) if repository else "",
+                "manifest": manifest_path.strip(),
+                "ledger": ledger_path,
+                "report": report_ref or None,
+            }
+            snapshot["instruction"] = (
+                "Read durable workspace/manifest/ledger/report state, continue only unfinished work, "
+                "and never replay the accepted original request or completed irreversible actions."
+            )
+            encoded = json.dumps(
+                snapshot,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if len(encoded) > _EXECUTION_RECOVERY_SNAPSHOT_MAX_CHARS:
+                raise ValueError(
+                    "compact execution recovery snapshot exceeds the safe continuation bound"
+                )
+            return snapshot
+        response = record.response if record is not None else None
+        compact_response = {
+            key: (str(response[key])[:8000] if key == "text" else response[key])
+            for key in ("role", "text", "message_id", "turn_id") if key in response
+        } if isinstance(response, Mapping) else None
+        goal = task_goal_for_hop(state, int(hop["hop_id"]))
+        task_text_source = manifest_path.strip() or f"task:{state.get('task_id') or ''}"
+        snapshot["task"].update({
+            "goal": sanitize_text(goal, max_chars=_RECOVERY_GOAL_MAX_CHARS),
+            "goal_truncated": len(goal) > _RECOVERY_GOAL_MAX_CHARS,
+            "task_text_ref": f"{task_text_source}#task_text",
+            "context_policy": state.get("context_policy"),
+            "conversation_mode": str(state.get("conversation_mode") or "persistent"),
+        })
+        handoff = str(hop.get("handoff") or "")
+        snapshot["execution"].update({
+            "hop_state": str(hop.get("state") or ""),
+            "handoff": handoff[:4000],
+            "handoff_truncated": len(handoff) > 4000,
+        })
+        snapshot.update({
+            "durable_paths": {"manifest": manifest_path, "ledger": ledger_path,
                               "logs": str(self.config.repository_root / ".runtime" / "live-events.jsonl")},
             "workspace": {
                 "repository": str(Path(repository).expanduser().resolve()) if repository else "",
                 **self._bounded_git_evidence(repository),
             },
-            "reports": reports,
+            "reports": [
+                {
+                    key: item.get(key)
+                    for key in ("path", "role", "turn", "sha256", "size", "created_at")
+                    if key in item
+                }
+                for item in (state.get("reports") or [])[-12:]
+                if isinstance(item, Mapping)
+            ],
             "current_report": self._recovery_current_report(state, hop),
             "checkpoints": self._recovery_checkpoints(state),
             "recent_logs": self._recovery_recent_logs(str(state["task_id"])),
@@ -1929,7 +1911,7 @@ class CDPAWorker:
                 "hop_response": str(hop.get("response") or "")[:8000] or None,
                 "errors": [str(item)[:1000] for item in (hop.get("errors") or [])[-5:]],
             },
-        }
+        })
         return self._bound_execution_recovery_snapshot(snapshot)
 
     def _recompact_stale_execution_recovery_handoff(
