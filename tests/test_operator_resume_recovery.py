@@ -2730,6 +2730,41 @@ def test_preboundary_recovery_requires_exact_pristine_ledger(tmp_path, caller, e
         assert state["active_action"] == ("recover_preboundary" if pristine else action_before)
     assert (ledger.path.read_bytes() if ledger.path.exists() else None) == ledger_before
 
+def test_pristine_resume_late_ledger_read_fault_fails_closed_before_owner_actions(tmp_path, monkeypatch):
+    store, state, worker, path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-late-ledger-read-fault"
+    )
+    state = _queue_blocked_resume(
+        store, store.save(path, state), code="CONVERSATION_IDENTITY_MISMATCH",
+        reason="identity verification failed before durable send",
+    )
+    assert asyncio.run(worker._apply_control(state, FakeActions(), path)) is True
+    control = state["controls"][-1]
+    request_id = hop["request_id"]
+    real_peek = RequestLedger.peek
+
+    def faulty_peek(self, rid):
+        if rid == request_id:
+            raise OSError("injected late ledger read fault")
+        return real_peek(self, rid)
+
+    monkeypatch.setattr(RequestLedger, "peek", faulty_peek)
+    ledger_before = ledger.path.read_bytes()
+    actions = FakeActions()
+    asyncio.run(worker._recover_resume_control(state, control, actions))
+
+    assert state["status"] == "BLOCKED"
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "durable_send_provenance_missing"
+    assert control["result"]["reason"] == (
+        "Resume cannot prove pristine pre-Send ownership because the durable request record is missing."
+    )
+    assert actions.located_roles == []
+    assert ledger.path.read_bytes() == ledger_before
+    assert (record := ledger.get(request_id)).status == RequestStatus.NEW and not record.attempts
+    assert hop["request_id"] == request_id
+
+
 
 def test_preboundary_classifier_rejects_nonpristine_and_crossed_records(tmp_path: Path):
     _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(

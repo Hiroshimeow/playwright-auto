@@ -12146,16 +12146,6 @@ class CDPAWorker:
             # request, so fall through to the same ownership/fresh recovery
             # used for a pristine NEW record.
             hop["preboundary_recovery_evidence"] = "manifest_pristine_no_ledger"
-        elif durable.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET} or int(durable.attempts or 0) != 0:
-            self._require_resume_recovery(
-                state,
-                control,
-                action="none",
-                reason_code="durable_send_provenance_missing",
-                reason="Resume cannot classify this request as pristine pre-Send from its durable record.",
-                next_safe_action="Reconcile the exact durable request boundary; do not resend the prompt.",
-            )
-            return
         acquired = await actions.locate_owned(state, role)
         action = "confirm_preboundary_role"
         resume_report_parent = (
