@@ -717,6 +717,51 @@ def test_archive_worktree_control_finishes_prepared_removal_after_restart_and_re
     assert _git(control, "rev-parse", preservation_ref) == head
 
 
+@pytest.mark.parametrize("legacy_restart", [False, True])
+def test_cleanup_stops_active_hop_and_preserves_saved_context(tmp_path, legacy_restart):
+    config, store, state, worker = setup_task(tmp_path, task_id="task-cleanup-active")
+    path = Path(state["manifest_path"])
+    state = store.request_control(path, "clear_team", confirmed=True)
+    control = state["controls"][-1]
+    hop_id = state["active_hop_id"]
+    original_status = state["status"]
+    state["stop_reason"] = "previous operator reason"
+    if legacy_restart:
+        # Older CLEARING records can still have a live hop and no phase.
+        state["cleanup"].update(state="CLEARING", status_before="PAUSED", control_id=control["control_id"])
+        control["status"] = "cleanup_pending"
+    state = store.save(path, state)
+    if not legacy_restart:
+        assert worker._start_cleanup(state, control=state["controls"][-1], target_tabs=1, manifest_path=path)
+        committed = store.load(path)
+        assert committed["status"] == "STOPPED"
+        assert committed["cleanup"]["phase"] == "stop_pending"
+        assert committed["controls"][-1]["status"] == "cleanup_pending"
+
+    restarted = CDPAWorker(config, store=store)
+    actions = FakeActions()
+    assert asyncio.run(restarted._continue_cleanup(store.load(path), actions, path))
+
+    saved = store.load(path)
+    assert saved["status"] == saved["terminal_state"] == "STOPPED"
+    assert saved["kanban_column"] == "DONE_STOPPED"
+    assert saved["active_role"] is None and saved["active_hop_id"] is None
+    assert saved["stop_reason"] == ("previous operator reason" if legacy_restart else "team cleared")
+    hop = next(hop for hop in saved["hops"] if hop["hop_id"] == hop_id)
+    assert hop["state"] == "abandoned"
+    assert hop["abandon_reason"] == ("team cleanup resumed" if legacy_restart else "team cleanup started")
+    assert hop["timestamps"]["abandoned_at"] == saved["stopped_at"]
+    cleanup = saved["cleanup"]
+    assert cleanup["status_before"] == ("PAUSED" if legacy_restart else original_status)
+    assert cleanup["active_role"] == "PLAN" and cleanup["active_hop_id"] == hop_id
+    assert cleanup["state"] == "CLEARED" and cleanup["verified_empty_at"]
+    clear = saved["controls"][-1]
+    assert clear["control_id"] == cleanup["control_id"] == control["control_id"]
+    assert clear["status"] == "applied" and clear["result"]["closed_tabs"] == 1
+    assert actions.located_roles == ["PLAN"] and actions.stop_calls == 1
+    assert actions.closed_teams == 1 and actions.preflight_calls == 2
+
+
 def test_identical_cleanup_failure_is_gated_between_actual_attempts(
     tmp_path: Path,
     monkeypatch,
@@ -942,6 +987,26 @@ def test_normal_cleanup_still_requires_close_then_zero_match_verification(tmp_pa
     assert saved["cleanup"]["verified_empty_at"]
     assert saved["cleanup"]["retry_suppressed"] is False
     assert saved["cleanup"]["failure_fingerprint"] is None
+
+
+def test_cleanup_restarts_at_verification_without_closing_again(tmp_path: Path):
+    config, store, state, _worker = setup_task(tmp_path, task_id="task-cleanup-verify-restart")
+    state = _persist_removed_endpoint_cleanup(store, state)
+    path = Path(state["manifest_path"])
+    state["cleanup"].update(phase="verify_pending", target_tabs=2, closed_tabs=2)
+    store.save(path, state)
+    actions = FakeActions()
+    actions.pages.clear()
+    worker = CDPAWorker(config, store=store)
+
+    assert asyncio.run(worker._continue_cleanup(store.load(path), actions, path))
+
+    saved = store.load(path)
+    assert saved["cleanup"]["state"] == "CLEARED" and saved["cleanup"]["verified_empty_at"]
+    assert saved["cleanup"]["closed_tabs"] == 2
+    assert asyncio.run(worker._continue_cleanup(store.load(path), actions, path))
+    assert store.load(path) == saved
+    assert actions.preflight_calls == 1 and actions.closed_teams == actions.stop_calls == 0
 
 
 def test_explicit_clear_team_retries_suppressed_cleanup_once(tmp_path: Path):

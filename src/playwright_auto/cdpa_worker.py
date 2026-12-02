@@ -3101,6 +3101,28 @@ class CDPAWorker:
             None,
         )
 
+    @staticmethod
+    def _stop_for_cleanup(
+        state: dict[str, Any], *, now: str, abandon_reason: str, stop_reason: str
+    ) -> None:
+        if state.get("active_hop_id") is not None:
+            try:
+                hop = _active_hop(state)
+            except RuntimeError:
+                hop = None
+            if hop is not None and str(hop.get("state") or "") not in {"routed", "abandoned"}:
+                hop["state"] = "abandoned"
+                hop["abandon_reason"] = abandon_reason
+                hop.setdefault("timestamps", {})["abandoned_at"] = now
+        state["status"] = "STOPPED"
+        state["terminal_state"] = "STOPPED"
+        state["kanban_column"] = "DONE_STOPPED"
+        state["stopped_at"] = state.get("stopped_at") or now
+        state["stop_reason"] = stop_reason
+        state["last_role_activity_at"] = now
+        state["active_role"] = None
+        state["active_hop_id"] = None
+
     def _start_cleanup(
         self,
         state: dict[str, Any],
@@ -3145,12 +3167,9 @@ class CDPAWorker:
                 "retry_count": 0,
                 "last_error": None,
                 "last_error_at": None,
-                "failure_fingerprint": None,
-                "same_failure_count": 0,
-                "next_retry_at": None,
-                "retry_suppressed": False,
             }
         )
+        self._reset_cleanup_retry_gate(cleanup)
         if working_control is not None:
             working_control["status"] = "cleanup_pending"
             working_control["result"] = {
@@ -3159,26 +3178,9 @@ class CDPAWorker:
             }
             working_control["applied_at"] = now
         if status_before not in TERMINAL:
-            if active_hop_id is not None:
-                try:
-                    hop = _active_hop(candidate)
-                except RuntimeError:
-                    hop = None
-                if hop is not None and str(hop.get("state") or "") not in {
-                    "routed",
-                    "abandoned",
-                }:
-                    hop["state"] = "abandoned"
-                    hop["abandon_reason"] = "team cleanup started"
-                    hop.setdefault("timestamps", {})["abandoned_at"] = now
-            candidate["status"] = "STOPPED"
-            candidate["terminal_state"] = "STOPPED"
-            candidate["kanban_column"] = "DONE_STOPPED"
-            candidate["stopped_at"] = candidate.get("stopped_at") or now
-            candidate["stop_reason"] = "team cleared"
-            candidate["last_role_activity_at"] = now
-            candidate["active_role"] = None
-            candidate["active_hop_id"] = None
+            self._stop_for_cleanup(
+                candidate, now=now, abandon_reason="team cleanup started", stop_reason="team cleared"
+            )
         candidate["active_action"] = "cleanup_stop_pending"
         candidate["pause_reason"] = None
         candidate["block_code"] = None
@@ -3742,11 +3744,10 @@ class CDPAWorker:
     ) -> bool:
         def persist(
             mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
-        ) -> dict[str, Any]:
+        ) -> None:
             saved = self.store.update(manifest_path, mutator, allow_stopped_cleanup=True)
             state.clear()
             state.update(saved)
-            return state
 
         cleanup = state.setdefault("cleanup", {})
         if cleanup.get("phase") == "writer_stop_pending":
@@ -3781,26 +3782,12 @@ class CDPAWorker:
                 current_cleanup["active_hop_id"] = (
                     current_cleanup.get("active_hop_id") or active_hop_id
                 )
-                if active_hop_id is not None:
-                    try:
-                        hop = _active_hop(current)
-                    except RuntimeError:
-                        hop = None
-                    if hop is not None and str(hop.get("state") or "") not in {
-                        "routed",
-                        "abandoned",
-                    }:
-                        hop["state"] = "abandoned"
-                        hop["abandon_reason"] = "team cleanup resumed"
-                        hop.setdefault("timestamps", {})["abandoned_at"] = now
-                current["status"] = "STOPPED"
-                current["terminal_state"] = "STOPPED"
-                current["kanban_column"] = "DONE_STOPPED"
-                current["stopped_at"] = current.get("stopped_at") or now
-                current["stop_reason"] = current.get("stop_reason") or "team cleared"
-                current["last_role_activity_at"] = now
-                current["active_role"] = None
-                current["active_hop_id"] = None
+                self._stop_for_cleanup(
+                    current,
+                    now=now,
+                    abandon_reason="team cleanup resumed",
+                    stop_reason=current.get("stop_reason") or "team cleared",
+                )
                 return current
 
             persist(normalize_stopped)
@@ -3847,43 +3834,32 @@ class CDPAWorker:
                     return current
 
                 persist(persist_closing)
+                close_error: TeamCloseError | None = None
                 try:
-                    closed = await actions.close_team(
-                        state,
-                        preflighted_pages=selected,
-                    )
+                    closed = await actions.close_team(state, preflighted_pages=selected)
                 except TeamCloseError as exc:
-                    def persist_partial_failure(
-                        current: dict[str, Any],
-                    ) -> dict[str, Any]:
-                        current_cleanup = current.setdefault("cleanup", {})
-                        current_cleanup["closed_tabs"] = int(
-                            current_cleanup.get("closed_tabs") or 0
-                        ) + int(exc.closed_tabs)
-                        if exc.closed_tabs > 0:
-                            current_cleanup["last_error"] = None
-                            current_cleanup["last_error_at"] = None
-                            self._reset_cleanup_retry_gate(current_cleanup)
-                        self._record_cleanup_failure(current, exc)
-                        return current
+                    closed = exc.closed_tabs
+                    close_error = exc
 
-                    persist(persist_partial_failure)
-                    return False
-
-                def persist_closed(current: dict[str, Any]) -> dict[str, Any]:
+                def persist_close_outcome(current: dict[str, Any]) -> dict[str, Any]:
                     current_cleanup = current.setdefault("cleanup", {})
                     current_cleanup["closed_tabs"] = int(
                         current_cleanup.get("closed_tabs") or 0
                     ) + int(closed)
-                    current_cleanup["phase"] = "verify_pending"
                     if closed > 0:
                         current_cleanup["last_error"] = None
                         current_cleanup["last_error_at"] = None
                         self._reset_cleanup_retry_gate(current_cleanup)
-                    current["active_action"] = "cleanup_verify_pending"
+                    if close_error is not None:
+                        self._record_cleanup_failure(current, close_error)
+                    else:
+                        current_cleanup["phase"] = "verify_pending"
+                        current["active_action"] = "cleanup_verify_pending"
                     return current
 
-                persist(persist_closed)
+                persist(persist_close_outcome)
+                if close_error is not None:
+                    return False
                 phase = "verify_pending"
             if phase == "verify_pending":
                 remaining = await self._cleanup_preflight(state, actions)
@@ -3902,15 +3878,6 @@ class CDPAWorker:
                     persist(persist_verification_failure)
                     return False
 
-                preserve_roles = self.store.is_replaced_manifest(manifest_path)
-
-                def persist_finished(current: dict[str, Any]) -> dict[str, Any]:
-                    self._finish_cleanup(current, preserve_roles=preserve_roles)
-                    return current
-
-                persist(persist_finished)
-                return True
-            if phase == "cleared":
                 preserve_roles = self.store.is_replaced_manifest(manifest_path)
 
                 def persist_finished(current: dict[str, Any]) -> dict[str, Any]:
