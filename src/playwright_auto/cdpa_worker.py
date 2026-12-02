@@ -1117,21 +1117,7 @@ class CDPAWorker:
             or not self._execution_is_pristine_pre_send(state)
         ):
             return False
-        if current is None:
-            return True
-        request_id = str(hop.get("request_id") or "").strip()
-        ledger_path = str(hop.get("ledger_path") or "").strip()
-        if not request_id or not ledger_path:
-            return False
-        try:
-            durable = RequestLedger(ledger_path).peek(request_id)
-        except Exception:
-            return False
-        return (
-            durable is not None
-            and durable.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
-            and int(durable.attempts or 0) == 0
-        )
+        return current is None
 
     def _prepare_execution_endpoint(
         self, state: dict[str, Any], endpoint_id: str

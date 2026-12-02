@@ -278,6 +278,33 @@ def test_independent_sending_does_not_relocate_as_pristine_work(tmp_path, monkey
     assert reads == []
 
 
+def test_independent_bound_pre_send_relocation_reads_ledger_once(tmp_path, monkeypatch):
+    _config, store, _blocked, state, worker = setup_agent(tmp_path)
+    old_endpoint = store.endpoints.resolve()["endpoint_id"]
+    peer_endpoint = store.endpoints.add("9202")["endpoint_id"]
+    state["roles"]["AGENT"]["browser_endpoint_id"] = old_endpoint
+    hop = _active_hop(state)
+    assert hop["state"] == "pre_send"
+    reads = []
+    peek = RequestLedger.peek
+
+    def observe_peek(ledger, request_id):
+        reads.append(request_id)
+        return peek(ledger, request_id)
+
+    monkeypatch.setattr(RequestLedger, "peek", observe_peek)
+    with monkeypatch.context() as unbound:
+        unbound.setattr(worker, "_execution_endpoint_id", lambda *_args: None)
+        assert worker._execution_can_relocate(state, peer_endpoint) is True
+    reads.clear()
+    assert worker._execution_can_relocate(state, peer_endpoint) is False
+    assert reads == [hop["request_id"]]
+    RequestLedger(hop["ledger_path"]).begin(
+        role=hop["physical_role"], prompt="prepared", request_id=hop["request_id"]
+    )
+    assert worker._execution_can_relocate(state, peer_endpoint) is False
+    assert reads == [hop["request_id"]] * 2
+
 def test_independent_accepted_send_cross_endpoint_recovery_uses_valid_job_kind_without_replay(
     tmp_path: Path,
 ):
