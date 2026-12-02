@@ -2683,6 +2683,54 @@ def test_resume_missing_ledger_with_reissued_hop_record_fails_closed(tmp_path: P
     assert actions.located_roles == []
 
 
+@pytest.mark.parametrize("caller", ["sent_projection", "timeout_recovery"])
+@pytest.mark.parametrize("evidence", ["new", "prompt_set", "missing", "unreadable", "ambiguous", "accepted"])
+def test_preboundary_recovery_requires_exact_pristine_ledger(tmp_path, caller, evidence):
+    _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-preboundary-ledger-proof"
+    )
+    if evidence == "prompt_set":
+        ledger.update(hop["request_id"], status=RequestStatus.PROMPT_SET)
+    elif evidence in {"ambiguous", "accepted"}:
+        binding = PageBinding("WEB:presend-live", hop["physical_role"])
+        baseline = MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset())
+        ledger.update(hop["request_id"], status=RequestStatus.SENDING, attempts=1,
+                      binding=binding, baseline=baseline)
+        if evidence == "accepted":
+            receipt = SendReceipt(
+                prompt=hop["prompt"], prompt_sha256=hop["prompt_sha256"], binding=binding,
+                baseline=baseline, attempts=1, accepted_via="user_message_identity",
+                session_id_before=None, user_message_id="u1", user_turn_id="t1",
+            )
+            ledger.update(hop["request_id"], status=RequestStatus.SENT, accepted_at=1.0,
+                          receipt=receipt.to_dict())
+    elif evidence == "missing":
+        ledger.path.unlink()
+    elif evidence == "unreadable":
+        ledger.path.write_text("{", encoding="utf-8")
+    ledger_before = ledger.path.read_bytes() if ledger.path.exists() else None
+    action_before = state["active_action"]
+    pristine = evidence in {"new", "prompt_set"}
+
+    if caller == "sent_projection":
+        hop["state"] = "sending"
+        assert worker._reconcile_pristine_sent_projection(state, hop) is False
+        hop["state"] = "sent"
+        assert worker._reconcile_pristine_sent_projection(state, hop) is pristine
+        assert bool(hop.get("pristine_sent_projection_reconciled_at")) is pristine
+        assert hop["state"] == ("sending" if pristine else "sent")
+        assert state["active_action"] == ("send" if pristine else action_before)
+    else:
+        hop["state"] = "sending"
+        for exc in (RuntimeError("unrelated"), TimeoutError("connection closed")):
+            assert worker._queue_preboundary_recovery(state, hop, exc) is False
+            assert "preboundary_recovery" not in hop
+        assert worker._queue_preboundary_recovery(state, hop, TimeoutError("composer")) is pristine
+        assert (hop.get("preboundary_recovery") or {}).get("phase") == ("pending" if pristine else None)
+        assert state["active_action"] == ("recover_preboundary" if pristine else action_before)
+    assert (ledger.path.read_bytes() if ledger.path.exists() else None) == ledger_before
+
+
 def test_preboundary_classifier_rejects_nonpristine_and_crossed_records(tmp_path: Path):
     _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
         tmp_path, task_id="task-resume-preboundary-negative"

@@ -7947,14 +7947,17 @@ class CDPAWorker:
         state["kanban_column"] = _column_for(role)
         state["active_action"] = "send"
 
-    def _reconcile_pristine_sent_projection(self, state: dict[str, Any], hop: dict[str, Any]) -> bool:
-        if hop.get("state") != "sent":
-            return False
+    def _has_pristine_preboundary_ledger_record(self, state: Mapping[str, Any], hop: Mapping[str, Any]) -> bool:
         try:
             record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
         except Exception:
             return False
-        if not self._is_pristine_preboundary_sending_record(state, hop, record):
+        return self._is_pristine_preboundary_sending_record(state, hop, record)
+
+    def _reconcile_pristine_sent_projection(self, state: dict[str, Any], hop: dict[str, Any]) -> bool:
+        if hop.get("state") != "sent":
+            return False
+        if not self._has_pristine_preboundary_ledger_record(state, hop):
             return False
         hop["state"] = "sending"
         hop["pristine_sent_projection_reconciled_at"] = utc_now()
@@ -7967,11 +7970,7 @@ class CDPAWorker:
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         if not isinstance(exc, (TimeoutError, PlaywrightTimeoutError)) or is_cdp_disconnect(exc):
             return False
-        try:
-            record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
-        except Exception:
-            return False
-        if not self._is_pristine_preboundary_sending_record(state, hop, record):
+        if not self._has_pristine_preboundary_ledger_record(state, hop):
             return False
         recovery = hop.setdefault("preboundary_recovery", {
             "attempts": 0, "failures": 0, "request_id": hop["request_id"],
