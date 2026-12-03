@@ -107,6 +107,23 @@ _BOOTSTRAP_CONTEXT_SOURCES = frozenset(
 )
 
 
+def _plain_json_copy(value: Any) -> Any:
+    """Independent copy of parsed JSON; far cheaper than copy.deepcopy for large manifests."""
+    return json.loads(json.dumps(value))
+
+
+class _ManifestRead:
+    """One successful manifest read, valid while the file identity is unchanged."""
+
+    __slots__ = ("identity", "value", "content_checked", "content_error")
+
+    def __init__(self, identity: tuple[int, int, int, int] | None, value: Any) -> None:
+        self.identity = identity
+        self.value = value
+        self.content_checked = False
+        self.content_error: str | None = None
+
+
 class TeamWorkExistsError(RuntimeError):
     pass
 
@@ -439,6 +456,8 @@ class TaskStore(IndependentAgentStoreMixin):
         self.repair_journal_path = self.root / ".cdpa-repair-transaction.journal"
         self.workflow_agents = WorkflowAgentCatalog(config)
         self.endpoints = BrowserEndpointRegistry(config)
+        # Discovery memo: resolved manifest path -> parsed content valid for one file identity.
+        self._manifest_reads: dict[Path, _ManifestRead] = {}
 
     def endpoint_id_for(self, state: Mapping[str, Any]) -> str:
         """Missing legacy assignments refer to the original browser, never the default."""
@@ -761,6 +780,26 @@ class TaskStore(IndependentAgentStoreMixin):
         candidate = Path(path).expanduser().resolve()
         if (require_file and not candidate.is_file()) or candidate.name == "requests.json":
             return "path is not a candidate primary manifest"
+        error = self._manifest_content_error(candidate, state)
+        if error is not None:
+            return error
+        return self._manifest_context_error(
+            candidate,
+            state,
+            catalog_key=catalog_key,
+            catalog_entry=catalog_entry,
+            require_unique=require_unique,
+        )
+
+    def _manifest_content_error(
+        self,
+        candidate: Path,
+        state: Mapping[str, Any],
+    ) -> str | None:
+        """Context-free validation: a function of the resolved path and the parsed content only.
+
+        This is the part discovery memoizes per file identity.
+        """
         try:
             relative = candidate.relative_to(self.root.resolve())
         except ValueError:
@@ -1296,7 +1335,22 @@ class TaskStore(IndependentAgentStoreMixin):
         if cleanup_state == "STOP_RELEASED" and cleanup_phase != "writer_released":
             return "released Stop cleanup has an inconsistent phase"
 
-        if catalog_key is not None and catalog_key != relative.as_posix():
+        return None
+
+    def _manifest_context_error(
+        self,
+        candidate: Path,
+        state: Mapping[str, Any],
+        *,
+        catalog_key: str | None,
+        catalog_entry: Mapping[str, Any] | None,
+        require_unique: bool,
+    ) -> str | None:
+        """Catalog and sibling-uniqueness checks; never memoized with the file content."""
+        if (
+            catalog_key is not None
+            and catalog_key != candidate.relative_to(self.root.resolve()).as_posix()
+        ):
             return "catalog key does not match the primary manifest path"
         if catalog_entry is not None:
             canonical_entry = self._catalog_entry(state)
@@ -1324,13 +1378,13 @@ class TaskStore(IndependentAgentStoreMixin):
                 ):
                     continue
                 try:
-                    sibling_state = json.loads(read_shared_text(sibling, encoding="utf-8"))
+                    sibling_read = self._memoized_manifest(sibling)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if (
-                    isinstance(sibling_state, Mapping)
-                    and self._manifest_value_error(
-                        sibling, sibling_state, require_unique=False
+                    isinstance(sibling_read.value, Mapping)
+                    and self._memoized_manifest_error(
+                        sibling, sibling_read, require_unique=False
                     )
                     is None
                 ):
@@ -1339,30 +1393,106 @@ class TaskStore(IndependentAgentStoreMixin):
                 return "task directory must contain exactly one canonical primary manifest"
         return None
 
-    def _primary_manifest_state(
+    @staticmethod
+    def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
+        """Same identity tuple as CDPAWorker._manifest_identity; every atomic save changes it."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def _forget_manifest(self, path: str | Path) -> None:
+        """Drop the discovery memo for a path a TaskStore writer replaces or removes."""
+        self._manifest_reads.pop(Path(path).expanduser().resolve(), None)
+
+    def _cached_manifest(self, candidate: Path) -> _ManifestRead | None:
+        """Return the memo only when the file identity is unchanged; never reads the file."""
+        cached = self._manifest_reads.get(candidate)
+        if cached is None:
+            return None
+        if cached.identity != self._file_identity(candidate):
+            self._manifest_reads.pop(candidate, None)
+            return None
+        return cached
+
+    def _memoized_manifest(self, candidate: Path) -> _ManifestRead:
+        """Stat first; reuse the parsed content when unchanged, else read and refresh the memo.
+
+        Read/parse failures propagate exactly like a direct read and are never cached. The
+        identity is taken before the read, so a concurrent rewrite is seen on the next stat.
+        """
+        cached = self._cached_manifest(candidate)
+        if cached is not None:
+            return cached
+        identity = self._file_identity(candidate)
+        value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+        read = _ManifestRead(identity, value)
+        if identity is not None:
+            self._manifest_reads[candidate] = read
+        return read
+
+    def _memoized_manifest_error(
+        self,
+        candidate: Path,
+        read: _ManifestRead,
+        *,
+        catalog_key: str | None = None,
+        catalog_entry: Mapping[str, Any] | None = None,
+        require_unique: bool = True,
+    ) -> str | None:
+        """_manifest_value_error for an existing file, with the content-only part memoized."""
+        if candidate.name == "requests.json":
+            return "path is not a candidate primary manifest"
+        if not read.content_checked:
+            read.content_error = self._manifest_content_error(candidate, read.value)
+            read.content_checked = True
+        if read.content_error is not None:
+            return read.content_error
+        return self._manifest_context_error(
+            candidate,
+            read.value,
+            catalog_key=catalog_key,
+            catalog_entry=catalog_entry,
+            require_unique=require_unique,
+        )
+
+    def _is_primary_manifest(
         self,
         path: str | Path,
         *,
         catalog_key: str | None = None,
         catalog_entry: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> bool:
         candidate = Path(path).expanduser().resolve()
         if not candidate.is_file():
-            return None
+            return False
         try:
-            state = json.loads(read_shared_text(candidate, encoding="utf-8"))
+            read = self._memoized_manifest(candidate)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if not isinstance(state, Mapping):
-            return None
-        if self._manifest_value_error(
-            candidate,
-            state,
-            catalog_key=catalog_key,
-            catalog_entry=catalog_entry,
-        ) is not None:
-            return None
-        return dict(state)
+            return False
+        if not isinstance(read.value, Mapping):
+            return False
+        return (
+            self._memoized_manifest_error(
+                candidate,
+                read,
+                catalog_key=catalog_key,
+                catalog_entry=catalog_entry,
+            )
+            is None
+        )
+
+    def _load_for_discovery(self, path: Path) -> dict[str, Any]:
+        """Serve an identity-unchanged valid manifest from the memo; otherwise load() fresh."""
+        cached = self._cached_manifest(path)
+        if (
+            cached is not None
+            and isinstance(cached.value, Mapping)
+            and self._memoized_manifest_error(path, cached) is None
+        ):
+            return _plain_json_copy(cached.value)
+        return self.load(path)
 
     def _filesystem_manifest_like_paths(
         self, *, include_unreadable: bool | None = None
@@ -1373,17 +1503,19 @@ class TaskStore(IndependentAgentStoreMixin):
         if include_unreadable is None:
             include_unreadable = not self.catalog_path.exists()
         candidates: list[Path] = []
+        seen: set[Path] = set()
         for path in self.root.glob("*/*/*.json"):
             if not path.is_file() or path.name == "requests.json" or path.name.endswith(".lock"):
                 continue
             candidate = path.resolve()
+            seen.add(candidate)
             try:
                 relative = candidate.relative_to(root)
             except ValueError:
                 continue
             team_directory, task_directory, _filename = relative.parts
             try:
-                value = json.loads(read_shared_text(path, encoding="utf-8"))
+                value = self._memoized_manifest(candidate).value
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 manifest_lock = candidate.with_suffix(candidate.suffix + ".lock")
                 if include_unreadable or manifest_lock.is_file():
@@ -1408,7 +1540,13 @@ class TaskStore(IndependentAgentStoreMixin):
                 # <team>/<task_id>/ directory matches the declared identity.
                 continue
             candidates.append(candidate)
+        self._prune_manifest_reads(seen)
         return sorted(set(candidates))
+
+    def _prune_manifest_reads(self, seen: set[Path]) -> None:
+        """Forget memo entries for files that no longer exist under the plans root."""
+        for stale in [path for path in list(self._manifest_reads) if path not in seen]:
+            self._manifest_reads.pop(stale, None)
 
     def _filesystem_manifest_like_paths_for_team(
         self,
@@ -1437,7 +1575,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 continue
             team_directory, task_directory, _filename = relative.parts
             try:
-                value = json.loads(read_shared_text(path, encoding="utf-8"))
+                value = self._memoized_manifest(candidate).value
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 manifest_lock = candidate.with_suffix(candidate.suffix + ".lock")
                 if include_unreadable or manifest_lock.is_file():
@@ -1468,7 +1606,7 @@ class TaskStore(IndependentAgentStoreMixin):
         for path in self._filesystem_manifest_like_paths(
             include_unreadable=include_unreadable
         ):
-            if self._primary_manifest_state(path) is not None:
+            if self._is_primary_manifest(path):
                 continue
             relative = path.relative_to(self.root.resolve())
             team, task_id, _filename = relative.parts
@@ -1498,7 +1636,7 @@ class TaskStore(IndependentAgentStoreMixin):
         primary = [
             path.resolve()
             for path in self._filesystem_manifest_like_paths()
-            if self._primary_manifest_state(path) is not None
+            if self._is_primary_manifest(path)
         ]
         return sorted(set(primary))
 
@@ -1517,11 +1655,11 @@ class TaskStore(IndependentAgentStoreMixin):
             if not raw:
                 continue
             candidate = Path(raw).expanduser().resolve()
-            if self._primary_manifest_state(
+            if self._is_primary_manifest(
                 candidate,
                 catalog_key=str(key),
                 catalog_entry=entry,
-            ) is not None:
+            ):
                 paths.append(candidate)
         return sorted(set(paths))
 
@@ -1543,7 +1681,7 @@ class TaskStore(IndependentAgentStoreMixin):
         tasks: list[dict[str, Any]] = []
         for path in self.discover_paths():
             try:
-                tasks.append(self.load(path))
+                tasks.append(self._load_for_discovery(path))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 continue
         return tasks
@@ -1564,7 +1702,7 @@ class TaskStore(IndependentAgentStoreMixin):
         )
         for path in paths:
             try:
-                tasks.append(self.load(path))
+                tasks.append(self._load_for_discovery(path))
             except Exception as exc:
                 errors.append(
                     {
@@ -1578,11 +1716,11 @@ class TaskStore(IndependentAgentStoreMixin):
             if candidate in paths or str(candidate) in diagnosed:
                 continue
             try:
-                value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                read = self._memoized_manifest(candidate)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 detail = f"{type(exc).__name__}: {exc}"
             else:
-                detail = self._manifest_value_error(candidate, value) or "not a unique primary manifest"
+                detail = self._memoized_manifest_error(candidate, read) or "not a unique primary manifest"
             errors.append(
                 {
                     "manifest_path": str(candidate),
@@ -1693,23 +1831,23 @@ class TaskStore(IndependentAgentStoreMixin):
             if manifest_path in diagnosed:
                 continue
             candidate = Path(manifest_path).expanduser().resolve()
-            if self._primary_manifest_state(
+            if self._is_primary_manifest(
                 candidate,
                 catalog_key=str(key),
                 catalog_entry=entry,
-            ) is not None:
+            ):
                 valid_catalog_paths.add(candidate)
                 continue
             if candidate.exists():
                 invalid_catalog_paths.add(candidate)
                 try:
-                    value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                    read = self._memoized_manifest(candidate)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     detail = f"{type(exc).__name__}: {exc}"
                 else:
-                    detail = self._manifest_value_error(
+                    detail = self._memoized_manifest_error(
                         candidate,
-                        value,
+                        read,
                         catalog_key=str(key),
                         catalog_entry=entry,
                     ) or "cataloged path is not a canonical primary CDPA manifest"
@@ -1805,14 +1943,14 @@ class TaskStore(IndependentAgentStoreMixin):
             if target is not None and candidate == target:
                 continue
             try:
-                value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                read = self._memoized_manifest(candidate)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if (
-                isinstance(value, Mapping)
-                and self._manifest_value_error(candidate, value) is None
+                isinstance(read.value, Mapping)
+                and self._memoized_manifest_error(candidate, read) is None
             ):
-                records.append((candidate, value))
+                records.append((candidate, _plain_json_copy(read.value)))
         if target is not None and state is not None:
             records.append((target, state))
         return records
@@ -1919,17 +2057,21 @@ class TaskStore(IndependentAgentStoreMixin):
             json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
-        for attempt in range(6):
-            try:
-                atomic_replace(temporary, target)
-                break
-            except OSError as exc:
-                if os.name != "nt" or (
-                    not isinstance(exc, PermissionError)
-                    and getattr(exc, "winerror", None) != 5
-                ) or attempt == 5:
-                    raise
-                time.sleep(0.05)
+        self._forget_manifest(target)
+        try:
+            for attempt in range(6):
+                try:
+                    atomic_replace(temporary, target)
+                    break
+                except OSError as exc:
+                    if os.name != "nt" or (
+                        not isinstance(exc, PermissionError)
+                        and getattr(exc, "winerror", None) != 5
+                    ) or attempt == 5:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            self._forget_manifest(target)
         fsync_parent_directory(target)
         return value
 
@@ -4082,7 +4224,9 @@ class TaskStore(IndependentAgentStoreMixin):
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._forget_manifest(path)
             atomic_replace(temporary, path)
+            self._forget_manifest(path)
             fsync_parent_directory(path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -6028,7 +6172,9 @@ class TaskStore(IndependentAgentStoreMixin):
                         raise RuntimeError("Phase-4 journal disappeared before install")
                     journal = durable_journal
                     for manifest_path in sorted(writes, key=str):
+                        self._forget_manifest(manifest_path)
                         atomic_replace(staged[manifest_path], manifest_path)
+                        self._forget_manifest(manifest_path)
                         installed.append(manifest_path)
                         fsync_parent_directory(manifest_path)
                     atomic_replace(
@@ -6045,6 +6191,7 @@ class TaskStore(IndependentAgentStoreMixin):
                     rollback_error: BaseException | None = None
                     try:
                         for installed_path in reversed(installed):
+                            self._forget_manifest(installed_path)
                             self._restore_bytes(
                                 installed_path, originals[installed_path]
                             )
