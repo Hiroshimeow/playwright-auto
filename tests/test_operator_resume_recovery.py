@@ -4216,7 +4216,7 @@ def test_lost_sending_empty_baseline_requires_same_durable_binding(tmp_path: Pat
 
 @pytest.mark.parametrize("seam", [
     "normal", "old_absent", "old_closed", "intent", "intent_page_lost",
-    "fresh_failed_original_reappears", "intent_original_reappears",
+    "fresh_failed_original_reappears", "intent_original_reappears", "ambiguous_after_retirement",
     "marker_before_manifest", "temporary_marker_before_manifest", "marker_wrong_page",
     "click", "click_before_callback", "sent", "temporary", "wrong_baseline", "gate_before_marker",
     "wrong_baseline_member", "legacy_multi_user_baseline",
@@ -4467,12 +4467,15 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
         hop = _active_hop(state)
 
-    before_marker_crash = seam in {"old_absent", "old_closed", "intent", "intent_page_lost", "intent_original_reappears"}
+    before_marker_crash = seam in {
+        "old_absent", "old_closed", "intent", "intent_page_lost", "intent_original_reappears",
+        "ambiguous_after_retirement",
+    }
     if before_marker_crash or marker_before_manifest or crash_during_send or seam == "sent":
         with monkeypatch.context() as patch:
             if seam == "old_absent":
                 patch.setattr(ConversationWriterLease, "transition_attempt", crash_after_absence)
-            elif seam == "old_closed":
+            elif seam in {"old_closed", "ambiguous_after_retirement"}:
                 patch.setattr(ConversationWriterLease, "close_binding", crash_after_close)
             elif seam in {"intent", "intent_page_lost", "intent_original_reappears"}:
                 patch.setattr(ConversationWriterLease, "record_send_intent", crash_after_intent)
@@ -4564,6 +4567,11 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         assert state["roles"]["PLAN"]["conversation_binding_id"] == successor["owner_binding_id"]
         assert state["roles"]["PLAN"].get("temporary_document_id") == ("replacement-document" if temporary else None)
         assert _active_hop(store.load(path))["send_attempt_id"] == successor["attempt_id"]
+        assert control["result"]["reason_code"] == "sending_provenance_ambiguous"
+        assert control["result"]["next_safe_action"] == (
+            "HOLD. Verify positive acceptance evidence for the exact request on successor tab "
+            "'replacement-page-id' before resuming. Stop retains the writer while the successor intent is unresolved."
+        )
         state = store.request_resume(path, reason="repeat after exact successor projection")
         hop = _active_hop(state)
         with monkeypatch.context() as patch:
@@ -4592,15 +4600,33 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         assert workflow_control_eligibility(state, "resume")["eligible"]
         assert workflow_control_eligibility(state, "stop")["eligible"]
         assert "Resume holds while the original page is present" in old_control["result"]["reason"]
-        next_action = old_control["result"]["next_safe_action"]
-        assert "confirm the prompt was never sent on the original page" in next_action
-        assert "close it and then Resume" in next_action
-        assert "Use Stop to halt the task" in next_action
+        assert old_control["result"]["next_safe_action"] == (
+            "HOLD. Preserve any draft. Fresh continuation requires the original tab to be absent "
+            "and exact durable evidence that the original Send was not accepted."
+        )
+        assert client.send_calls == 0
         assert ledger.path.read_bytes() == before_ledger
         assert len(actions.fresh_calls) == 1
         original_visible = False
         state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
         hop = _active_hop(state)
+    if seam == "ambiguous_after_retirement":
+        ledger.update(request_id, error="Send acceptance unknown")
+        durable = ledger.path.read_bytes()
+        held = resume()
+        assert held["status"] == "recovery_required"
+        assert held["result"]["reason_code"] == state["block_code"] == "sending_provenance_ambiguous"
+        assert state["block_retryable"] is False
+        assert held["result"]["reason"] == (
+            "The original Send attempt was retired and its page was not found. "
+            "Resume lacks exact durable non-acceptance evidence."
+        )
+        assert held["result"]["next_safe_action"] == (
+            "HOLD. Verify exact durable evidence that the original Send was not accepted before resuming."
+        )
+        assert client.send_calls == 0 and not actions.fresh_calls
+        assert ledger.path.read_bytes() == durable
+        return
     control = resume()
     current = ledger.peek(request_id)
     replacement_binding = client.binding
@@ -4743,6 +4769,11 @@ def test_lost_sending_fresh_admission_preserves_previous_context(tmp_path, monke
     assert control["status"] == "recovery_required"
     assert control["result"]["reason_code"] == "manual_composer_conflict"
     assert selected_id in control["result"]["reason"]
+    assert control["result"]["next_safe_action"] == (
+        "HOLD. Preserve any composer input. Before resuming Fresh continuation, verify that "
+        "any existing role tab identified in the reason is absent and any composer conflict is resolved."
+    )
+    assert recovered["block_retryable"] is False
     assert ledger.path.read_bytes() == durable
 
 

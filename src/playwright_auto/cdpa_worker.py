@@ -12833,7 +12833,11 @@ class CDPAWorker:
         self._require_resume_recovery(
             state, control, action="none", reason_code="sending_provenance_ambiguous",
             reason="The exact successor was restored after interruption before its Send.",
-            next_safe_action="Preserve the successor page and request. Resume can check for positive acceptance evidence without replay.",
+            next_safe_action=(
+                f"HOLD. Verify positive acceptance evidence for the exact request on successor tab "
+                f"{binding['page_target_identity']!r} before resuming. "
+                "Stop retains the writer while the successor intent is unresolved."
+            ),
         )
 
     async def _recover_lost_sending_nonacceptance(
@@ -12990,7 +12994,10 @@ class CDPAWorker:
                 action="reacquire_sending_role",
                 reason_code="manual_composer_conflict",
                 reason=sanitize_exception(exc),
-                next_safe_action="Preserve the existing tab and its composer input.",
+                next_safe_action=(
+                    "HOLD. Preserve any composer input. Before resuming Fresh continuation, verify that "
+                    "any existing role tab identified in the reason is absent and any composer conflict is resolved."
+                ),
             )
             return None
         except ProviderChallengeError as exc:
@@ -13988,10 +13995,15 @@ class CDPAWorker:
                     "The original Send attempt was retired. Resume holds while the original page is present "
                     "because a Fresh Send could duplicate a turn submitted there. "
                     "Fresh continuation also requires exact non-acceptance evidence."
+                    if acquired is not None else
+                    "The original Send attempt was retired and its page was not found. "
+                    "Resume lacks exact durable non-acceptance evidence."
                 ),
                 next_safe_action=(
-                    "Preserve any draft. If you confirm the prompt was never sent on the original page "
-                    "and it is safe to close, close it and then Resume. Use Stop to halt the task."
+                    "HOLD. Preserve any draft. Fresh continuation requires the original tab to be absent "
+                    "and exact durable evidence that the original Send was not accepted."
+                    if acquired is not None else
+                    "HOLD. Verify exact durable evidence that the original Send was not accepted before resuming."
                 ),
             )
             return
