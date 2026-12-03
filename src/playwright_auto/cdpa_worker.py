@@ -11518,27 +11518,17 @@ class CDPAWorker:
         self,
         state: Mapping[str, Any],
         hop: Mapping[str, Any],
-        record: Any,
+        record: DurableRequestRecord | None,
     ) -> bool:
         if is_independent_task(state):
             return False
         if str(hop.get("state") or "") not in {"sending", "sent"}:
             return False
-        if record is None or record.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET}:
-            return False
-        if int(record.attempts or 0) != 0:
+        if record is None or not record.pristine_before_dispatch():
             return False
         if any(
             value is not None
             for value in (
-                record.binding,
-                record.baseline,
-                record.receipt,
-                record.accepted_at,
-                record.upload_receipt,
-                record.response,
-                record.session_id_before,
-                record.error,
                 hop.get("receipt"),
                 hop.get("message_identity"),
                 hop.get("response"),

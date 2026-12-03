@@ -2767,6 +2767,28 @@ def test_pristine_resume_late_ledger_read_fault_fails_closed_before_owner_action
 
 
 
+def test_resume_holds_approval_evidence_on_otherwise_pristine_request(tmp_path: Path):
+    _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-resume-approval-evidence"
+    )
+    request_id = hop["request_id"]
+    prepared = ledger.peek(request_id)
+    assert prepared.pristine_before_dispatch()
+    ledger.update(request_id, approval={"state": "pending", "request_id": request_id})
+    ledger_before = ledger.path.read_bytes()
+    control = state["controls"][-1]
+    actions = FakeActions()
+
+    asyncio.run(worker._recover_resume_sending(state, hop, control, actions))
+
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "durable_send_provenance_missing"
+    assert state["status"] == "BLOCKED"
+    assert _active_hop(state)["request_id"] == request_id
+    assert actions.located_roles == []
+    assert ledger.path.read_bytes() == ledger_before
+
+
 def test_preboundary_classifier_rejects_nonpristine_and_crossed_records(tmp_path: Path):
     _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
         tmp_path, task_id="task-resume-preboundary-negative"
