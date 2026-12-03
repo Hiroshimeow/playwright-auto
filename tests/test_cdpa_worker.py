@@ -3823,6 +3823,82 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
         assert ledger.read_bytes() == before
 
 
+@pytest.mark.parametrize("valid_after_edit", [False, True])
+def test_paused_resume_discards_drifted_held_report_then_rechecks_before_page(
+    tmp_path, monkeypatch, valid_after_edit,
+):
+    store, state, worker, path, hop, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-drifted-held-report",
+    )
+    state["status"] = "PAUSED"
+    state["controls"].append({
+        "action": "pause", "status": "applied", "control_id": 1,
+        "requested_at": (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat(),
+    })
+    store.save(path, state)
+    expected = hop["expected_report_path"]
+    report = tmp_path / expected
+    route = json.dumps({"route": "DEV", "handoff": expected})
+    footer = f"CDPA-RESULT {hop['report_result']['key']}: {route}\n"
+    report.write_text(f"# Completed after pause\n\n{footer}", encoding="utf-8")
+    ledger = Path(hop["ledger_path"])
+    ledger_before = ledger.read_bytes()
+    held = asyncio.run(worker._observe_due_report(path))
+    assert _active_hop(held)["report_result"]["late_route"] == "DEV"
+    assert all(_active_hop(held)[key] for key in ("report_path", "report_sha256", "report_size"))
+    original_read = worker._read_completed_report_result
+    operations = []
+
+    def read_report(*args, **kwargs):
+        operations.append("report")
+        return original_read(*args, **kwargs)
+
+    async def locate(*_args):
+        operations.append("page")
+        raise RoleOwnershipError("fixture: exact saved page is unavailable")
+
+    actions = SimpleNamespace(locate_owned=AsyncMock(side_effect=locate), send=AsyncMock())
+    monkeypatch.setattr(worker, "_read_completed_report_result", read_report)
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args: actions)
+    with report.open("a", encoding="utf-8") as stream:
+        stream.write("\n# Edited after observation\n")
+        if valid_after_edit:
+            stream.write(f"\n{footer}")
+
+    queued = store.request_resume(path, reason="recheck held report")
+    control = queued["controls"][-1]
+    assert worker_module._control_can_run_endpointless(queued, control)
+    resumed = asyncio.run(worker.advance(
+        path, None, scheduling_tasks=[queued],
+        expected_endpointless_control=(control["control_id"], "resume"),
+    ))
+    assert operations == ["report"]
+    assert resumed["controls"][-1]["status"] == "recovery_required"
+    assert resumed["controls"][-1]["result"]["reason_code"] == "held_report_unverified"
+    assert resumed["route_timeline"] == held["route_timeline"]
+    saved_hop = _active_hop(store.load(path))
+    assert saved_hop["state"] == "waiting"
+    assert not saved_hop["report_result"].get("late_route")
+    assert all(saved_hop.get(key) is None for key in ("report_path", "report_sha256", "report_size"))
+
+    operations.clear()
+    queued = store.request_resume(path, reason="resume the exact accepted turn")
+    assert not worker_module._control_can_run_endpointless(queued, queued["controls"][-1])
+    resumed = asyncio.run(worker.advance(path, object(), scheduling_tasks=[queued]))
+    if valid_after_edit:
+        assert operations == ["report"]
+        assert resumed["controls"][-1]["result"]["postcondition"] == "report_route_recovered"
+        routed = next(item for item in resumed["hops"] if item["hop_id"] == hop["hop_id"])
+        assert routed["report_sha256"] != _active_hop(held)["report_sha256"]
+        assert _active_hop(resumed)["target_role"] == "DEV"
+    else:
+        assert operations == ["report", "page"]
+        assert resumed["controls"][-1]["status"] == "recovery_required"
+        assert "exact saved page is unavailable" in resumed["controls"][-1]["result"]["reason"]
+    actions.send.assert_not_awaited()
+    assert ledger.read_bytes() == ledger_before
+
+
 @pytest.mark.parametrize("conversation_url,reopenable", [
     ("https://chatgpt.com/c/local-chatgpt%3Auncommitted", False),
     ("https://chatgpt.com/", False),

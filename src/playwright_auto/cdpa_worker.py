@@ -5304,18 +5304,31 @@ class CDPAWorker:
                             raise IneffectiveControlError(
                                 "Report route recovery requires explicit operator Resume."
                             )
-                        self._recover_verified_report_route(
-                            state, hop, allow_invalid_repair_result=_is_read_only_route_repair(hop),
-                        )
-                        result.update(
-                            outcome="continued",
-                            action="recover_report_route",
-                            reason_code=None,
-                            reason="Resumed from the verified report without replaying an accepted Send.",
-                            postcondition="report_route_recovered",
-                            after=command_snapshot(state, role=role),
-                        )
-                        resume_completed = True
+                        try:
+                            self._recover_verified_report_route(
+                                state, hop, allow_invalid_repair_result=_is_read_only_route_repair(hop),
+                            )
+                        except IneffectiveControlError as exc:
+                            if not (hop.get("report_result") or {}).get("late_route"):
+                                raise
+                            hop["report_result"].pop("late_route")
+                            hop.update(report_path=None, report_sha256=None, report_size=None)
+                            control["result"] = result
+                            self._require_resume_recovery(
+                                state, control, action="recover_report_route",
+                                reason_code="held_report_unverified", reason=sanitize_exception(exc),
+                                next_safe_action="Resume to recheck the exact report and, if needed, the saved conversation.",
+                            )
+                        else:
+                            result.update(
+                                outcome="continued",
+                                action="recover_report_route",
+                                reason_code=None,
+                                reason="Resumed from the verified report without replaying an accepted Send.",
+                                postcondition="report_route_recovered",
+                                after=command_snapshot(state, role=role),
+                            )
+                            resume_completed = True
             elif action == "safe_restore":
                 source_task_id = str(control.get("source_task_id") or "").strip()
                 source_event_key = str(control.get("source_event_key") or "").strip()
@@ -6167,23 +6180,24 @@ class CDPAWorker:
                 if persisted_result is not None:
                     persisted_result.append(True)
             return True
-        if (
-            action == "resume"
-            and not resume_completed
-            and not is_independent_task(state)
-            and str(state.get("status") or "").upper() != "WAITING"
-        ):
-            control["status"] = "recovering"
-            control["command_state"] = "RUNNING"
-            control["result"] = result
-            control["applied_at"] = None
-        else:
-            if action == "resume" and resume_completed:
-                self._extend_async_wake_budget(state)
-            control["status"] = "applied"
-            control["command_state"] = "APPLIED"
-            control["result"] = result
-            control["applied_at"] = utc_now()
+        if control["status"] != "recovery_required":
+            if (
+                action == "resume"
+                and not resume_completed
+                and not is_independent_task(state)
+                and str(state.get("status") or "").upper() != "WAITING"
+            ):
+                control["status"] = "recovering"
+                control["command_state"] = "RUNNING"
+                control["result"] = result
+                control["applied_at"] = None
+            else:
+                if action == "resume" and resume_completed:
+                    self._extend_async_wake_budget(state)
+                control["status"] = "applied"
+                control["command_state"] = "APPLIED"
+                control["result"] = result
+                control["applied_at"] = utc_now()
         if manifest_path is not None and isinstance(control_id, int):
             saved = self._persist_control_result(
                 manifest_path,
