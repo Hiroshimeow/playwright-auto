@@ -796,9 +796,13 @@ class TaskStore(IndependentAgentStoreMixin):
         candidate: Path,
         state: Mapping[str, Any],
     ) -> str | None:
-        """Context-free validation: a function of the resolved path and the parsed content only.
+        """Catalog- and sibling-free validation of one manifest; discovery memoizes the verdict.
 
-        This is the part discovery memoizes per file identity.
+        It is not filesystem-free: it resolves manifest_path, the attachment canonical form and
+        ledger_path, and for legacy tasks reads the constructor .md files through
+        task_workflow_definitions. After the first success the verdict stays fixed until the
+        manifest's file identity changes. Accepted risk: a change to those other files alone
+        does not invalidate it; catalog and sibling checks are re-run on every use.
         """
         try:
             relative = candidate.relative_to(self.root.resolve())
@@ -1484,14 +1488,25 @@ class TaskStore(IndependentAgentStoreMixin):
         )
 
     def _load_for_discovery(self, path: Path) -> dict[str, Any]:
-        """Serve an identity-unchanged valid manifest from the memo; otherwise load() fresh."""
-        cached = self._cached_manifest(path)
-        if (
-            cached is not None
-            and isinstance(cached.value, Mapping)
-            and self._memoized_manifest_error(path, cached) is None
-        ):
-            return _plain_json_copy(cached.value)
+        """Serve the memo only under an uncontended manifest lock; otherwise load() fresh.
+
+        load() waits for a writer holding the manifest lock (for example replace_task_and_rewire
+        installing and then rolling back). The unlocked path scan may already have memoized
+        that uncommitted content, so a memo hit is trusted only after a non-blocking lock
+        succeeds and the identity is re-checked under it. A busy lock falls back to load().
+        """
+        if self._cached_manifest(path) is not None:
+            try:
+                with exclusive_file_lock(self._lock_path(path), blocking=False):
+                    cached = self._cached_manifest(path)
+                    if (
+                        cached is not None
+                        and isinstance(cached.value, Mapping)
+                        and self._memoized_manifest_error(path, cached) is None
+                    ):
+                        return _plain_json_copy(cached.value)
+            except BlockingIOError:
+                pass
         return self.load(path)
 
     def _filesystem_manifest_like_paths(

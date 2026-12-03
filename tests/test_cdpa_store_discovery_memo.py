@@ -178,3 +178,41 @@ def test_discover_returns_isolated_copies(tmp_path):
     assert len(second[0]["hops"]) == 3
     assert second[0]["hops"][0]["state"] != "MUTATED"
     assert second[0] is not first[0]
+
+
+def test_discover_waits_for_a_writer_holding_the_manifest_lock(tmp_path):
+    """An installed-but-rolled-back state must never be served while the writer holds the lock."""
+    import threading
+
+    from playwright_auto.file_lock import atomic_replace, exclusive_file_lock
+
+    _config, store = _store(tmp_path)
+    path = _create(store, 1)
+    committed = path.read_text(encoding="utf-8")
+    assert _by_id(store.discover())["task-1"]["status"] != "BLOCKED"  # warm memo
+    uncommitted = json.loads(committed)
+    uncommitted["status"] = "BLOCKED"
+    installed = threading.Event()
+    release = threading.Event()
+
+    def writer():
+        with exclusive_file_lock(store._lock_path(path)):
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(uncommitted, indent=2, sort_keys=True), encoding="utf-8")
+            atomic_replace(temporary, path)
+            installed.set()
+            release.wait(10)
+            temporary.write_text(committed, encoding="utf-8")
+            atomic_replace(temporary, path)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert installed.wait(10)
+    result = {}
+    reader = threading.Thread(target=lambda: result.update(_by_id(store.discover())))
+    reader.start()
+    reader.join(0.5)  # the reader must still be waiting on the writer's lock
+    release.set()
+    reader.join(10)
+    thread.join(10)
+    assert result["task-1"]["status"] != "BLOCKED"
