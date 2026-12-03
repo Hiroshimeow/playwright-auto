@@ -13,6 +13,7 @@ import pytest
 import playwright_auto.cdpa_actions as actions_module
 from playwright_auto.cdpa_actions import AcquiredRole, BranchBootstrapError, CDPATabActions
 from playwright_auto.cdpa_bootstraps import BootstrapCatalog
+from playwright_auto.cdpa_commands import workflow_control_eligibility
 from playwright_auto.chatgpt import (
     ChatGPTPage,
     ChatGPTSnapshot,
@@ -4583,10 +4584,18 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
     if original_reappears:
         old_control = resume()
         original_page.client.send.assert_not_awaited()
+        original_page.client.assert_ownership.assert_not_awaited()
         assert old_control["status"] == "recovery_required"
+        assert old_control["result"]["reason_code"] == state["block_code"] == "sending_provenance_ambiguous"
+        assert state["block_retryable"] is False
+        assert not workflow_control_eligibility(state, "retry")["eligible"]
+        assert workflow_control_eligibility(state, "resume")["eligible"]
+        assert workflow_control_eligibility(state, "stop")["eligible"]
+        assert "Resume holds while the original page is present" in old_control["result"]["reason"]
         next_action = old_control["result"]["next_safe_action"]
-        assert "check the original page for an already-sent turn" in next_action
-        assert "repair the record without resuming Fresh" in next_action
+        assert "confirm the prompt was never sent on the original page" in next_action
+        assert "close it and then Resume" in next_action
+        assert "Use Stop to halt the task" in next_action
         assert ledger.path.read_bytes() == before_ledger
         assert len(actions.fresh_calls) == 1
         original_visible = False

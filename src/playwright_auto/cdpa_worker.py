@@ -13985,13 +13985,13 @@ class CDPAWorker:
             self._require_resume_recovery(
                 state, control, action="none", reason_code="sending_provenance_ambiguous",
                 reason=(
-                    "The lost-page handoff retired the original Send attempt. "
-                    "Fresh acquisition could duplicate a turn submitted later on the original page."
+                    "The original Send attempt was retired. Resume holds while the original page is present "
+                    "because a Fresh Send could duplicate a turn submitted there. "
+                    "Fresh continuation also requires exact non-acceptance evidence."
                 ),
                 next_safe_action=(
-                    "Preserve any draft and check the original page for an already-sent turn. "
-                    "If the prompt was sent, repair the record without resuming Fresh. "
-                    "Resume Fresh only after confirming the prompt was never sent on that page."
+                    "Preserve any draft. If you confirm the prompt was never sent on the original page "
+                    "and it is safe to close, close it and then Resume. Use Stop to halt the task."
                 ),
             )
             return
