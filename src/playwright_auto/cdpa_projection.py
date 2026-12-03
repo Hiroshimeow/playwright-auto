@@ -1481,6 +1481,30 @@ def _writer_maintenance_projection(
     }
 
 
+def browser_queue_task_ids(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """Task ids waiting for browser admission (INBOX or pool wait) in dispatch order.
+
+    This order is the only cross-task input of queue_position/queue_length.
+    """
+    queue = sorted(
+        (
+            item
+            for item in tasks
+            if not is_independent_task(item)
+            and (
+                str(item.get("status") or "").upper() == "INBOX"
+                or (
+                    str(item.get("status") or "").upper() == "WAITING"
+                    and isinstance(item.get("waiting"), Mapping)
+                    and item["waiting"].get("reason") == "browser_pool"
+                )
+            )
+        ),
+        key=dispatch_order_key,
+    )
+    return tuple(str(item.get("task_id") or "") for item in queue)
+
+
 def build_task_projection(
     raw: Mapping[str, Any],
     *,
@@ -1783,23 +1807,7 @@ def build_task_projection(
     if independent is None and (
         status == "INBOX" or (status == "WAITING" and waiting.get("reason") == "browser_pool")
     ):
-        browser_queue = sorted(
-            (
-                item
-                for item in tasks
-                if not is_independent_task(item)
-                and (
-                    str(item.get("status") or "").upper() == "INBOX"
-                    or (
-                        str(item.get("status") or "").upper() == "WAITING"
-                        and isinstance(item.get("waiting"), Mapping)
-                        and item["waiting"].get("reason") == "browser_pool"
-                    )
-                )
-            ),
-            key=dispatch_order_key,
-        )
-        browser_ids = [str(item.get("task_id") or "") for item in browser_queue]
+        browser_ids = browser_queue_task_ids(tasks)
         if task_id in browser_ids:
             summary["queue_position"] = browser_ids.index(task_id) + 1
             summary["queue_length"] = len(browser_ids)

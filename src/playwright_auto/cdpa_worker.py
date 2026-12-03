@@ -85,6 +85,7 @@ from .cdpa_retrospective import (
     retrospective_in_progress,
 )
 from .cdpa_projection import (
+    browser_queue_task_ids,
     build_dashboard_actions,
     build_task_projection,
     build_waiting_order,
@@ -251,6 +252,10 @@ _STREAM_STATUS_RECOVERY_SECONDS = 30.0
 # publishes.
 PROJECTION_FULL_REFRESH_SECONDS = 60.0
 PROJECTION_REFRESH_BATCH = 25
+# The stale batch is also bounded by time: it stops once this much build time
+# has elapsed, but always refreshes at least one stale task so the rolling
+# refresh keeps progressing. PROJECTION_REFRESH_BATCH stays the hard cap.
+PROJECTION_REFRESH_BUDGET_SECONDS = 0.25
 _LEGACY_CONSECUTIVE_SELF_ROUTE_BLOCK_CODE = "consecutive_self_route_limit"
 _LEGACY_NO_PROGRESS_ROUTE_CYCLE_BLOCK_CODE = "no_progress_route_cycle"
 _AUTONOMOUS_EXECUTION_BUDGET_BLOCK_CODE = "autonomous_execution_budget_exhausted"
@@ -647,6 +652,8 @@ class CDPAWorker:
         self._projection_task_keys: dict[str, tuple[int, Any]] = {}
         self._projection_pages: dict[str, list[tuple[Any, ...]]] = {}
         self._projection_waiting_order: Any = None
+        # Ordered INBOX/pool-wait queue ids: the only cross-task input of queue_position.
+        self._projection_queue_ids: tuple[str, ...] | None = None
         # task_id -> monotonic time of its last projection (rolling refresh).
         self._projection_projected_at: dict[str, float] = {}
         # Held so task-dict ids in the fingerprint cannot be recycled.
@@ -18945,8 +18952,15 @@ class CDPAWorker:
             for task in tasks
         }
         now = time.monotonic()
+        queue_ids = browser_queue_task_ids(tasks)
+        stale_ids: list[str] = []
         if global_key != self._projection_global_key:
             projection_ids = {str(task.get("task_id") or "") for task in tasks}
+            self._projection_projected_at = {
+                task_id: at
+                for task_id, at in self._projection_projected_at.items()
+                if task_id in projection_ids
+            }
         else:
             explicit = {
                 task_id
@@ -18954,28 +18968,32 @@ class CDPAWorker:
                 if self._projection_task_keys.get(task_id) != key
             }
             explicit |= self._tasks_referencing_pages(
-                self._changed_page_ids(self._projection_pages, page_index),
-                (*tasks, *self._projection_task_refs),
+                self._changed_page_ids(self._projection_pages, page_index), tasks
             )
-            explicit |= self._stale_projection_ids(tasks, now)
             # build_task_projection reads waiting_order only for WAITING tasks,
-            # and _projection_ids always re-projects every WAITING task.
-            if explicit or waiting_order != self._projection_waiting_order:
-                projection_ids = self._projection_ids(tasks, explicit)
-            else:
-                projection_ids = set()
+            # and a WAITING task whose own identity changed is already in explicit.
+            include_waiting = waiting_order != self._projection_waiting_order or any(
+                self._is_waiting(self.registry.tasks_by_id.get(task_id))
+                for task_id in explicit
+            )
+            projection_ids = self._projection_ids(
+                tasks, explicit, queue_ids=queue_ids, include_waiting=include_waiting
+            )
+            stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
         self._projection_task_refs = tasks
         self._projection_pages = page_index
         self._projection_waiting_order = waiting_order
-        if not projection_ids:
+        self._projection_queue_ids = queue_ids
+        if not projection_ids and not stale_ids:
             return
         self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=pages,
             browser_connected=normalized.get("connected"),
             endpoint_connected=normalized.get("endpoint_connected"),
+            stale_ids=stale_ids,
         )
 
     def _projection_inputs(self) -> tuple[list[dict[str, Any]], Any, Any]:
@@ -19040,27 +19058,50 @@ class CDPAWorker:
         return referencing
 
     def _stale_projection_ids(
-        self, tasks: Sequence[Mapping[str, Any]], now: float
-    ) -> set[str]:
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        now: float,
+        *,
+        exclude: set[str],
+    ) -> list[str]:
         """Oldest-first batch of tasks whose last projection passed the refresh bound."""
         never = float("-inf")
         projected_at = self._projection_projected_at
         stale = sorted(
             (projected_at.get(task_id, never), task_id)
             for task_id in (str(task.get("task_id") or "") for task in tasks)
-            if not 0 <= now - projected_at.get(task_id, never) < PROJECTION_FULL_REFRESH_SECONDS
+            if task_id not in exclude
+            and not 0 <= now - projected_at.get(task_id, never) < PROJECTION_FULL_REFRESH_SECONDS
         )
-        return {task_id for _at, task_id in stale[:PROJECTION_REFRESH_BATCH]}
+        return [task_id for _at, task_id in stale[:PROJECTION_REFRESH_BATCH]]
 
     @staticmethod
-    def _projection_ids(tasks: Sequence[Mapping[str, Any]], task_ids: set[str]) -> set[str]:
-        """Changed tasks plus every WAITING task (the waiting order is global)."""
+    def _is_waiting(task: Mapping[str, Any] | None) -> bool:
+        return task is not None and str(task.get("status") or "").upper() == "WAITING"
+
+    def _projection_ids(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        task_ids: set[str],
+        *,
+        queue_ids: tuple[str, ...],
+        include_waiting: bool,
+    ) -> set[str]:
+        """Changed tasks, the queue when its order changed, and WAITING tasks if asked.
+
+        Shared by the inventory and the affected publish paths. queue_position
+        and queue_length of every queued task read the whole queue order, so a
+        changed order re-projects all of its members.
+        """
         ids = set(task_ids)
-        ids.update(
-            str(task.get("task_id") or "")
-            for task in tasks
-            if str(task.get("status") or "").upper() == "WAITING"
-        )
+        if queue_ids != self._projection_queue_ids:
+            ids.update(queue_ids)
+        if include_waiting:
+            ids.update(
+                str(task.get("task_id") or "")
+                for task in tasks
+                if self._is_waiting(task)
+            )
         return ids
 
     def _upsert_task_projections(
@@ -19073,9 +19114,11 @@ class CDPAWorker:
         browser_pages: Any,
         browser_connected: Any,
         endpoint_connected: Any,
+        stale_ids: Sequence[str] = (),
     ) -> None:
-        projections = [
-            build_task_projection(
+        """Project projection_ids, then stale_ids oldest-first within the time budget."""
+        def build(task_id: str) -> Any:
+            return build_task_projection(
                 self.registry.tasks_by_id[task_id],
                 tasks=tasks,
                 waiting_order=waiting_order,
@@ -19085,15 +19128,24 @@ class CDPAWorker:
                 repository_allowed_roots=self.config.repository_allowed_roots,
                 writer_maintenance_evidence=maintenance_evidence,
             )
-            for task_id in sorted(projection_ids)
-            if task_id in self.registry.tasks_by_id
-        ]
+
+        refreshed = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
+        projections = [build(task_id) for task_id in sorted(refreshed)]
+        stale_started = time.monotonic()
+        stale_done = 0
+        for task_id in stale_ids:
+            if task_id not in self.registry.tasks_by_id:
+                continue
+            if stale_done and time.monotonic() - stale_started > PROJECTION_REFRESH_BUDGET_SECONDS:
+                break
+            projections.append(build(task_id))
+            refreshed.add(task_id)
+            stale_done += 1
         if projections:
             self.runtime_db.upsert_task_projections(projections)
             now = time.monotonic()
-            for task_id in projection_ids:
-                if task_id in self.registry.tasks_by_id:
-                    self._projection_projected_at[task_id] = now
+            for task_id in refreshed:
+                self._projection_projected_at[task_id] = now
             self._publish_dashboard_actions()
 
     def _publish_browser_disconnected(self) -> None:
@@ -19223,9 +19275,13 @@ class CDPAWorker:
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         browser = self._browser_projection or {}
+        queue_ids = browser_queue_task_ids(tasks)
+        projection_ids = self._projection_ids(
+            tasks, set(task_ids), queue_ids=queue_ids, include_waiting=True
+        )
+        self._projection_queue_ids = queue_ids
         self._upsert_task_projections(
-            tasks, waiting_order, maintenance_evidence,
-            self._projection_ids(tasks, set(task_ids)),
+            tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=browser.get("pages", ()),
             browser_connected=browser.get("connected"),
             endpoint_connected=browser.get("endpoint_connected"),
@@ -19413,8 +19469,14 @@ class CDPAWorker:
             for key in set(mapping) - live:
                 mapping.pop(key, None)
 
-    def _set_pool_wait(self, state: Mapping[str, Any], *, waiting: bool) -> dict[str, Any]:
-        """Resource waiting is a durable pause of the same hop, never a task replacement."""
+    def _set_pool_wait(
+        self, state: Mapping[str, Any], *, waiting: bool, affected: set[str]
+    ) -> dict[str, Any]:
+        """Resource waiting is a durable pause of the same hop, never a task replacement.
+
+        The registry's affected ids are merged into the caller's cycle set so one
+        cycle-end _publish_affected projects them once, not once per task.
+        """
         def mutate(current: dict[str, Any]) -> None:
             prior = current.get("waiting") or {}
             is_pool_wait = current.get("status") == "WAITING" and prior.get("reason") == "browser_pool"
@@ -19435,7 +19497,7 @@ class CDPAWorker:
         saved = self.store.update(str(state["manifest_path"]), mutate)
         self._remember_manifest(Path(str(saved["manifest_path"])), saved)
         if self.registry is not None:
-            self._publish_affected(self.registry.update_task(saved, now=time.time()))
+            affected.update(self.registry.update_task(saved, now=time.time()))
         return saved
 
     async def run_once(
@@ -19754,7 +19816,7 @@ class CDPAWorker:
                                 selected_endpoint = None
                         if selected_endpoint is None and endpointless_control is None:
                             if not draining_repair and state.get("status") in {"INBOX", "RUNNING"}:
-                                state = self._set_pool_wait(state, waiting=True)
+                                state = self._set_pool_wait(state, waiting=True, affected=affected)
                                 affected.add(task_id)
                             continue
                         if (
@@ -19762,7 +19824,7 @@ class CDPAWorker:
                             and state.get("status") == "WAITING"
                             and (state.get("waiting") or {}).get("reason") == "browser_pool"
                         ):
-                            state = self._set_pool_wait(state, waiting=False)
+                            state = self._set_pool_wait(state, waiting=False, affected=affected)
                             affected.add(task_id)
                             scheduling_tasks = list(self.registry.tasks_by_id.values())
                         selected_context = contexts.get(selected_endpoint) if selected_endpoint else SimpleNamespace(pages=[])

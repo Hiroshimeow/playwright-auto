@@ -83,7 +83,7 @@ def test_safe_stop_uses_terminal_transition_for_queued_and_paused_work(tmp_path,
     _, store, state, worker = setup_task(tmp_path)
     path = Path(state["manifest_path"])
     if status == "WAITING":
-        state = worker._set_pool_wait(state, waiting=True)
+        state = worker._set_pool_wait(state, waiting=True, affected=set())
     elif status == "PAUSED":
         state = store.request_control(path, "pause")
         state = asyncio.run(worker.advance(path, None, scheduling_tasks=[state]))

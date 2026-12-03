@@ -126,19 +126,24 @@ def _replace(harness, task_id, **fields):
     harness.worker.registry.update_task(state, now=0.0)
 
 
-def test_single_task_change_reprojects_only_that_task_and_waiting_tasks(harness):
+def test_single_task_change_reprojects_only_that_task_not_unchanged_waiting_tasks(harness):
     _replace(harness, "task-proj-1", status="WAITING", updated_at="2098-01-01T00:00:00+00:00")
     harness.publish(_inventory("t1"))
     harness.calls.clear()
     _replace(harness, "task-proj-a", updated_at="2099-01-01T00:00:00+00:00")
     harness.publish(_inventory("t2"))
-    waiting = {
-        t for t, s in harness.worker.registry.tasks_by_id.items()
-        if str(s.get("status")).upper() == "WAITING"
-    }
-    assert waiting
-    assert sorted(harness.calls) == sorted({"task-proj-a"} | waiting)
-    assert len(harness.calls) < harness.count
+    # waiting_order did not change and the changed task is not WAITING.
+    assert harness.calls == ["task-proj-a"]
+
+
+def test_changed_waiting_task_reprojects_every_waiting_task(harness):
+    _replace(harness, "task-proj-1", status="WAITING", updated_at="2098-01-01T00:00:00+00:00")
+    _replace(harness, "task-proj-2", status="WAITING", updated_at="2098-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t1"))
+    harness.calls.clear()
+    _replace(harness, "task-proj-1", updated_at="2099-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t2"))
+    assert sorted(harness.calls) == ["task-proj-1", "task-proj-2"]
 
 
 def test_running_task_resave_measurement(harness):
@@ -201,6 +206,10 @@ def paged(harness):
     return harness
 
 
+def _only(*task_ids):
+    return sorted(task_ids)
+
+
 def _expected(harness, *task_ids):
     return sorted(set(task_ids) | harness.waiting)
 
@@ -210,7 +219,7 @@ def test_page_change_reprojects_only_referencing_task_and_waiting(paged, field):
     changed = [dict(paged.pages[0]), paged.pages[1]]
     changed[0][field] = "https://chatgpt.com/c/new" if field == "url" else True
     paged.publish(_inventory("t1", pages=changed))
-    assert sorted(paged.calls) == _expected(paged, "task-proj-a")
+    assert sorted(paged.calls) == _only("task-proj-a")
     assert len(paged.calls) < paged.count
 
 
@@ -219,7 +228,7 @@ def test_new_page_id_referenced_by_one_task_reprojects_that_task_only(paged):
     paged.publish(_inventory("t1", pages=paged.pages))
     paged.calls.clear()
     paged.publish(_inventory("t2", pages=[*paged.pages, _page("page-3")]))
-    assert sorted(paged.calls) == _expected(paged, "task-proj-2")
+    assert sorted(paged.calls) == _only("task-proj-2")
 
 
 @pytest.mark.parametrize("extra", [{"title": "renamed"}, {"supported": False}])
@@ -238,7 +247,7 @@ def test_unreferenced_page_reprojects_nothing_but_writes_snapshot(paged):
 
 def test_removed_page_reprojects_referencing_task(paged):
     paged.publish(_inventory("t1", pages=[paged.pages[1]]))
-    assert sorted(paged.calls) == _expected(paged, "task-proj-a")
+    assert sorted(paged.calls) == _only("task-proj-a")
 
 
 def test_duplicate_page_id_across_endpoints(paged):
@@ -250,7 +259,7 @@ def test_duplicate_page_id_across_endpoints(paged):
     changed = [*paged.pages, _page("page-1", "https://chatgpt.com/c/z2", endpoint="9333")]
     paged.publish(_inventory("t2", pages=changed, endpoint_connected=connected))
     # Both tasks name page-1 (on different endpoints); task-proj-0 does not.
-    assert sorted(paged.calls) == _expected(paged, "task-proj-a", "task-proj-2")
+    assert sorted(paged.calls) == _only("task-proj-a", "task-proj-2")
 
 
 def _all_details(harness):
@@ -336,6 +345,8 @@ def test_rolling_refresh_is_batched_and_covers_every_task(harness):
 
 def test_time_only_advance_never_rebuilds_all_tasks_in_one_publish(harness):
     _grow(harness, 40)
+    # Already RUNNING: re-saving it must not change the INBOX queue order.
+    _replace(harness, "task-proj-a", status="RUNNING", updated_at="2098-03-01T00:00:00+00:00")
     harness.publish(_inventory("t0"))
     worst = 0
     for step in range(1, 13):  # 3 simulated minutes, one RUNNING task re-saving every 15 s
@@ -346,13 +357,159 @@ def test_time_only_advance_never_rebuilds_all_tasks_in_one_publish(harness):
     assert worst <= REFRESH_BATCH + 1
 
 
-def test_set_pool_wait_publishes_its_affected_set(harness):
+def test_set_pool_wait_defers_publish_to_the_callers_affected_set(harness):
     harness.publish(_inventory("t0"))
     harness.calls.clear()
-    published: list[set[str]] = []
-    original = harness.worker._publish_affected
-    harness.worker._publish_affected = lambda ids: (published.append(set(ids)), original(ids))
+    affected: set[str] = set()
     state = harness.worker.registry.tasks_by_id["task-proj-a"]
-    harness.worker._set_pool_wait(dict(state), waiting=True)
-    assert published and "task-proj-a" in published[0]
+    harness.worker._set_pool_wait(dict(state), waiting=True, affected=affected)
+    assert "task-proj-a" in affected
+    assert harness.calls == []
+    harness.worker._publish_affected(affected)
     assert "task-proj-a" in harness.calls
+
+
+def _queue_position(harness, task_id):
+    detail = harness.worker.runtime_db.get_task_detail(task_id)
+
+    def find(node):
+        if isinstance(node, dict):
+            if "queue_position" in node:
+                return node["queue_position"]
+            for value in node.values():
+                found = find(value)
+                if found is not None:
+                    return found
+        return None
+
+    return find(detail)
+
+
+QUEUE_IDS = ("task-proj-a", "task-proj-0", "task-proj-1", "task-proj-2")
+
+
+def _make_inbox(harness, *task_ids):
+    for task_id in task_ids:
+        _replace(harness, task_id, status="INBOX", updated_at="2090-01-01T00:00:00+00:00")
+
+
+def test_leaving_the_inbox_queue_updates_peer_queue_position_on_affected_publish(harness):
+    _make_inbox(harness, *QUEUE_IDS)
+    harness.publish(_inventory("t0"))
+    before = {t: _queue_position(harness, t) for t in QUEUE_IDS}
+    assert sorted(before.values()) == [1, 2, 3, 4]
+    leader = min(before, key=before.get)
+    state = dict(harness.worker.registry.tasks_by_id[leader])
+    state.update(status="RUNNING", updated_at="2099-01-01T00:00:00+00:00")
+    harness.worker._publish_affected(harness.worker.registry.update_task(state, now=0.0))
+    after = {t: _queue_position(harness, t) for t in QUEUE_IDS if t != leader}
+    assert sorted(after.values()) == [1, 2, 3]
+
+
+def test_inventory_publish_updates_queue_positions_when_queue_order_changed(harness):
+    _make_inbox(harness, "task-proj-a", "task-proj-0")
+    harness.publish(_inventory("t0"))
+    leader = min(("task-proj-a", "task-proj-0"), key=lambda t: _queue_position(harness, t))
+    other = ({"task-proj-a", "task-proj-0"} - {leader}).pop()
+    _replace(harness, leader, status="RUNNING", updated_at="2099-01-01T00:00:00+00:00")
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    assert _queue_position(harness, other) == 1
+    assert other in harness.calls
+
+
+def test_unchanged_queue_does_not_reproject_inbox_peers(harness):
+    _make_inbox(harness, *QUEUE_IDS)
+    harness.publish(_inventory("t0"))
+    harness.calls.clear()
+    _replace(harness, "task-proj-2", updated_at="2099-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t1"))
+    assert harness.calls == ["task-proj-2"]
+
+
+# --- time budget on the stale refresh ----------------------------------------
+
+def _slow_builds(harness, monkeypatch, seconds):
+    inner = worker_module.build_task_projection
+
+    def slow(raw, **kwargs):
+        harness.clock["now"] += seconds
+        return inner(raw, **kwargs)
+
+    monkeypatch.setattr(worker_module, "build_task_projection", slow)
+
+
+def _go_stale(harness, tasks):
+    _grow(harness, tasks)
+    harness.publish(_inventory("t0"))
+    harness.clock["now"] += worker_module.PROJECTION_FULL_REFRESH_SECONDS + 1
+
+
+def test_stale_refresh_stops_at_the_time_budget(harness, monkeypatch):
+    _go_stale(harness, 40)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS / 2)
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    # elapsed is 0.5, 1.0, 1.5 budgets after builds 1-3, so the loop stops before build 4.
+    assert len(harness.calls) == 3
+
+
+def test_stale_refresh_projects_at_least_one_task_even_if_one_build_exceeds_the_budget(harness, monkeypatch):
+    _go_stale(harness, 8)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    assert len(harness.calls) == 1  # the first build exceeds the budget, the second is refused
+
+
+def test_every_stale_task_is_eventually_refreshed_under_a_tight_budget(harness, monkeypatch):
+    _go_stale(harness, 30)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
+    harness.clock["now"] -= 0  # each build advances the fake clock; staleness persists
+    refreshed: list[str] = []
+    for i in range(60):
+        harness.calls.clear()
+        harness.publish(_inventory(f"t{i + 1}"))
+        if not harness.calls:
+            break
+        refreshed.extend(harness.calls)
+        assert len(harness.calls) >= 1
+    assert sorted(set(refreshed)) == sorted(harness.worker.registry.tasks_by_id)
+
+
+# --- surviving-mutation coverage ---------------------------------------------
+
+def test_page_id_moving_between_endpoints_reprojects_its_referencing_task(paged):
+    connected = {"9222": True, "9333": True}
+    paged.publish(_inventory("t1", pages=paged.pages, endpoint_connected=connected))
+    paged.calls.clear()
+    moved = [_page("page-1", paged.pages[0]["url"], endpoint="9333"), paged.pages[1]]
+    paged.publish(_inventory("t2", pages=moved, endpoint_connected=connected))
+    assert sorted(paged.calls) == _only("task-proj-a")
+
+
+def test_online_key_appearing_as_none_reprojects_when_browser_connection_is_unknown(paged):
+    unknown = {"connected": None, "observed_at": "t1", "page_count": 2,
+               "pages": paged.pages, "endpoint_connected": {"9222": True}}
+    paged.publish(unknown)
+    paged.calls.clear()
+    with_none = [{**paged.pages[0], "online": None}, paged.pages[1]]
+    paged.publish({**unknown, "observed_at": "t2", "pages": with_none})
+    assert sorted(paged.calls) == _only("task-proj-a")
+
+
+def test_task_whose_role_stops_referencing_a_page_is_reprojected_through_its_own_key(paged):
+    # Same updated_at: only the replaced task dict (not the timestamp) differs.
+    state = dict(paged.worker.registry.tasks_by_id["task-proj-a"])
+    state["roles"] = {}
+    paged.worker.registry.update_task(state, now=0.0)
+    paged.publish(_inventory("t1", pages=paged.pages))
+    assert sorted(paged.calls) == _only("task-proj-a")
+
+
+def test_projected_at_is_pruned_to_current_task_ids_on_full_rebuild(harness):
+    harness.publish(_inventory("t0"))
+    assert set(harness.worker._projection_projected_at) == set(harness.worker.registry.tasks_by_id)
+    del harness.worker.registry.tasks_by_id["task-proj-2"]
+    harness.publish(_inventory("t1"))
+    assert set(harness.worker._projection_projected_at) == set(harness.worker.registry.tasks_by_id)
