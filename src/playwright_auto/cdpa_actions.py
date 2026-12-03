@@ -1057,6 +1057,7 @@ class CDPATabActions:
         *,
         url: str,
         clean_for_send: bool = False,
+        preserve_previous_context: bool = False,
     ) -> AcquiredRole:
         logical_role = str(logical_role).upper()
         record = manifest["roles"][logical_role]
@@ -1065,6 +1066,14 @@ class CDPATabActions:
         role_scope = {**manifest, "roles": {logical_role: record}}
         selected = await self.preflight_role(role_scope, logical_role)
         if selected:
+            if preserve_previous_context:
+                snapshot = await ChatGPTPage(selected[0]).snapshot()
+                if (
+                    snapshot.page_id == record.get("page_id")
+                    or snapshot.manual_input_pending or snapshot.messages
+                    or snapshot.logical_turn_ids or snapshot.stop_visible or snapshot.transport_active
+                ):
+                    raise ManualInputPendingError("Fresh continuation would discard existing page context")
             await self.close_team(role_scope, preflighted_pages=selected)
             if await self.preflight_role(role_scope, logical_role):
                 raise TeamCloseError("fresh chat could not close the previous owned role tab")

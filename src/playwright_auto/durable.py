@@ -212,6 +212,7 @@ class DurableRequestRecord:
     approval: dict[str, Any] | None = None
     response: dict[str, Any] | None = None
     error: str | None = None
+    baseline_last_user_message_id: str | None = None
 
     def pristine_before_dispatch(self) -> bool:
         """True only if the durable request cannot have crossed a Send boundary.
@@ -227,11 +228,12 @@ class DurableRequestRecord:
                 self.binding, self.baseline, self.receipt, self.accepted_at,
                 self.upload_receipt, self.approval, self.response,
                 self.session_id_before, self.error,
+                self.baseline_last_user_message_id,
             ))
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "request_id": self.request_id,
             "idempotency_key": self.idempotency_key,
             "role": self.role,
@@ -255,6 +257,9 @@ class DurableRequestRecord:
             "response": self.response,
             "error": self.error,
         }
+        if self.baseline_last_user_message_id is not None:
+            value["baseline_last_user_message_id"] = self.baseline_last_user_message_id
+        return value
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "DurableRequestRecord":
@@ -303,6 +308,7 @@ class DurableRequestRecord:
             approval=(dict(value["approval"]) if value.get("approval") else None),
             response=(dict(value["response"]) if value.get("response") else None),
             error=(str(value["error"]) if value.get("error") else None),
+            baseline_last_user_message_id=value.get("baseline_last_user_message_id"),
         )
 
 
@@ -524,6 +530,7 @@ class RequestLedger:
                 "accepted_at",
                 "binding",
                 "baseline",
+                "baseline_last_user_message_id",
                 "session_id_before",
                 "receipt",
                 "upload_receipt",
