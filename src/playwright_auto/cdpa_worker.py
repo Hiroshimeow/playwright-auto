@@ -242,10 +242,15 @@ _PRE_SEND_FAILURE_BLOCK_CODES = frozenset(
 _STREAM_STATUS_RECOVERY_SECONDS = 30.0
 # build_task_projection also reads the filesystem (repository materials and
 # report-file evidence), which can change without any manifest or browser
-# change. Browser-inventory publishes therefore skip the all-task rebuild only
-# while its explicit inputs are unchanged AND the last full rebuild is younger
-# than this bound.
+# change. Every task is therefore re-projected once its last projection is
+# older than PROJECTION_FULL_REFRESH_SECONDS, as a rolling refresh: each
+# browser-inventory publish re-projects at most PROJECTION_REFRESH_BATCH such
+# stale tasks (oldest first) so no single publish blocks the event loop for a
+# full all-task rebuild. Every task is refreshed within about
+# PROJECTION_FULL_REFRESH_SECONDS plus ceil(N / PROJECTION_REFRESH_BATCH)
+# publishes.
 PROJECTION_FULL_REFRESH_SECONDS = 60.0
+PROJECTION_REFRESH_BATCH = 25
 _LEGACY_CONSECUTIVE_SELF_ROUTE_BLOCK_CODE = "consecutive_self_route_limit"
 _LEGACY_NO_PROGRESS_ROUTE_CYCLE_BLOCK_CODE = "no_progress_route_cycle"
 _AUTONOMOUS_EXECUTION_BUDGET_BLOCK_CODE = "autonomous_execution_budget_exhausted"
@@ -640,7 +645,10 @@ class CDPAWorker:
         self._browser_projection: dict[str, Any] | None = None
         self._projection_global_key: tuple[Any, ...] | None = None
         self._projection_task_keys: dict[str, tuple[int, Any]] = {}
-        self._projection_rebuilt_at: float = 0.0
+        self._projection_pages: dict[str, list[tuple[Any, ...]]] = {}
+        self._projection_waiting_order: Any = None
+        # task_id -> monotonic time of its last projection (rolling refresh).
+        self._projection_projected_at: dict[str, float] = {}
         # Held so task-dict ids in the fingerprint cannot be recycled.
         self._projection_task_refs: list[dict[str, Any]] = []
         self._browser_inventory_task: asyncio.Task[Any] | None = None
@@ -14963,7 +14971,7 @@ class CDPAWorker:
         )
         self._remember_manifest(path, saved)
         if self.registry is not None:
-            self.registry.update_task(saved, now=time.time())
+            self._publish_affected(self.registry.update_task(saved, now=time.time()))
         return saved
 
     def _finish_team_restart(
@@ -18919,14 +18927,13 @@ class CDPAWorker:
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
-        # Global inputs: exactly what build_task_projection receives besides the
-        # task itself. The browser snapshot's own observed_at/page_count are
-        # deliberately excluded.
+        page_index = self._projection_page_index(pages)
+        # Inputs that every task reads: a change forces an all-task rebuild.
+        # The snapshot's own observed_at/page_count are deliberately excluded;
+        # pages and waiting_order are diffed below instead.
         global_key = (
-            copy.deepcopy(pages),
             normalized.get("connected"),
             copy.deepcopy(normalized.get("endpoint_connected")),
-            waiting_order,
             maintenance_evidence,
             tuple(str(root) for root in self.config.repository_allowed_roots),
             frozenset(str(task.get("task_id") or "") for task in tasks),
@@ -18938,25 +18945,32 @@ class CDPAWorker:
             for task in tasks
         }
         now = time.monotonic()
-        full = (
-            global_key != self._projection_global_key
-            or not 0 <= now - self._projection_rebuilt_at < PROJECTION_FULL_REFRESH_SECONDS
-        )
-        if full:
+        if global_key != self._projection_global_key:
             projection_ids = {str(task.get("task_id") or "") for task in tasks}
-            self._projection_rebuilt_at = now
         else:
-            changed = {
+            explicit = {
                 task_id
                 for task_id, key in task_keys.items()
                 if self._projection_task_keys.get(task_id) != key
             }
-            if not changed:
-                return
-            projection_ids = self._projection_ids(tasks, changed)
+            explicit |= self._tasks_referencing_pages(
+                self._changed_page_ids(self._projection_pages, page_index),
+                (*tasks, *self._projection_task_refs),
+            )
+            explicit |= self._stale_projection_ids(tasks, now)
+            # build_task_projection reads waiting_order only for WAITING tasks,
+            # and _projection_ids always re-projects every WAITING task.
+            if explicit or waiting_order != self._projection_waiting_order:
+                projection_ids = self._projection_ids(tasks, explicit)
+            else:
+                projection_ids = set()
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
         self._projection_task_refs = tasks
+        self._projection_pages = page_index
+        self._projection_waiting_order = waiting_order
+        if not projection_ids:
+            return
         self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=pages,
@@ -18968,6 +18982,75 @@ class CDPAWorker:
         tasks = list(self.registry.tasks_by_id.values())
         waiting_order = build_waiting_order(tasks)
         return tasks, waiting_order, self._writer_maintenance_evidence(tasks)
+
+    @staticmethod
+    def _projection_page_index(
+        pages: Sequence[Mapping[str, Any]],
+    ) -> dict[str, list[tuple[Any, ...]]]:
+        """page_id -> entries, keeping only the fields cdpa_projection._roles reads.
+
+        build_task_projection reads browser pages solely through _roles():
+        page_id and endpoint_id select a task's page, url feeds chat_url and
+        online feeds availability. Other fields (title, supported, ...) never
+        reach a projection, so changing them must not re-project anything.
+
+        _roles() finds a task's page only by a page_id named in that task's
+        roles: exact (endpoint, page_id), the endpoint-less fallback and the
+        unique-candidate fallback all key on that page_id, so a per-page_id
+        entry-list diff (which also catches the candidate count changing)
+        covers every match path.
+        """
+        index: dict[str, list[tuple[Any, ...]]] = {}
+        for page in pages:
+            page_id = str(page.get("page_id") or "").strip()
+            if not page_id:
+                continue
+            index.setdefault(page_id, []).append((
+                str(page.get("endpoint_id") or "").strip() or None,
+                page.get("url"),
+                # _roles distinguishes an absent "online" key from None.
+                ("online" in page, page.get("online")),
+            ))
+        return index
+
+    @staticmethod
+    def _changed_page_ids(old: Mapping[str, Any], new: Mapping[str, Any]) -> set[str]:
+        """Page ids added, removed or whose entry list differs."""
+        return {
+            page_id for page_id in old.keys() | new.keys()
+            if old.get(page_id) != new.get(page_id)
+        }
+
+    @staticmethod
+    def _tasks_referencing_pages(
+        page_ids: set[str], tasks: Sequence[Mapping[str, Any]]
+    ) -> set[str]:
+        """Tasks whose roles name any of page_ids (old or new task dicts)."""
+        referencing: set[str] = set()
+        if not page_ids:
+            return referencing
+        for task in tasks:
+            roles = task.get("roles")
+            if not isinstance(roles, Mapping):
+                continue
+            for role in roles.values():
+                if isinstance(role, Mapping) and str(role.get("page_id") or "") in page_ids:
+                    referencing.add(str(task.get("task_id") or ""))
+                    break
+        return referencing
+
+    def _stale_projection_ids(
+        self, tasks: Sequence[Mapping[str, Any]], now: float
+    ) -> set[str]:
+        """Oldest-first batch of tasks whose last projection passed the refresh bound."""
+        never = float("-inf")
+        projected_at = self._projection_projected_at
+        stale = sorted(
+            (projected_at.get(task_id, never), task_id)
+            for task_id in (str(task.get("task_id") or "") for task in tasks)
+            if not 0 <= now - projected_at.get(task_id, never) < PROJECTION_FULL_REFRESH_SECONDS
+        )
+        return {task_id for _at, task_id in stale[:PROJECTION_REFRESH_BATCH]}
 
     @staticmethod
     def _projection_ids(tasks: Sequence[Mapping[str, Any]], task_ids: set[str]) -> set[str]:
@@ -19007,6 +19090,10 @@ class CDPAWorker:
         ]
         if projections:
             self.runtime_db.upsert_task_projections(projections)
+            now = time.monotonic()
+            for task_id in projection_ids:
+                if task_id in self.registry.tasks_by_id:
+                    self._projection_projected_at[task_id] = now
             self._publish_dashboard_actions()
 
     def _publish_browser_disconnected(self) -> None:
@@ -19348,7 +19435,7 @@ class CDPAWorker:
         saved = self.store.update(str(state["manifest_path"]), mutate)
         self._remember_manifest(Path(str(saved["manifest_path"])), saved)
         if self.registry is not None:
-            self.registry.update_task(saved, now=time.time())
+            self._publish_affected(self.registry.update_task(saved, now=time.time()))
         return saved
 
     async def run_once(
