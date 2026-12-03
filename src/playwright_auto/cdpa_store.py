@@ -1201,6 +1201,8 @@ class TaskStore(IndependentAgentStoreMixin):
         hops = state["hops"]
         if not hops:
             return "task manifest must contain at least one hop"
+        expected_ledger = (candidate.parent / "requests.json").resolve()
+        expected_ledger_text = str(expected_ledger)
         hop_by_id: dict[int, Mapping[str, Any]] = {}
         for hop in hops:
             if not isinstance(hop, Mapping):
@@ -1232,8 +1234,9 @@ class TaskStore(IndependentAgentStoreMixin):
                 return f"hop {hop_id} request_id is inconsistent"
             if not isinstance(hop.get("handoff"), str) or not str(hop.get("handoff")).strip():
                 return f"hop {hop_id} has invalid handoff"
-            ledger_path = Path(str(hop.get("ledger_path") or "")).expanduser().resolve()
-            if ledger_path != (candidate.parent / "requests.json").resolve():
+            ledger_raw = Path(str(hop.get("ledger_path") or "")).expanduser()
+            # Identical inputs resolve identically; only resolve when the text differs.
+            if str(ledger_raw) != expected_ledger_text and ledger_raw.resolve() != expected_ledger:
                 return f"hop {hop_id} ledger_path is inconsistent"
             if not isinstance(hop.get("wait"), Mapping):
                 return f"hop {hop_id} wait state must be an object"
