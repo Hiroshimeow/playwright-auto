@@ -660,10 +660,6 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
             attempts=record.attempts + 1,
             binding=context.client.binding,
             baseline=baseline,
-            baseline_last_user_message_id=next(
-                (message.message_id for message in reversed(before_send.messages) if message.role == "user"),
-                None,
-            ),
             session_id_before=before_send.session_id,
             error=None,
         )

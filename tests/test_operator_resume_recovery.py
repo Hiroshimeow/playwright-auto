@@ -4217,7 +4217,7 @@ def test_lost_sending_empty_baseline_requires_same_durable_binding(tmp_path: Pat
     "normal", "old_absent", "old_closed", "intent", "intent_page_lost",
     "fresh_failed_original_reappears", "intent_original_reappears",
     "click", "click_before_callback", "sent", "temporary", "wrong_baseline", "gate_before_marker",
-    "ordered_baseline", "wrong_last_user", "legacy_unordered_baseline",
+    "wrong_baseline_member", "legacy_multi_user_baseline",
 ])
 def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
     tmp_path: Path, monkeypatch, seam,
@@ -4237,7 +4237,7 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
     if temporary:
         state["roles"]["PLAN"]["temporary_document_id"] = "old-document"
     baseline_users = ("z-older-user", "a-last-user") if seam in {
-        "ordered_baseline", "wrong_last_user", "legacy_unordered_baseline",
+        "wrong_baseline_member", "legacy_multi_user_baseline",
     } else ()
     writer, old_lease, old_attempt_id, _ = _resume_writer_attempt(
         worker, state, hop, old_binding.page_id, "intent_recorded", provisional=True,
@@ -4269,14 +4269,11 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
             frozenset({"foreign-user"}), frozenset(), frozenset(), frozenset({"foreign-user"}),
         ))
     if baseline_users:
-        user_ids = frozenset(baseline_users)
+        user_ids = (
+            frozenset({baseline_users[0], "foreign-user"}) if seam == "wrong_baseline_member"
+            else frozenset(baseline_users)
+        )
         ledger.update(request_id, baseline=MessageBaseline(user_ids, frozenset(), frozenset(), user_ids))
-        if seam != "legacy_unordered_baseline":
-            data = json.loads(ledger.path.read_text(encoding="utf-8"))
-            data["records"][request_id]["baseline_last_user_message_id"] = (
-                baseline_users[0] if seam == "wrong_last_user" else baseline_users[-1]
-            )
-            ledger.path.write_text(json.dumps(data), encoding="utf-8")
     before_ledger = ledger.path.read_bytes()
     before_attempt = writer.db.get_command(old_attempt_id)
     before_binding = writer.get_binding(old_binding_id)
@@ -4426,7 +4423,7 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         asyncio.run(recover())
         return control
 
-    if seam in {"wrong_baseline", "wrong_last_user", "legacy_unordered_baseline"}:
+    if seam in {"wrong_baseline", "wrong_baseline_member"}:
         control = resume()
         assert control["status"] == "recovery_required"
         assert not actions.fresh_calls and client.send_calls == 0
@@ -4517,6 +4514,9 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         old_control = resume()
         original_page.client.send.assert_not_awaited()
         assert old_control["status"] == "recovery_required"
+        next_action = old_control["result"]["next_safe_action"]
+        assert "check the original page for an already-sent turn" in next_action
+        assert "repair the record without resuming Fresh" in next_action
         assert ledger.path.read_bytes() == before_ledger
         assert len(actions.fresh_calls) == 1
         original_visible = False

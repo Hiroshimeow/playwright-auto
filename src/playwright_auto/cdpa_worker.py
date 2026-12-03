@@ -12662,22 +12662,18 @@ class CDPAWorker:
         )
         role = state["roles"][hop["target_role"]]
         user_ids = record.baseline.user_message_ids
-        last_user = record.baseline_last_user_message_id
-        # The ledger historically stored these IDs as a set. An empty or
-        # singleton set still proves its last user without the new projection.
-        if last_user is None and len(user_ids) == 1:
-            last_user = next(iter(user_ids))
+        # DurableSendBlock records the intent and ledger baselines from the same pre-Send snapshot.
+        baseline = attempt.get("baseline")
+        last_user = baseline.get("last_user_message_id") if isinstance(baseline, Mapping) else None
         valid_last_user = (
             isinstance(last_user, str) and last_user in user_ids if user_ids else last_user is None
         )
-        baseline = attempt.get("baseline")
         if (
             record.attempts != 1 or record.accepted_at is not None
             or record.role != hop["physical_role"] or role.get("page_id") != record.binding.page_id
             or binding.get("endpoint_id") != endpoint_id
             or not isinstance(baseline, Mapping)
             or baseline.get("user_turn_count") != len(user_ids)
-            or baseline.get("last_user_message_id") != last_user
             or not valid_last_user
         ):
             raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The atomic non-acceptance does not match the lost writer baseline")
@@ -12821,7 +12817,6 @@ class CDPAWorker:
             record.request_id,
             binding=binding,
             baseline=baseline,
-            baseline_last_user_message_id=None,
             session_id_before=getattr(snapshot, "session_id", None),
             error=_SENDING_CONTINUATION_STARTED,
         )
@@ -13900,8 +13895,15 @@ class CDPAWorker:
             # page may still carry operator input, so preserve it and hold.
             self._require_resume_recovery(
                 state, control, action="none", reason_code="sending_provenance_ambiguous",
-                reason="The lost-page handoff has retired the original Send attempt.",
-                next_safe_action="Preserve any draft and resolve the original page before resuming Fresh acquisition.",
+                reason=(
+                    "The lost-page handoff retired the original Send attempt. "
+                    "Fresh acquisition could duplicate a turn submitted later on the original page."
+                ),
+                next_safe_action=(
+                    "Preserve any draft and check the original page for an already-sent turn. "
+                    "If the prompt was sent, repair the record without resuming Fresh. "
+                    "Resume Fresh only after confirming the prompt was never sent on that page."
+                ),
             )
             return
         if provisional_session:

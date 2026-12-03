@@ -229,8 +229,7 @@ def test_response_timeout_is_not_threaded_into_send_acceptance(tmp_path):
 
 def test_reused_conversation_waits_for_hydrated_baseline_before_sending(tmp_path):
     history = (
-        MessageSnapshot("user", "z-older", "t-older", "oldest prompt", ()),
-        MessageSnapshot("user", "a-last", "t-old", "older prompt", ()),
+        MessageSnapshot("user", "u-old", "t-old", "older prompt", ()),
         MessageSnapshot("assistant", "a-old", "t-old", "older answer", ()),
     )
 
@@ -266,8 +265,7 @@ def test_reused_conversation_waits_for_hydrated_baseline_before_sending(tmp_path
     assert record is not None
     assert record.attempts == 1
     assert record.baseline is not None
-    assert record.baseline.message_ids == frozenset({"z-older", "a-last", "a-old"})
-    assert record.baseline_last_user_message_id == "a-last"
+    assert record.baseline.message_ids == frozenset({"u-old", "a-old"})
     assert len(client.send_calls) == 1
 
 
