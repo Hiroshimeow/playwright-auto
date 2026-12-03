@@ -240,6 +240,12 @@ _PRE_SEND_FAILURE_BLOCK_CODES = frozenset(
     {"CONVERSATION_IDENTITY_MISMATCH", "CONVERSATION_BINDING_INVALID"}
 )
 _STREAM_STATUS_RECOVERY_SECONDS = 30.0
+# build_task_projection also reads the filesystem (repository materials and
+# report-file evidence), which can change without any manifest or browser
+# change. Browser-inventory publishes therefore skip the all-task rebuild only
+# while its explicit inputs are unchanged AND the last full rebuild is younger
+# than this bound.
+PROJECTION_FULL_REFRESH_SECONDS = 60.0
 _LEGACY_CONSECUTIVE_SELF_ROUTE_BLOCK_CODE = "consecutive_self_route_limit"
 _LEGACY_NO_PROGRESS_ROUTE_CYCLE_BLOCK_CODE = "no_progress_route_cycle"
 _AUTONOMOUS_EXECUTION_BUDGET_BLOCK_CODE = "autonomous_execution_budget_exhausted"
@@ -632,6 +638,10 @@ class CDPAWorker:
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
         self._browser_projection: dict[str, Any] | None = None
+        self._projection_fingerprint: tuple[Any, ...] | None = None
+        self._projection_rebuilt_at: float = 0.0
+        # Held so task-dict ids in the fingerprint cannot be recycled.
+        self._projection_task_refs: list[dict[str, Any]] = []
         self._browser_inventory_task: asyncio.Task[Any] | None = None
         self._browser_connected = False
         self._browser_error: str | None = None
@@ -18909,13 +18919,39 @@ class CDPAWorker:
         tasks = list(self.registry.tasks_by_id.values())
         waiting_order = build_waiting_order(tasks)
         maintenance_evidence = self._writer_maintenance_evidence(tasks)
+        pages = normalized.get("pages", ())
+        # Exactly the inputs build_task_projection receives. The browser
+        # snapshot's own observed_at/page_count are deliberately excluded.
+        # Registry updates replace task dicts, so (task_id, id, updated_at)
+        # with retained references identifies a manifest change cheaply.
+        fingerprint = (
+            copy.deepcopy(pages),
+            normalized.get("connected"),
+            copy.deepcopy(normalized.get("endpoint_connected")),
+            tuple(
+                (str(task.get("task_id") or ""), id(task), task.get("updated_at"))
+                for task in tasks
+            ),
+            waiting_order,
+            maintenance_evidence,
+            tuple(str(root) for root in self.config.repository_allowed_roots),
+        )
+        now = time.monotonic()
+        if (
+            fingerprint == self._projection_fingerprint
+            and 0 <= now - self._projection_rebuilt_at < PROJECTION_FULL_REFRESH_SECONDS
+        ):
+            return
+        self._projection_fingerprint = fingerprint
+        self._projection_task_refs = tasks
+        self._projection_rebuilt_at = now
         self.runtime_db.upsert_task_projections(
             [
                 build_task_projection(
                     task,
                     tasks=tasks,
                     waiting_order=waiting_order,
-                    browser_pages=normalized.get("pages", ()),
+                    browser_pages=pages,
                     browser_connected=normalized.get("connected"),
                     endpoint_connected=normalized.get("endpoint_connected"),
                     repository_allowed_roots=self.config.repository_allowed_roots,
