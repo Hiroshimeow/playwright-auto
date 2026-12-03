@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
@@ -230,6 +230,9 @@ from .durable_blocks import DurableSendBlock
 from .upload import UploadIdentityChangedError, UploadReceipt, collect_file_identities
 from .workflow import WorkflowContext
 from .workspace import ChatGPTWorkspace, FreshPageReadinessTimeout
+
+if TYPE_CHECKING:
+    from .cdpa_conversations import ConversationWriterLease
 
 TERMINAL = frozenset({"DONE", "STOPPED"})
 IN_FLIGHT = frozenset({"sending", "sent", "waiting"})
@@ -3515,21 +3518,7 @@ class CDPAWorker:
         stopped_response = False
         try:
             writer = ConversationWriterLease(self.runtime_db)
-            # RuntimeDB task ownership survives loss of active role/hop and task-save gaps.
-            bindings = [
-                binding for binding in writer.list_bindings(include_sealed=True)
-                if binding.get("task_id") == state.get("task_id")
-            ]
-            targets = [
-                (str(binding["role_key"]).upper(), binding)
-                for binding in bindings if binding.get("binding_status") != "sealed"
-            ]
-            # Partial Gate C coverage must not hide legacy role execution.
-            # All bindings, including sealed save-gap proof, remain authoritative.
-            covered_roles = {str(binding["role_key"]).upper() for binding in bindings}
-            for role in state.get("roles", {}):
-                if role not in covered_roles and self._stop_role_needs_owned_page(state, role):
-                    targets.append((role, None))
+            targets = list(self._stop_writer_targets(state, writer))
             if release_only and targets:
                 # Maintenance may finalize an already released owner only. A
                 # concurrent/uncovered binding must never trigger browser actions.
@@ -14862,6 +14851,24 @@ class CDPAWorker:
             }
             prior["applied_at"] = utc_now()
 
+    def _stop_writer_targets(
+        self, state: Mapping[str, Any], writer: ConversationWriterLease,
+    ) -> Iterator[tuple[str, dict[str, Any] | None]]:
+        # RuntimeDB bindings outlive active hops and manifest save gaps.
+        bindings = [
+            binding
+            for binding in writer.list_bindings(include_sealed=True)
+            if binding.get("task_id") == state.get("task_id")
+        ]
+        for binding in bindings:
+            if binding.get("binding_status") != "sealed":
+                yield str(binding["role_key"]).upper(), binding
+        # Sealed bindings cover save gaps, but partial coverage cannot hide legacy roles.
+        covered_roles = {str(binding["role_key"]).upper() for binding in bindings}
+        for role in state.get("roles", {}):
+            if role not in covered_roles and self._stop_role_needs_owned_page(state, role):
+                yield role, None
+
     def _has_pending_stop_writer(self, state: Mapping[str, Any]) -> bool:
         from .cdpa_conversations import ConversationWriterLease
 
@@ -14871,19 +14878,9 @@ class CDPAWorker:
             and str(cleanup.get("state") or "").upper() in {"STOP_RELEASED", "CLEARED"}
         ):
             return False
-        writer = ConversationWriterLease(self.runtime_db)
-        bindings = [
-            binding
-            for binding in writer.list_bindings(include_sealed=True)
-            if binding.get("task_id") == state.get("task_id")
-        ]
-        if any(binding.get("binding_status") != "sealed" for binding in bindings):
-            return True
-        covered_roles = {str(binding["role_key"]).upper() for binding in bindings}
-        return any(
-            role not in covered_roles and self._stop_role_needs_owned_page(state, role)
-            for role in state.get("roles", {})
-        )
+        # A known target answers the presence check before reading legacy role ledgers.
+        targets = self._stop_writer_targets(state, ConversationWriterLease(self.runtime_db))
+        return bool(next(targets, None))
 
     async def _release_predecessor_stop_wait(
         self,
@@ -17313,7 +17310,6 @@ class CDPAWorker:
         try:
             self._check_stopped_writer_runtime()
             command = self.runtime_db.get_command(command_id)
-            payload = command["payload"]
             task_id = str(command.get("task_id") or "")
             current = self._command_task_state(task_id)
             if current is None:
@@ -17325,34 +17321,9 @@ class CDPAWorker:
                 observation_deadline = time.monotonic() + 45.0
                 async with asyncio.timeout(45.0):
                     with self.store.stopped_writer_evidence_guard(path) as (state, immutable, records):
-                        binding = owner.get_binding(str(payload.get("binding_id") or ""))
-                        cleanup = state.get("cleanup") or {}
-                        stops = [item for item in state.get("controls") or []
-                                 if item.get("control_id") == payload.get("stop_control_id")]
-                        stop = stops[0] if len(stops) == 1 else {}
-                        if (
-                            command.get("kind") != "reconcile_stopped_writer"
-                            or command.get("status") != "running"
-                            or type(command.get("expected_task_version")) is not int
-                            or command["expected_task_version"] != self.runtime_db.get_task_version(task_id)
-                            or state.get("task_id") != task_id
-                            or state.get("conversation_mode") != "persistent"
-                            or cleanup.get("state") != "CLEARING"
-                            or cleanup.get("phase") != "writer_stop_pending"
-                            or cleanup.get("stop_control_id") != payload.get("stop_control_id")
-                            or stop.get("action") != "stop" or stop.get("status") != "applied"
-                            or stop.get("command_state") != "APPLIED"
-                            or stop.get("confirmed") is not True or stop.get("origin") != "operator"
-                            or not stop.get("external_command_id")
-                            or (stop.get("command") or {}).get("task_id") != task_id
-                            or (stop.get("result") or {}).get("writer_cleanup_pending") is not True
-                            or binding.get("task_id") != task_id
-                            or binding.get("binding_status") not in {"active", "blocked", "idle"}
-                            or binding.get("provider_id") != "chatgpt_web"
-                            or binding.get("temporary_chat") is not False
-                            or any(binding.get(key) != payload.get(key) for key in ("endpoint_id", "endpoint_cdp_url"))
-                        ):
-                            raise ConversationLeaseError("STOPPED_WRITER_PROOF_REQUIRED", "the original stopped writer admission no longer matches")
+                        payload, binding = owner.check_stopped_writer_admission(
+                            command_id, task=state, immutable_task=immutable, request_records=records,
+                        )
                         initial_task = owner._stopped_writer_digest(state)
                         initial_ledger = owner._stopped_writer_digest(records)
                     await self._acquire_endpoint_admission(

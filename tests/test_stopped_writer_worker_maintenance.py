@@ -194,6 +194,39 @@ def test_dispatch_releases_only_controller_authority_and_finishes_normal_stop(co
     assert detail["writer_maintenance"]["released"] is True
 
 
+def test_submitted_attempt_refuses_maintenance_before_endpoint_admission(configured, monkeypatch):
+    c = configured
+    attempt, _ = c.owner.record_send_intent(
+        c.lease, idempotency_key="unreconciled-send", text="additional turn",
+        baseline_last_user_message_id="accepted-user-2", baseline_user_turn_count=2,
+    )
+    c.owner.transition_attempt(attempt["attempt_id"], "submitted")
+    attempt_before = c.owner.db.get_command(attempt["attempt_id"])
+    writer_before = c.owner.db.get_snapshot("conversation_runtime")
+    ledger_before = c.ledger.read_bytes()
+    admissions = []
+    acquire = c.worker._acquire_endpoint_admission
+
+    async def record_admission(*args, **kwargs):
+        admissions.append(kwargs["endpoint_id"])
+        return await acquire(*args, **kwargs)
+
+    monkeypatch.setattr(c.worker, "_acquire_endpoint_admission", record_admission)
+    enqueue(c)
+    result = execute(c)
+
+    assert result["status"] == "recovery_required"
+    assert result["error"] == (
+        "ConversationLeaseError: STOPPED_WRITER_PROOF_REQUIRED: "
+        "all SendAttempts must belong to this binding and be terminal"
+    )
+    assert c.seen == []
+    assert (admissions, c.pool.probes, c.context.reads) == ([], [], [])
+    assert c.owner.db.get_command(attempt["attempt_id"]) == attempt_before
+    assert c.owner.db.get_snapshot("conversation_runtime") == writer_before
+    assert c.ledger.read_bytes() == ledger_before
+
+
 def test_immutable_historical_task_is_projected_without_manifest_catalog_or_ledger_save(configured):
     c = configured
     historical_bytes = c.path.read_bytes()
@@ -354,7 +387,9 @@ def test_crash_after_seal_replays_exact_command_audit_without_browser_or_manifes
     monkeypatch.setattr(c.owner.db, "finish_command", crash)
     with pytest.raises(SimulatedProcessCrash):
         execute(c)
-    assert c.owner.get_binding("binding-old")["binding_status"] == "sealed"
+    binding = c.owner.get_binding("binding-old")
+    assert binding["binding_status"] == "sealed"
+    proof = binding["stopped_writer_release"]
     before = {p: p.read_bytes() for p in (c.path, c.ledger, c.store.catalog_path)}
     reads = list(c.context.reads)
     # A projection update after the durable seal must not strand its audit replay.
@@ -364,6 +399,7 @@ def test_crash_after_seal_replays_exact_command_audit_without_browser_or_manifes
     c.pool.contexts.clear()
     result = execute(c)
     assert result["status"] == "applied" and result["result"]["reconciled"] is True, result
+    assert result["result"]["proof"] == proof
     assert c.context.reads == reads
     assert all(p.read_bytes() == value for p, value in before.items())
 

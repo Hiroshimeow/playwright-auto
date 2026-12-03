@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from .cdpa_runtime_db import IdempotencyConflict, RuntimeDB
@@ -145,43 +145,35 @@ def _default_state() -> dict[str, Any]:
     }
 
 
-def validate_stopped_writer_proof(
+class _StoppedWriterAdmission(NamedTuple):
+    binding: Mapping[str, Any]
+    stop: Mapping[str, Any]
+    latest_hop: Mapping[str, Any]
+    latest_user_id: str
+    accepted_users: Mapping[str, str]
+
+
+def _require_stopped_writer_proof(condition: bool, detail: str) -> None:
+    if not condition:
+        raise ConversationLeaseError("STOPPED_WRITER_PROOF_REQUIRED", detail)
+
+
+def _validate_stopped_writer_admission(
     *,
     command: Mapping[str, Any],
     task: Mapping[str, Any],
-    task_version: int,
+    task_version: int | None,
     immutable_task: bool,
     runtime_state: Mapping[str, Any],
     attempts: list[Mapping[str, Any]],
     request_records: Mapping[str, Mapping[str, Any]],
-    observations: list[Mapping[str, Any]],
-    now_epoch: float,
-) -> dict[str, Any]:
-    """Validate evidence for releasing one stopped controller writer; never mutate.
-
-    Inputs must come from the command/task/runtime owners and a read-only collector
-    attached only to the command's pre-existing diagnostic target. Two stable
-    snapshots prove agreement of the observed transcript, not full history loading.
-    The collector must separately establish the current history tail; unknown is
-    deliberately insufficient. This proof says nothing about assistant work DONE.
-    A future seal owner must revalidate these inputs under its transaction/locks.
-    """
-    import math
-
+) -> _StoppedWriterAdmission:
     from .durable import normalize_prompt
-    from .chatgpt_history_tail import validate_native_history_tail
-
-    def require(condition: bool, detail: str) -> None:
-        if not condition:
-            raise ConversationLeaseError("STOPPED_WRITER_PROOF_REQUIRED", detail)
-
-    def sha(value: Any) -> str:
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def text(value: Any) -> bool:
         return isinstance(value, str) and bool(value.strip())
 
+    require = _require_stopped_writer_proof
     payload = command.get("payload")
     require(isinstance(payload, Mapping), "maintenance command payload is missing")
     require(
@@ -356,7 +348,6 @@ def validate_stopped_writer_proof(
         } == accounted_attempts,
         "accepted SendAttempts and saved ledger/hop receipts are not fully reconciled",
     )
-    receipt = latest_record["receipt"]
     latest_attempts = [attempt for attempt in attempts if attempt.get("attempt_id") == latest.get("send_attempt_id")]
     require(
         len(latest_attempts) == 1
@@ -365,6 +356,46 @@ def validate_stopped_writer_proof(
         and latest_attempts[0].get("lease_epoch") == binding["lease_epoch"],
         "latest accepted SendAttempt does not match its receipt",
     )
+    return _StoppedWriterAdmission(binding, stop, latest, latest_record["receipt"]["user_message_id"], accepted)
+
+
+def validate_stopped_writer_proof(
+    *,
+    command: Mapping[str, Any],
+    task: Mapping[str, Any],
+    task_version: int | None,
+    immutable_task: bool,
+    runtime_state: Mapping[str, Any],
+    attempts: list[Mapping[str, Any]],
+    request_records: Mapping[str, Mapping[str, Any]],
+    observations: list[Mapping[str, Any]],
+    now_epoch: float,
+) -> dict[str, Any]:
+    """Validate durable authority and live evidence for releasing a stopped writer.
+
+    Two stable snapshots prove transcript agreement. The read-only collector must
+    separately verify the current history tail on the exact diagnostic target.
+    This proof releases writer authority. The seal owner rechecks all evidence
+    under its transaction and locks.
+    """
+    import math
+
+    from .chatgpt_history_tail import validate_native_history_tail
+
+    admission = _validate_stopped_writer_admission(
+        command=command, task=task, task_version=task_version, immutable_task=immutable_task,
+        runtime_state=runtime_state, attempts=attempts, request_records=request_records,
+    )
+    payload = command["payload"]
+    binding = admission.binding
+    binding_id = binding["binding_id"]
+    role_key = binding["role_key"]
+    role = task["roles"][role_key]
+    task_id = task["task_id"]
+    canonical = binding["canonical_conversation_id"]
+    accepted_users = admission.accepted_users
+    require = _require_stopped_writer_proof
+    sha = ConversationWriterLease._stopped_writer_digest
     require(len(observations) == 2, "two distinct current observations are required")
     times = [observation.get("observed_at") for observation in observations]
     require(
@@ -388,7 +419,7 @@ def validate_stopped_writer_proof(
         snapshot = observation.get("snapshot") or {}
         tail = validate_native_history_tail(
             observation.get("history_tail"), snapshot,
-            latest_accepted_user_id=receipt["user_message_id"],
+            latest_accepted_user_id=admission.latest_user_id,
         )
         require(tail.get("verified") is True, "current history tail is unknown or does not match its native snapshot")
         require(
@@ -435,9 +466,9 @@ def validate_stopped_writer_proof(
         require(
             bool(users)
             and len(set(ids)) == len(ids)
-            and ids[-1] == receipt["user_message_id"]
-            and all(user_id in accepted for user_id in ids)
-            and all(rendered_user_text_matches(message.get("text"), accepted[message["message_id"]]) for message in users),
+            and ids[-1] == admission.latest_user_id
+            and all(user_id in accepted_users for user_id in ids)
+            and all(rendered_user_text_matches(message.get("text"), accepted_users[message["message_id"]]) for message in users),
             "observed users do not exactly match the accepted ledger through its latest user",
         )
         signatures.append(sha(messages))
@@ -449,12 +480,12 @@ def validate_stopped_writer_proof(
         "binding_id": binding_id,
         "task_id": task_id,
         "role_key": role_key,
-        "stop_control_id": stop["control_id"],
+        "stop_control_id": admission.stop["control_id"],
         "target_id": payload["target_id"],
         "physical_browser_id": payload["physical_browser_id"],
         "canonical_conversation_id": canonical,
-        "latest_request_id": latest["request_id"],
-        "latest_user_message_id": receipt["user_message_id"],
+        "latest_request_id": admission.latest_hop["request_id"],
+        "latest_user_message_id": admission.latest_user_id,
         "observed_at": times[1],
         "command_sha256": sha({key: command.get(key) for key in ("command_id", "kind", "task_id", "idempotency_key", "expected_task_version", "payload")}),
         "task_sha256": sha(task),
@@ -1483,6 +1514,27 @@ class ConversationWriterLease:
             )
             connection.commit()
             return result
+
+    def check_stopped_writer_admission(
+        self, command_id: str, *, task: Mapping[str, Any], immutable_task: bool,
+        request_records: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """Check durable maintenance authority before collecting browser evidence."""
+        with self.db.connection() as connection:
+            connection.execute("BEGIN")
+            command = self._stopped_writer_command(connection, command_id)
+            state, _ = self._load_stopped_writer_state(connection)
+            payload = command["payload"]
+            binding_id = str(payload.get("binding_id") or "")
+            attempts = self._stopped_writer_attempts(connection, state).get(binding_id, [])
+            admission = _validate_stopped_writer_admission(
+                command=command, task=task,
+                task_version=self.db.get_task_version(str(command["task_id"]), connection=connection),
+                immutable_task=immutable_task, runtime_state=state, attempts=attempts,
+                request_records=request_records,
+            )
+            connection.commit()
+            return payload, admission.binding
 
     def seal_stopped_writer(
         self, command_id: str, *, task: Mapping[str, Any], immutable_task: bool,

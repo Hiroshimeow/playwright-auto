@@ -305,6 +305,7 @@ def test_pristine_stop_needs_no_browser_and_survives_reload_and_replacement_retr
             request_id=original_hop['request_id'],
         )
     actions = StopActions(missing=True)
+    assert not worker._has_pending_stop_writer(state)
     stopped = stop(store, state, worker, actions)
     assert stopped['cleanup']['state'] == 'STOP_RELEASED'
     assert stopped['hops'][0] == original_hop
@@ -666,6 +667,7 @@ def test_stop_checks_unbound_secondary_role_with_durable_evidence(
             self.stopped_roles.append(current.page_role)
             return await super().stop_if_active(acquired)
 
+    pending = worker._has_pending_stop_writer(state)
     actions = SecondaryRoleActions()
     stopped = stop(store, state, worker, actions)
     assert stopped['status'] == 'STOPPED'
@@ -680,8 +682,8 @@ def test_stop_checks_unbound_secondary_role_with_durable_evidence(
             'foreign': 'ownership changed',
         }[secondary]
         assert expected_error in stopped['cleanup']['last_error']
-    assert 'DEV' in actions.located_roles
-    assert 'REVIEW' not in actions.located_roles  # Declared but never executed.
+    assert sorted(actions.located_roles) == (['DEV'] if coverage == 'sealed' else ['DEV', 'PLAN'])
+    assert pending == bool(actions.located_roles)
     if secondary == 'foreign':
         assert state['roles']['DEV']['physical_role'] not in actions.stopped_roles
     assert stopped['hops'] == hops_before
