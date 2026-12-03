@@ -91,7 +91,7 @@ def test_registry_manifest_change_forces_rebuild_on_next_publish(harness):
     state = dict(harness.worker.registry.tasks_by_id["task-proj-a"])
     state["updated_at"] = "2099-01-01T00:00:00+00:00"
     harness.worker.registry.update_task(state, now=0.0)
-    assert harness.publish(_inventory("t2")) == harness.count
+    assert harness.publish(_inventory("t2")) == 1
     assert harness.publish(_inventory("t3")) == 0
     # _publish_affected semantics are unchanged: affected task is re-projected.
     before = len(harness.calls)
@@ -118,3 +118,53 @@ def test_rebuilt_projections_match_direct_build(harness):
     assert harness.publish(_inventory("t2", pages=_pages("https://chatgpt.com/c/x"))) == harness.count
     for task_id, before in expected.items():
         assert db.get_task_detail(task_id) == before
+
+
+def _replace(harness, task_id, **fields):
+    state = dict(harness.worker.registry.tasks_by_id[task_id])
+    state.update(fields)
+    harness.worker.registry.update_task(state, now=0.0)
+
+
+def test_single_task_change_reprojects_only_that_task_and_waiting_tasks(harness):
+    _replace(harness, "task-proj-1", status="WAITING", updated_at="2098-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t1"))
+    harness.calls.clear()
+    _replace(harness, "task-proj-a", updated_at="2099-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t2"))
+    waiting = {
+        t for t, s in harness.worker.registry.tasks_by_id.items()
+        if str(s.get("status")).upper() == "WAITING"
+    }
+    assert waiting
+    assert sorted(harness.calls) == sorted({"task-proj-a"} | waiting)
+    assert len(harness.calls) < harness.count
+
+
+def test_running_task_resave_measurement(harness):
+    harness.publish(_inventory("t0"))
+    harness.calls.clear()
+    for i in range(10):
+        _replace(harness, "task-proj-a", updated_at=f"2099-01-01T00:00:{i:02d}+00:00")
+        harness.publish(_inventory(f"t{i + 1}"))
+    assert harness.calls == ["task-proj-a"] * 10  # dd40ace: 10 * N full rebuilds
+
+
+def test_task_added_or_removed_forces_full_rebuild(harness):
+    harness.publish(_inventory("t1"))
+    extra = harness.store.create_task("late", requested_team="late", task_id="task-proj-late")
+    harness.worker.registry.update_task(extra, now=0.0)
+    assert harness.publish(_inventory("t2")) == harness.count + 1
+    del harness.worker.registry.tasks_by_id["task-proj-late"]
+    assert harness.publish(_inventory("t3")) == harness.count
+
+
+def test_incremental_projection_equals_fresh_build(harness):
+    harness.publish(_inventory("t1"))
+    _replace(harness, "task-proj-a", updated_at="2099-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t2"))
+    db = harness.worker.runtime_db
+    incremental = db.get_task_detail("task-proj-a")
+    harness.clock["now"] += worker_module.PROJECTION_FULL_REFRESH_SECONDS + 1
+    harness.publish(_inventory("t3"))
+    assert db.get_task_detail("task-proj-a") == incremental

@@ -638,7 +638,8 @@ class CDPAWorker:
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
         self._browser_projection: dict[str, Any] | None = None
-        self._projection_fingerprint: tuple[Any, ...] | None = None
+        self._projection_global_key: tuple[Any, ...] | None = None
+        self._projection_task_keys: dict[str, tuple[int, Any]] = {}
         self._projection_rebuilt_at: float = 0.0
         # Held so task-dict ids in the fingerprint cannot be recycled.
         self._projection_task_refs: list[dict[str, Any]] = []
@@ -18916,51 +18917,97 @@ class CDPAWorker:
         self.runtime_db.put_snapshot("browser", normalized)
         if self.registry is None:
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        waiting_order = build_waiting_order(tasks)
-        maintenance_evidence = self._writer_maintenance_evidence(tasks)
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
-        # Exactly the inputs build_task_projection receives. The browser
-        # snapshot's own observed_at/page_count are deliberately excluded.
-        # Registry updates replace task dicts, so (task_id, id, updated_at)
-        # with retained references identifies a manifest change cheaply.
-        fingerprint = (
+        # Global inputs: exactly what build_task_projection receives besides the
+        # task itself. The browser snapshot's own observed_at/page_count are
+        # deliberately excluded.
+        global_key = (
             copy.deepcopy(pages),
             normalized.get("connected"),
             copy.deepcopy(normalized.get("endpoint_connected")),
-            tuple(
-                (str(task.get("task_id") or ""), id(task), task.get("updated_at"))
-                for task in tasks
-            ),
             waiting_order,
             maintenance_evidence,
             tuple(str(root) for root in self.config.repository_allowed_roots),
+            frozenset(str(task.get("task_id") or "") for task in tasks),
         )
+        # Registry updates replace task dicts, so (id, updated_at) with the
+        # retained references identifies a changed manifest cheaply.
+        task_keys = {
+            str(task.get("task_id") or ""): (id(task), task.get("updated_at"))
+            for task in tasks
+        }
         now = time.monotonic()
-        if (
-            fingerprint == self._projection_fingerprint
-            and 0 <= now - self._projection_rebuilt_at < PROJECTION_FULL_REFRESH_SECONDS
-        ):
-            return
-        self._projection_fingerprint = fingerprint
-        self._projection_task_refs = tasks
-        self._projection_rebuilt_at = now
-        self.runtime_db.upsert_task_projections(
-            [
-                build_task_projection(
-                    task,
-                    tasks=tasks,
-                    waiting_order=waiting_order,
-                    browser_pages=pages,
-                    browser_connected=normalized.get("connected"),
-                    endpoint_connected=normalized.get("endpoint_connected"),
-                    repository_allowed_roots=self.config.repository_allowed_roots,
-                    writer_maintenance_evidence=maintenance_evidence,
-                )
-                for task in tasks
-            ]
+        full = (
+            global_key != self._projection_global_key
+            or not 0 <= now - self._projection_rebuilt_at < PROJECTION_FULL_REFRESH_SECONDS
         )
-        self._publish_dashboard_actions()
+        if full:
+            projection_ids = {str(task.get("task_id") or "") for task in tasks}
+            self._projection_rebuilt_at = now
+        else:
+            changed = {
+                task_id
+                for task_id, key in task_keys.items()
+                if self._projection_task_keys.get(task_id) != key
+            }
+            if not changed:
+                return
+            projection_ids = self._projection_ids(tasks, changed)
+        self._projection_global_key = global_key
+        self._projection_task_keys = task_keys
+        self._projection_task_refs = tasks
+        self._upsert_task_projections(
+            tasks, waiting_order, maintenance_evidence, projection_ids,
+            browser_pages=pages,
+            browser_connected=normalized.get("connected"),
+            endpoint_connected=normalized.get("endpoint_connected"),
+        )
+
+    def _projection_inputs(self) -> tuple[list[dict[str, Any]], Any, Any]:
+        tasks = list(self.registry.tasks_by_id.values())
+        waiting_order = build_waiting_order(tasks)
+        return tasks, waiting_order, self._writer_maintenance_evidence(tasks)
+
+    @staticmethod
+    def _projection_ids(tasks: Sequence[Mapping[str, Any]], task_ids: set[str]) -> set[str]:
+        """Changed tasks plus every WAITING task (the waiting order is global)."""
+        ids = set(task_ids)
+        ids.update(
+            str(task.get("task_id") or "")
+            for task in tasks
+            if str(task.get("status") or "").upper() == "WAITING"
+        )
+        return ids
+
+    def _upsert_task_projections(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        waiting_order: Any,
+        maintenance_evidence: Any,
+        projection_ids: set[str],
+        *,
+        browser_pages: Any,
+        browser_connected: Any,
+        endpoint_connected: Any,
+    ) -> None:
+        projections = [
+            build_task_projection(
+                self.registry.tasks_by_id[task_id],
+                tasks=tasks,
+                waiting_order=waiting_order,
+                browser_pages=browser_pages,
+                browser_connected=browser_connected,
+                endpoint_connected=endpoint_connected,
+                repository_allowed_roots=self.config.repository_allowed_roots,
+                writer_maintenance_evidence=maintenance_evidence,
+            )
+            for task_id in sorted(projection_ids)
+            if task_id in self.registry.tasks_by_id
+        ]
+        if projections:
+            self.runtime_db.upsert_task_projections(projections)
+            self._publish_dashboard_actions()
 
     def _publish_browser_disconnected(self) -> None:
         if self._browser_projection is not None and self._browser_projection.get("connected") is False:
@@ -19087,32 +19134,15 @@ class CDPAWorker:
     def _publish_affected(self, task_ids: set[str]) -> None:
         if self.registry is None or not task_ids:
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        waiting_order = build_waiting_order(tasks)
-        maintenance_evidence = self._writer_maintenance_evidence(tasks)
-        projection_ids = set(task_ids)
-        projection_ids.update(
-            str(task.get("task_id") or "")
-            for task in tasks
-            if str(task.get("status") or "").upper() == "WAITING"
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs()
+        browser = self._browser_projection or {}
+        self._upsert_task_projections(
+            tasks, waiting_order, maintenance_evidence,
+            self._projection_ids(tasks, set(task_ids)),
+            browser_pages=browser.get("pages", ()),
+            browser_connected=browser.get("connected"),
+            endpoint_connected=browser.get("endpoint_connected"),
         )
-        projections = [
-            build_task_projection(
-                self.registry.tasks_by_id[task_id],
-                tasks=tasks,
-                waiting_order=waiting_order,
-                browser_pages=(self._browser_projection or {}).get("pages", ()),
-                browser_connected=(self._browser_projection or {}).get("connected"),
-                endpoint_connected=(self._browser_projection or {}).get("endpoint_connected"),
-                repository_allowed_roots=self.config.repository_allowed_roots,
-                writer_maintenance_evidence=maintenance_evidence,
-            )
-            for task_id in sorted(projection_ids)
-            if task_id in self.registry.tasks_by_id
-        ]
-        if projections:
-            self.runtime_db.upsert_task_projections(projections)
-            self._publish_dashboard_actions()
 
     def _ambient_page_has_active_controller(
         self, binding: Mapping[str, Any], *, endpoint_id: str | None = None
