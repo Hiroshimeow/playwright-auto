@@ -89,6 +89,8 @@ from .cdpa_projection import (
     build_dashboard_actions,
     build_task_projection,
     build_waiting_order,
+    task_lookup_endpoints,
+    writer_maintenance_projections,
 )
 from .cdpa_runtime_db import IdempotencyConflict, RuntimeDB
 from .cdpa_runtime_registry import (
@@ -658,6 +660,11 @@ class CDPAWorker:
         self._projection_projected_at: dict[str, float] = {}
         # Held so task-dict ids in the fingerprint cannot be recycled.
         self._projection_task_refs: list[dict[str, Any]] = []
+        # Baselines of the per-task and per-endpoint diffs of the inventory publish.
+        self._projection_task_ids: frozenset[str] = frozenset()
+        self._projection_endpoints: Any = None
+        self._projection_maintenance: dict[str, dict[str, Any]] = {}
+        self._projection_immutable_ids: set[str] = set()
         self._browser_inventory_task: asyncio.Task[Any] | None = None
         self._browser_connected = False
         self._browser_error: str | None = None
@@ -18935,15 +18942,16 @@ class CDPAWorker:
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
         page_index = self._projection_page_index(pages)
-        # Inputs that every task reads: a change forces an all-task rebuild.
-        # The snapshot's own observed_at/page_count are deliberately excluded;
-        # pages and waiting_order are diffed below instead.
+        endpoints = copy.deepcopy(normalized.get("endpoint_connected"))
+        task_ids = frozenset(str(task.get("task_id") or "") for task in tasks)
+        maintenance = writer_maintenance_projections(tasks, maintenance_evidence)
+        # Inputs that every task reads and that cannot be narrowed: a change forces
+        # an all-task rebuild. Everything else is diffed per task, per endpoint,
+        # per page or per queue in _incremental_projection_ids. The snapshot's own
+        # observed_at/page_count are deliberately excluded.
         global_key = (
             normalized.get("connected"),
-            copy.deepcopy(normalized.get("endpoint_connected")),
-            maintenance_evidence,
             tuple(str(root) for root in self.config.repository_allowed_roots),
-            frozenset(str(task.get("task_id") or "") for task in tasks),
         )
         # Registry updates replace task dicts, so (id, updated_at) with the
         # retained references identifies a changed manifest cheaply.
@@ -18954,38 +18962,33 @@ class CDPAWorker:
         now = time.monotonic()
         queue_ids = browser_queue_task_ids(tasks)
         stale_ids: list[str] = []
-        if global_key != self._projection_global_key:
-            projection_ids = {str(task.get("task_id") or "") for task in tasks}
+        projection_ids = (
+            self._incremental_projection_ids(
+                tasks, waiting_order, task_ids, task_keys, endpoints, maintenance,
+                page_index, queue_ids,
+            )
+            if global_key == self._projection_global_key
+            else None
+        )
+        if projection_ids is None:
+            projection_ids = set(task_ids)
             self._projection_projected_at = {
                 task_id: at
                 for task_id, at in self._projection_projected_at.items()
                 if task_id in projection_ids
             }
         else:
-            explicit = {
-                task_id
-                for task_id, key in task_keys.items()
-                if self._projection_task_keys.get(task_id) != key
-            }
-            explicit |= self._tasks_referencing_pages(
-                self._changed_page_ids(self._projection_pages, page_index), tasks
-            )
-            # build_task_projection reads waiting_order only for WAITING tasks,
-            # and a WAITING task whose own identity changed is already in explicit.
-            include_waiting = waiting_order != self._projection_waiting_order or any(
-                self._is_waiting(self.registry.tasks_by_id.get(task_id))
-                for task_id in explicit
-            )
-            projection_ids = self._projection_ids(
-                tasks, explicit, queue_ids=queue_ids, include_waiting=include_waiting
-            )
             stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
         self._projection_task_refs = tasks
+        self._projection_task_ids = task_ids
         self._projection_pages = page_index
         self._projection_waiting_order = waiting_order
         self._projection_queue_ids = queue_ids
+        self._projection_endpoints = endpoints
+        self._projection_maintenance = maintenance
+        self._projection_immutable_ids = set(self.registry.immutable_task_ids)
         if not projection_ids and not stale_ids:
             return
         self._upsert_task_projections(
@@ -18995,6 +18998,117 @@ class CDPAWorker:
             endpoint_connected=normalized.get("endpoint_connected"),
             stale_ids=stale_ids,
         )
+
+    def _incremental_projection_ids(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        waiting_order: Any,
+        task_ids: frozenset[str],
+        task_keys: Mapping[str, tuple[int, Any]],
+        endpoints: Any,
+        maintenance: Mapping[str, Any],
+        page_index: Mapping[str, Any],
+        queue_ids: tuple[str, ...],
+    ) -> set[str] | None:
+        """Tasks whose projection can differ from the last publish, or None for all.
+
+        None (an all-task rebuild) is kept where narrowing is not provable:
+        a removed task, and endpoint_connected switching between None and a
+        mapping (every task's page fallback and online state changes).
+        """
+        if self._projection_task_ids - task_ids:
+            return None
+        changed_endpoints = self._changed_endpoints(self._projection_endpoints, endpoints)
+        if changed_endpoints is None:
+            return None
+        changed = {
+            task_id
+            for task_id, key in task_keys.items()
+            if self._projection_task_keys.get(task_id) != key
+        }
+        explicit = self._projection_readers(
+            changed, task_ids - self._projection_task_ids, tasks
+        )
+        # build_task_projection reads the global maintenance evidence only through
+        # the per-task writer_maintenance result, so that result is the key.
+        explicit |= {
+            task_id
+            for task_id in maintenance.keys() | self._projection_maintenance.keys()
+            if maintenance.get(task_id) != self._projection_maintenance.get(task_id)
+        }
+        if changed_endpoints:
+            explicit |= {
+                str(task.get("task_id") or "")
+                for task in tasks
+                if task_lookup_endpoints(task) & changed_endpoints
+            }
+        explicit |= self._tasks_referencing_pages(
+            self._changed_page_ids(self._projection_pages, page_index), tasks
+        )
+        # build_task_projection reads waiting_order only for WAITING tasks. Page,
+        # endpoint and maintenance rebuilds leave a WAITING task's order alone, so
+        # only the order diff and identity-changed WAITING tasks matter here.
+        include_waiting = waiting_order != self._projection_waiting_order or any(
+            self._is_waiting(self.registry.tasks_by_id.get(task_id)) for task_id in changed
+        )
+        return self._projection_ids(
+            tasks, explicit, queue_ids=queue_ids, include_waiting=include_waiting
+        )
+
+    @staticmethod
+    def _changed_endpoints(old: Any, new: Any) -> set[str] | None:
+        """Endpoint ids added, removed or flipped; None when the kind changed."""
+        if old == new:
+            return set()
+        if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+            return None
+        return {
+            endpoint for endpoint in old.keys() | new.keys()
+            if (endpoint in old, bool(old.get(endpoint))) != (endpoint in new, bool(new.get(endpoint)))
+        }
+
+    def _projection_readers(
+        self,
+        changed: set[str],
+        added: set[str],
+        tasks: Sequence[Mapping[str, Any]],
+    ) -> set[str]:
+        """changed ids plus every task whose projection reads one of them.
+
+        Cross-task reads of build_task_projection (task X reads task Y):
+        - dependency parents (child reads parent) and the team, continuation and
+          replacement-child relations: registry.affected_by, the set update_task
+          returns to _publish_affected;
+        - the replacement child (replaced reads replacer), the reverse of
+          affected_by: the immutable-set change plus replaces_task_id;
+        - the same independent agent_key (every generation's history);
+        - a task id named in waiting_reason text (only a new id can appear late).
+        Queue order and waiting order are diffed separately.
+        """
+        registry = self.registry
+        previous = {str(task.get("task_id") or ""): task for task in self._projection_task_refs}
+        ids = set(changed)
+        agent_keys: set[str] = set()
+        for task_id in changed:
+            ids |= registry.affected_by(task_id)
+            for task in (registry.tasks_by_id.get(task_id), previous.get(task_id)):
+                if task is None:
+                    continue
+                replaced = str(task.get("replaces_task_id") or "").strip()
+                if replaced:
+                    ids.add(replaced)
+                independent = task.get("independent")
+                if isinstance(independent, Mapping) and independent.get("agent_key"):
+                    agent_keys.add(str(independent["agent_key"]))
+        ids |= registry.immutable_task_ids ^ self._projection_immutable_ids
+        for task in tasks:
+            independent = task.get("independent")
+            if isinstance(independent, Mapping) and str(independent.get("agent_key") or "") in agent_keys:
+                ids.add(str(task.get("task_id") or ""))
+            reason = str(task.get("waiting_reason") or "")
+            if added and reason and any(task_id in reason for task_id in added):
+                ids.add(str(task.get("task_id") or ""))
+        return ids
 
     def _projection_inputs(self) -> tuple[list[dict[str, Any]], Any, Any]:
         tasks = list(self.registry.tasks_by_id.values())
@@ -19131,6 +19245,9 @@ class CDPAWorker:
 
         refreshed = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
         projections = [build(task_id) for task_id in sorted(refreshed)]
+        # The budget bounds only the stale pass: it starts after the must-do builds
+        # and the pass always builds one task, so rolling refresh still progresses
+        # when the must-do builds alone exceed the budget.
         stale_started = time.monotonic()
         stale_done = 0
         for task_id in stale_ids:

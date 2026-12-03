@@ -226,6 +226,29 @@ class TaskProjection:
     private: dict[str, Any]
 
 
+def _endpoint_id(value: object) -> str | None:
+    return str(value or "").strip() or None
+
+
+def task_lookup_endpoints(raw: Mapping[str, Any]) -> frozenset[str]:
+    """Endpoint ids _roles() checks against endpoint_connected for this task.
+
+    The single reader of endpoint_connected is _roles(): for every role it uses
+    the role's endpoint, else the task's endpoint. A change of
+    endpoint_connected for an endpoint outside this set cannot change the
+    task's projection.
+    """
+    source = raw.get("roles") if isinstance(raw.get("roles"), Mapping) else {}
+    task_endpoint = _endpoint_id(raw.get("browser_endpoint_id"))
+    return frozenset(
+        endpoint
+        for value in source.values()
+        if isinstance(value, Mapping)
+        for endpoint in [_endpoint_id(value.get("browser_endpoint_id")) or task_endpoint]
+        if endpoint is not None
+    )
+
+
 def _roles(
     raw: Mapping[str, Any],
     browser_pages: Sequence[Mapping[str, Any]],
@@ -242,13 +265,13 @@ def _roles(
         pages[(endpoint_key, page_key)] = page
         candidates.setdefault(page_key, []).append(page)
     source = raw.get("roles") if isinstance(raw.get("roles"), Mapping) else {}
-    task_endpoint = str(raw.get("browser_endpoint_id") or "").strip() or None
+    task_endpoint = _endpoint_id(raw.get("browser_endpoint_id"))
     result: list[dict[str, Any]] = []
     for logical_role, value in source.items():
         if not isinstance(value, Mapping):
             continue
         page_id = str(value.get("page_id") or "") or None
-        role_endpoint = str(value.get("browser_endpoint_id") or "").strip() or None
+        role_endpoint = _endpoint_id(value.get("browser_endpoint_id"))
         lookup_endpoint = role_endpoint or task_endpoint
         page = None
         if page_id:
@@ -1479,6 +1502,34 @@ def _writer_maintenance_projection(
         "uncovered_roles": sorted(uncovered), "bindings": rows,
         "scope": "controller_writer_authority",
     }
+
+
+def writer_maintenance_projections(
+    tasks: Sequence[Mapping[str, Any]], evidence: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """task_id -> _writer_maintenance_projection for every task that has one.
+
+    build_task_projection reads the global evidence only through that function,
+    and it yields None unless the task is STOPPED. Each task is evaluated with
+    only its own bindings, which is exactly the subset the function filters to,
+    so the result equals the full-evidence call without rescanning all bindings.
+    """
+    base = dict(evidence) if isinstance(evidence, Mapping) else {}
+    bindings = base.get("bindings") or []
+    by_task: dict[str, list[Any]] = {}
+    for binding in bindings if isinstance(bindings, (list, tuple)) else ():
+        if isinstance(binding, Mapping) and isinstance(binding.get("task_id"), str):
+            by_task.setdefault(binding["task_id"], []).append(binding)
+    result: dict[str, dict[str, Any]] = {}
+    for task in tasks:
+        if task.get("status") != "STOPPED":
+            continue
+        task_id = task.get("task_id")
+        scoped = {**base, "bindings": by_task.get(task_id, []) if isinstance(task_id, str) else []}
+        value = _writer_maintenance_projection(task, scoped)
+        if value is not None and isinstance(task_id, str):
+            result[task_id] = value
+    return result
 
 
 def browser_queue_task_ids(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:

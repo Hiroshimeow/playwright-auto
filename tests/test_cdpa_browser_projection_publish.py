@@ -74,16 +74,9 @@ def test_ten_idle_publishes_measurement(harness):
     assert total == harness.count
 
 
-@pytest.mark.parametrize(
-    "changed",
-    [
-        {"connected": False},
-        {"endpoint_connected": {"9222": False}},
-    ],
-)
-def test_input_change_forces_full_rebuild(harness, changed):
+def test_browser_connected_change_forces_full_rebuild(harness):
     harness.publish(_inventory("t1"))
-    assert harness.publish(_inventory("t2", **changed)) == harness.count
+    assert harness.publish(_inventory("t2", connected=False)) == harness.count
 
 
 def test_registry_manifest_change_forces_rebuild_on_next_publish(harness):
@@ -155,11 +148,11 @@ def test_running_task_resave_measurement(harness):
     assert harness.calls == ["task-proj-a"] * 10  # dd40ace: 10 * N full rebuilds
 
 
-def test_task_added_or_removed_forces_full_rebuild(harness):
+def test_task_removed_forces_full_rebuild(harness):
     harness.publish(_inventory("t1"))
     extra = harness.store.create_task("late", requested_team="late", task_id="task-proj-late")
-    harness.worker.registry.update_task(extra, now=0.0)
-    assert harness.publish(_inventory("t2")) == harness.count + 1
+    harness.worker.registry.update_task({**extra, "status": "RUNNING"}, now=0.0)
+    harness.publish(_inventory("t2"))
     del harness.worker.registry.tasks_by_id["task-proj-late"]
     assert harness.publish(_inventory("t3")) == harness.count
 
@@ -281,11 +274,8 @@ def test_incremental_page_projection_equals_fresh_full_build_for_all_tasks(paged
     assert _all_details(paged) == incremental
 
 
-@pytest.mark.parametrize(
-    "changed", [{"connected": False}, {"endpoint_connected": {"9222": False}}]
-)
-def test_connectivity_change_still_forces_full_rebuild(paged, changed):
-    assert paged.publish(_inventory("t1", pages=paged.pages, **changed)) == paged.count
+def test_connectivity_change_still_forces_full_rebuild(paged):
+    assert paged.publish(_inventory("t1", pages=paged.pages, connected=False)) == paged.count
 
 
 def test_waiting_order_change_reprojects_waiting_tasks_only(paged, monkeypatch):
@@ -296,17 +286,6 @@ def test_waiting_order_change_reprojects_waiting_tasks_only(paged, monkeypatch):
     )
     paged.publish(_inventory("t1", pages=paged.pages))
     assert sorted(paged.calls) == sorted(paged.waiting)
-
-
-def test_maintenance_evidence_change_forces_full_rebuild(paged, monkeypatch):
-    _replace(paged, "task-proj-2", status="STOPPED", updated_at="2099-02-01T00:00:00+00:00")
-    paged.publish(_inventory("t1", pages=paged.pages))
-    paged.calls.clear()
-    monkeypatch.setattr(
-        paged.worker, "_writer_maintenance_evidence",
-        lambda tasks: {"bindings": [{"binding_id": "b1", "task_id": "task-proj-2"}]},
-    )
-    assert paged.publish(_inventory("t2", pages=paged.pages)) == paged.count
 
 
 def test_allowed_roots_change_forces_full_rebuild(paged, tmp_path):
@@ -465,7 +444,6 @@ def test_stale_refresh_projects_at_least_one_task_even_if_one_build_exceeds_the_
 def test_every_stale_task_is_eventually_refreshed_under_a_tight_budget(harness, monkeypatch):
     _go_stale(harness, 30)
     _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
-    harness.clock["now"] -= 0  # each build advances the fake clock; staleness persists
     refreshed: list[str] = []
     for i in range(60):
         harness.calls.clear()
@@ -513,3 +491,272 @@ def test_projected_at_is_pruned_to_current_task_ids_on_full_rebuild(harness):
     del harness.worker.registry.tasks_by_id["task-proj-2"]
     harness.publish(_inventory("t1"))
     assert set(harness.worker._projection_projected_at) == set(harness.worker.registry.tasks_by_id)
+
+
+# --- cp22g: maintenance evidence, endpoints and new tasks re-project narrowly --
+
+def _equals_fresh_full_build(harness):
+    """Stored projections of ALL tasks equal a fresh full build with current inputs."""
+    incremental = _all_details(harness)
+    worker = harness.worker
+    tasks, waiting_order, evidence = worker._projection_inputs()
+    browser = worker._browser_projection
+    worker._upsert_task_projections(
+        tasks, waiting_order, evidence, set(worker.registry.tasks_by_id),
+        browser_pages=browser["pages"], browser_connected=browser["connected"],
+        endpoint_connected=browser["endpoint_connected"],
+    )
+    assert _all_details(harness) == incremental
+    return incremental
+
+
+def _find_key(node, key):
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        children = node.values()
+    elif isinstance(node, list):
+        children = node
+    else:
+        return None
+    for child in children:
+        found = _find_key(child, key)
+        if found is not None:
+            return found
+    return None
+
+
+def _calm(harness, *task_ids):
+    """RUNNING tasks are in no queue and are not WAITING."""
+    for task_id in task_ids or harness.worker.registry.tasks_by_id:
+        _replace(harness, task_id, status="RUNNING", updated_at=f"2090-01-01T00:00:00+00:00-{task_id}")
+
+
+def _add_task(harness, task_id, **fields):
+    team = fields.pop("team", task_id)
+    created = harness.store.create_task("late", requested_team=team, task_id=task_id)
+    state = {**created, "status": "RUNNING", "team": team,
+             "updated_at": "2095-01-01T00:00:00+00:00", **fields}
+    return harness.worker.registry.update_task(state, now=0.0)
+
+
+STOPPED_IDS = ("task-proj-0", "task-proj-1", "task-proj-2")
+
+
+def _binding(task_id, role="WRITER"):
+    return {"binding_id": f"b-{task_id}", "task_id": task_id, "role_key": role, "binding_status": "open"}
+
+
+@pytest.fixture
+def stopped(harness, monkeypatch):
+    """Three STOPPED tasks with writer-stop evidence; task-proj-a is RUNNING."""
+    _calm(harness, "task-proj-a")
+    for task_id in STOPPED_IDS:
+        _replace(
+            harness, task_id, status="STOPPED", cleanup={"phase": "writer_stop_pending"},
+            updated_at=f"2090-01-01T00:00:00+00:00-{task_id}",
+        )
+    harness.evidence = {
+        "bindings": [_binding(task_id) for task_id in STOPPED_IDS],
+        "leases": {}, "page_claims": {}, "quarantine": {},
+        "attempts_by_binding": {}, "commands_by_id": {},
+    }
+    monkeypatch.setattr(harness.worker, "_writer_maintenance_evidence", lambda tasks: harness.evidence)
+    harness.publish(_inventory("t0"))
+    harness.calls.clear()
+    return harness
+
+
+def test_maintenance_evidence_change_reprojects_only_the_task_whose_result_changed(stopped):
+    bindings = [_binding("task-proj-0", "REVIEW"), *map(_binding, STOPPED_IDS[1:])]
+    stopped.evidence = {**stopped.evidence, "bindings": bindings}
+    stopped.publish(_inventory("t1"))
+    assert stopped.calls == ["task-proj-0"]
+    detail = _equals_fresh_full_build(stopped)
+    assert _find_key(detail["task-proj-0"], "writer_maintenance")["bindings"][0]["role"] == "REVIEW"
+
+
+def test_maintenance_evidence_change_outside_every_stopped_result_reprojects_nothing(stopped):
+    # A lease and a binding of the RUNNING task, plus a lease no STOPPED binding reads.
+    stopped.evidence = {
+        **stopped.evidence,
+        "bindings": [*stopped.evidence["bindings"], _binding("task-proj-a")],
+        "leases": {"key-a": {"owner_binding_id": "b-task-proj-a"}},
+    }
+    assert stopped.publish(_inventory("t1")) == 0
+    _equals_fresh_full_build(stopped)
+
+
+def test_maintenance_evidence_becoming_unavailable_reprojects_only_tasks_whose_result_changed(stopped):
+    stopped.evidence = None
+    stopped.publish(_inventory("t1"))
+    # With no evidence a writer_stop_pending task still reports "pending", but with no bindings.
+    assert sorted(stopped.calls) == sorted(STOPPED_IDS)
+    _equals_fresh_full_build(stopped)
+
+
+@pytest.fixture
+def endpointed(harness):
+    """Tasks reading endpoint 9222 (a), 9333 by role (0), 9333 by task fallback (1), none (2)."""
+    _calm(harness)
+    _replace(harness, "task-proj-a", roles={"WRITER": {"browser_endpoint_id": "9222", "page_id": "page-1"}})
+    _replace(harness, "task-proj-0", roles={"WRITER": {"browser_endpoint_id": "9333"}})
+    _replace(harness, "task-proj-1", browser_endpoint_id="9333", roles={"WRITER": {"status": "idle"}})
+    _replace(harness, "task-proj-2", roles={"WRITER": {"status": "idle"}})
+    harness.publish(_inventory("t0"))
+    harness.calls.clear()
+    return harness
+
+
+def test_endpoint_gaining_one_endpoint_reprojects_only_tasks_looking_it_up(endpointed):
+    endpointed.publish(_inventory("t1", endpoint_connected={"9222": True, "9333": True}))
+    assert sorted(endpointed.calls) == ["task-proj-0", "task-proj-1"]
+    detail = _equals_fresh_full_build(endpointed)
+    assert _find_key(detail["task-proj-0"], "online") is False
+
+
+def test_endpoint_flip_reprojects_only_that_endpoints_tasks(endpointed):
+    endpointed.publish(_inventory("t1", endpoint_connected={"9222": False}))
+    assert endpointed.calls == ["task-proj-a"]
+    _equals_fresh_full_build(endpointed)
+
+
+def test_endpoint_connected_none_to_mapping_and_back_forces_full_rebuild(harness):
+    _calm(harness)
+    harness.publish({**_inventory("t0"), "endpoint_connected": None})
+    assert harness.publish(_inventory("t1")) == harness.count
+    assert harness.publish({**_inventory("t2"), "endpoint_connected": None}) == harness.count
+    _equals_fresh_full_build(harness)
+
+
+@pytest.fixture
+def calm(harness):
+    _calm(harness)
+    harness.publish(_inventory("t0"))
+    harness.calls.clear()
+    return harness
+
+
+def test_added_task_reprojects_only_itself_and_its_readers(calm):
+    _add_task(calm, "task-new", depends_on_task_ids=["task-proj-0"])
+    calm.publish(_inventory("t1"))
+    assert calm.calls == ["task-new"]
+    _equals_fresh_full_build(calm)
+
+
+def test_added_task_reprojects_a_task_already_depending_on_its_id(calm):
+    _replace(calm, "task-proj-1", depends_on_task_ids=["task-new"])
+    calm.publish(_inventory("t1"))
+    calm.calls.clear()
+    _add_task(calm, "task-new")
+    calm.publish(_inventory("t2"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-1"]
+    detail = _equals_fresh_full_build(calm)
+    assert _find_key(detail["task-proj-1"], "dependency_diagnostics")["missing"] == []
+
+
+def test_added_replacement_task_reprojects_the_replaced_task(calm):
+    _add_task(calm, "task-new", replaces_task_id="task-proj-2")
+    calm.publish(_inventory("t1"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-2"]
+    detail = _equals_fresh_full_build(calm)
+    assert _find_key(detail["task-proj-2"], "replacement_task_id") == "task-new"
+    assert _find_key(detail["task-proj-2"], "immutable_history") is True
+
+
+def test_added_task_in_an_existing_team_reprojects_the_team(calm):
+    team = calm.worker.registry.tasks_by_id["task-proj-0"]["team"]
+    _add_task(calm, "task-new", team=team)
+    calm.publish(_inventory("t1"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-0"]
+    _equals_fresh_full_build(calm)
+
+
+def test_added_task_named_in_a_waiting_reason_reprojects_that_task(calm):
+    _replace(calm, "task-proj-2", waiting_reason="waiting for task-new to start")
+    calm.publish(_inventory("t1"))
+    calm.calls.clear()
+    _add_task(calm, "task-new", team="renamed-team")
+    calm.publish(_inventory("t2"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-2"]
+    _equals_fresh_full_build(calm)
+
+
+def test_added_task_reprojects_the_queue_it_joins(calm):
+    _replace(calm, "task-proj-0", status="INBOX", updated_at="2091-01-01T00:00:00+00:00")
+    calm.publish(_inventory("t1"))
+    calm.calls.clear()
+    _add_task(calm, "task-new", status="INBOX")
+    calm.publish(_inventory("t2"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-0"]
+    _equals_fresh_full_build(calm)
+
+
+# --- N1/N2/N3/N4 findings of the cp22f review --------------------------------
+
+def test_dependency_completing_without_an_affected_publish_reprojects_waiting_dependent(harness):
+    _replace(harness, "task-proj-0", status="RUNNING", updated_at="2090-01-01T00:00:00+00:00")
+    _replace(harness, "task-proj-1", status="WAITING", depends_on_task_ids=["task-proj-0"],
+             updated_at="2090-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t0"))
+    stale = _find_key(harness.worker.runtime_db.get_task_detail("task-proj-1"), "dependency_diagnostics")
+    assert stale["ready"] is False
+    _replace(harness, "task-proj-0", status="DONE", updated_at="2091-01-01T00:00:00+00:00")
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    assert "task-proj-1" in harness.calls
+    detail = _equals_fresh_full_build(harness)
+    assert _find_key(detail["task-proj-1"], "dependency_diagnostics")["ready"] is True
+
+
+def test_replacer_arriving_through_a_changed_task_reprojects_the_replaced_task(calm):
+    _replace(calm, "task-proj-0", replaces_task_id="task-proj-2", updated_at="2096-01-01T00:00:00+00:00")
+    calm.publish(_inventory("t1"))
+    assert sorted(calm.calls) == ["task-proj-0", "task-proj-2"]
+    _equals_fresh_full_build(calm)
+
+
+def test_must_do_builds_over_budget_still_leave_one_stale_build(harness, monkeypatch):
+    _go_stale(harness, 8)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
+    _replace(harness, "task-proj-a", updated_at="2099-01-01T00:00:00+00:00")  # must-do work
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    # The changed task alone exceeds the budget; the stale pass still builds one task.
+    assert len(harness.calls) == 2
+    assert harness.calls[0] == "task-proj-a"
+
+
+def test_waiting_task_referencing_a_changed_page_does_not_reproject_other_waiting_tasks(harness):
+    _replace(harness, "task-proj-1", status="WAITING", updated_at="2098-01-01T00:00:00+00:00",
+             roles={"WRITER": {"page_id": "page-3", "browser_endpoint_id": "9222"}})
+    _replace(harness, "task-proj-2", status="WAITING", updated_at="2098-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t0", pages=[_page("page-3")]))
+    harness.calls.clear()
+    harness.publish(_inventory("t1", pages=[_page("page-3", "https://chatgpt.com/c/moved")]))
+    assert harness.calls == ["task-proj-1"]
+
+
+def test_affected_publish_queue_change_is_not_rebuilt_by_the_next_idle_inventory(harness):
+    _make_inbox(harness, *QUEUE_IDS)
+    harness.publish(_inventory("t0"))
+    positions = {t: _queue_position(harness, t) for t in QUEUE_IDS}
+    leader = min(positions, key=positions.get)
+    # In-place edit: same dict and updated_at, so only the queue order differs.
+    harness.worker.registry.tasks_by_id[leader]["status"] = "RUNNING"
+    harness.worker._publish_affected({leader})
+    assert sorted(_queue_position(harness, t) for t in QUEUE_IDS if t != leader) == [1, 2, 3]
+    harness.calls.clear()
+    assert harness.publish(_inventory("t1")) == 0
+
+
+def test_added_independent_generation_reprojects_its_agent_siblings(calm):
+    meta = {"agent_key": "agent-x", "agent_generation": 1}
+    _replace(calm, "task-proj-0", independent=dict(meta), updated_at="2096-01-01T00:00:00+00:00")
+    calm.publish(_inventory("t1"))
+    calm.calls.clear()
+    _add_task(calm, "task-new", independent={**meta, "agent_generation": 2})
+    calm.publish(_inventory("t2"))
+    assert sorted(calm.calls) == ["task-new", "task-proj-0"]
+    detail = _equals_fresh_full_build(calm)
+    assert len(_find_key(detail["task-proj-0"], "independent_history")) == 2
