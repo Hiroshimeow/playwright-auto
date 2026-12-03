@@ -1068,12 +1068,10 @@ class CDPATabActions:
         if selected:
             if preserve_previous_context:
                 snapshot = await ChatGPTPage(selected[0]).snapshot()
-                if (
-                    snapshot.page_id == record.get("page_id")
-                    or snapshot.manual_input_pending or snapshot.messages
-                    or snapshot.logical_turn_ids or snapshot.stop_visible or snapshot.transport_active
-                ):
-                    raise ManualInputPendingError("Fresh continuation would discard existing page context")
+                raise ManualInputPendingError(
+                    f"Fresh continuation is blocked by existing role tab {snapshot.page_id!r}. "
+                    "The tab and its context were preserved."
+                )
             await self.close_team(role_scope, preflighted_pages=selected)
             if await self.preflight_role(role_scope, logical_role):
                 raise TeamCloseError("fresh chat could not close the previous owned role tab")

@@ -12990,7 +12990,7 @@ class CDPAWorker:
                 action="reacquire_sending_role",
                 reason_code="manual_composer_conflict",
                 reason=sanitize_exception(exc),
-                next_safe_action="Preserve the composer; do not open another replacement tab.",
+                next_safe_action="Preserve the existing tab and its composer input.",
             )
             return None
         except ProviderChallengeError as exc:

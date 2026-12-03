@@ -4677,29 +4677,64 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
 
 @pytest.mark.parametrize("previous_page_id", ["original-page", "unstarted-replacement"])
 def test_lost_sending_fresh_admission_preserves_previous_context(tmp_path, monkeypatch, previous_page_id):
-    _, state, worker, *_ = _prepare_sending_record(tmp_path, task_id="task-fresh-admission")
-    state["roles"]["PLAN"]["page_id"] = "original-page"
-    actions = CDPATabActions(SimpleNamespace(), worker.config)
-    previous_page = object()
-    actions.preflight_role = AsyncMock(return_value=[previous_page])
-    actions.close_team = AsyncMock()
+    store, state, worker, path, hop, ledger, _, original, _ = _prepare_lost_sending_record(
+        tmp_path, task_id="task-fresh-admission",
+        error="ComposerConflictError: composer changed or became unavailable inside the atomic send boundary",
+    )
+    _resume_writer_attempt(worker, state, hop, original.page_id, "intent_recorded", provisional=True)
+    role = state["roles"]["PLAN"]
+    role["binding_id"] = "stable-role-binding"
+    store.save(path, state)
+    selected_id = original.page_id if previous_page_id == "original-page" else previous_page_id
+    page = SimpleNamespace(url="https://chatgpt.com/", closed=False, attachments=())
+    page.is_closed = lambda: page.closed
+
+    async def close():
+        page.closed = True
+        page.attachments = ()
+
+    page.close = AsyncMock(side_effect=close)
+    actions = CDPATabActions(SimpleNamespace(pages=[page]), worker.config)
+    actions.locate_owned = AsyncMock(return_value=None)
+    monkeypatch.setattr(actions_module, "inspect_page_metadata", AsyncMock(return_value={
+        "page_id": selected_id, "binding_id": role["binding_id"], "role": role["physical_role"],
+        "team": state["team"], "task_id": state["task_id"],
+    }))
     snapshot = SimpleNamespace(
-        page_id=previous_page_id,
-        manual_input_pending=previous_page_id == "unstarted-replacement",
+        page_id=selected_id,
+        manual_input_pending=False,
         messages=(),
         logical_turn_ids=(),
         stop_visible=False,
         transport_active=False,
     )
+
+    async def snapshot_then_attach():
+        # Snapshot is already empty when a manual attachment arrives.
+        page.attachments = ("operator-draft.pdf",)
+        return snapshot
+
+    take_snapshot = AsyncMock(side_effect=snapshot_then_attach)
     monkeypatch.setattr(actions_module, "ChatGPTPage", lambda page: SimpleNamespace(
-        snapshot=AsyncMock(return_value=snapshot),
+        snapshot=take_snapshot,
     ))
-    with pytest.raises(ManualInputPendingError):
-        asyncio.run(actions.fresh_chat(
-            state, "PLAN", url="https://chatgpt.com/", clean_for_send=True,
-            preserve_previous_context=True,
-        ))
-    actions.close_team.assert_not_awaited()
+    monkeypatch.setattr(actions_module, "action_delay", AsyncMock())
+    monkeypatch.setattr(actions_module, "random_delay", AsyncMock())
+    open_role = AsyncMock(side_effect=RuntimeError("fixture does not allocate a new browser page"))
+    monkeypatch.setattr(actions_module, "ChatGPTWorkspace", lambda: SimpleNamespace(open_role=open_role))
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: actions)
+    durable = ledger.path.read_bytes()
+    recovered = asyncio.run(worker.advance(path, actions.browser_context))
+    control = recovered["controls"][-1]
+
+    take_snapshot.assert_awaited_once()
+    assert page.attachments == ("operator-draft.pdf",)
+    page.close.assert_not_awaited()
+    open_role.assert_not_awaited()
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "manual_composer_conflict"
+    assert selected_id in control["result"]["reason"]
+    assert ledger.path.read_bytes() == durable
 
 
 def test_lost_sending_replacement_persists_admission_and_releases_gate_before_send(
