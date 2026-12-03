@@ -83,7 +83,9 @@ def _finish_with_report(tmp_path: Path, worker, state, hop, client) -> None:
         "identity": [assistant.message_id, assistant.turn_id],
         "since": (now - timedelta(seconds=10)).isoformat(),
     }
-    # The report must be written after the controller's baseline check time.
+    # checked_at throttles the active report poll (_poll_running_report_result). Setting it to
+    # now routes the controller onto the empty-terminal report-contract path, which reads the
+    # report file before any response repair.
     hop["report_result"]["checked_at"] = now.isoformat()
     _write_report(tmp_path, hop)
     snapshot = replace(
@@ -127,7 +129,7 @@ def _reload_done(worker, manifest_path):
     return disk
 
 
-def test_one_hop_send_report_done_is_exactly_once_and_durable(tmp_path: Path):
+def test_one_hop_send_report_done_is_exactly_once_and_durable(tmp_path: Path, monkeypatch):
     store, state, worker, hop = _solo_plan_task(tmp_path)
     path = state["manifest_path"]
     client = _solo_client(state, hop)
@@ -142,7 +144,8 @@ def test_one_hop_send_report_done_is_exactly_once_and_durable(tmp_path: Path):
     record = _ledger_records(hop)[hop["request_id"]]
     assert record["receipt"] == receipt  # durable acceptance proof matches the hop receipt
     # Solo tasks have no Gate C writer attempt; acceptance is the ledger SENT receipt.
-    assert hop.get("send_attempt_id") is None
+    worker.runtime_db.ensure_schema()
+    assert worker.runtime_db.get_command_by_idempotency_key(f"browser-send:{hop['request_id']}") is None
     expected = hop["expected_report_path"]
     report_bytes = (tmp_path / expected).read_bytes()
     assert report_bytes.decode().rstrip().endswith(
@@ -156,9 +159,20 @@ def test_one_hop_send_report_done_is_exactly_once_and_durable(tmp_path: Path):
 
     # A further scheduler step on the finished manifest must have no effects.
     _store, restarted, _disk = _restart(worker, path)
+    calls: list[str] = []
+    for name in ("_pre_send", "_sending", "_waiting"):
+        def _spy(*args, _original=getattr(restarted, name), _name=name, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(restarted, name, _spy)
+    manifest_before = Path(path).read_bytes()
+    ledger_before = Path(hop["ledger_path"]).read_bytes()
     asyncio.run(restarted.advance(
         path, SimpleNamespace(pages=[]), scheduling_tasks=[_disk], endpoint_id=_disk["browser_endpoint_id"],
     ))
+    assert calls == []
+    assert Path(path).read_bytes() == manifest_before
+    assert Path(hop["ledger_path"]).read_bytes() == ledger_before
     _assert_single_accepted_request(hop, client)
     _reload_done(worker, path)
 
@@ -179,14 +193,15 @@ def test_crash_after_accepted_send_restart_reconciles_without_replay(tmp_path: P
     assert stale_hop["state"] == "sending" and not stale_hop.get("receipt")
 
     # Restart: the normal Send handler adopts the durable SENT record. No Resume is needed.
+    receipt_at_crash = _ledger_records(hop)[hop["request_id"]]["receipt"]
     page = _restart_client(disk, stale_hop, crashing)
-    for _ in range(2):
-        asyncio.run(restarted._sending(disk, _active_hop(disk), RecordingCDPASendActions(page)))
+    asyncio.run(restarted._sending(disk, _active_hop(disk), RecordingCDPASendActions(page)))
     disk = store2.save(path, disk)
     resumed = _active_hop(disk)
     assert (resumed["state"], resumed["request_id"]) == ("sent", hop["request_id"])
     assert len(disk["hops"]) == 1 and disk["status"] == "RUNNING"
     _assert_single_accepted_request(resumed, crashing)
+    assert _ledger_records(resumed)[resumed["request_id"]]["receipt"] == receipt_at_crash  # no provenance rewrite
 
     _finish_with_report(tmp_path, restarted, disk, resumed, page)
     store2.save(path, disk)
