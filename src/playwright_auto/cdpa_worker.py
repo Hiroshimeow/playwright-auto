@@ -8323,6 +8323,7 @@ class CDPAWorker:
         self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
         record: DurableRequestRecord, slot: str, command: Mapping[str, Any] | None,
         *, allowed_states: set[str], receipt: SendReceipt | None = None,
+        restore_successor: bool = False,
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
         from .cdpa_conversations import ConversationLeaseError
 
@@ -8334,7 +8335,6 @@ class CDPAWorker:
             command is None or command["idempotency_key"] != slot
             or command["kind"] != "browser_send" or command["task_id"] != state["task_id"]
             or not isinstance(attempt, Mapping) or attempt.get("attempt_id") != command["command_id"]
-            or hop.get("send_attempt_id") not in {None, command["command_id"]}
             or attempt.get("state") not in allowed_states
             or not prompt or attempt.get("text_hash") != _sha(prompt)
             or hop.get("prompt_sha256") != attempt["text_hash"]
@@ -8345,27 +8345,33 @@ class CDPAWorker:
             }
             or record.request_id != hop["request_id"]
             or record.binding is None or record.role != record.binding.role
-            or hop.get("writer_lease_epoch") not in {None, attempt.get("lease_epoch")}
+            or not restore_successor and (
+                hop.get("send_attempt_id") not in {None, command["command_id"]}
+                or hop.get("writer_lease_epoch") not in {None, attempt.get("lease_epoch")}
+            )
         ):
             raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The request has no exact matching writer attempt")
         binding_id = str(attempt.get("owner_binding_id") or "")
         terminal = attempt["state"] in {"accepted", "reconciled_accepted"}
         if terminal and record.status is not RequestStatus.SENT:
             raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Accepted attempt has no durable SENT record")
-        # Acceptance must fence the writer before writing SENT. Absence has
-        # no preceding ledger write, so its transition owns the lease check.
-        binding = writer.get_binding(binding_id, send_attempt=attempt if receipt and not terminal else None)
+        # Fence the writer before writing SENT or reconstructing its manifest projection.
+        binding = writer.get_binding(
+            binding_id, send_attempt=attempt if not terminal and (receipt or restore_successor) else None,
+        )
         if (
             binding.get("task_id") != state["task_id"] or binding.get("role_key") != role
             or binding.get("page_target_identity") != record.binding.page_id
             or (receipt and receipt.conversation_id and binding.get("canonical_conversation_id")
                 not in {None, receipt.conversation_id})
-            or hop.get("conversation_binding_id") not in {None, binding_id}
-            or role_record.get("conversation_binding_id") not in {None, binding_id}
             or binding.get("temporary_chat") is not (state.get("conversation_mode") == "temporary")
-            or binding["temporary_chat"] and (
-                not role_record.get("temporary_document_id")
-                or role_record["temporary_document_id"] != binding.get("temporary_document_id")
+            or not restore_successor and (
+                hop.get("conversation_binding_id") not in {None, binding_id}
+                or role_record.get("conversation_binding_id") not in {None, binding_id}
+                or binding["temporary_chat"] and (
+                    not role_record.get("temporary_document_id")
+                    or role_record["temporary_document_id"] != binding.get("temporary_document_id")
+                )
             )
         ):
             raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "The request does not match the exact writer binding")
@@ -12748,6 +12754,88 @@ class CDPAWorker:
         )
         return writer, lease, attempt
 
+    @staticmethod
+    def _project_lost_sending_writer(
+        role_record: dict[str, Any], hop: dict[str, Any],
+        binding: Mapping[str, Any], attempt: Mapping[str, Any],
+    ) -> None:
+        role_record["conversation_binding_id"] = binding["binding_id"]
+        if binding["temporary_chat"]:
+            role_record["temporary_document_id"] = binding["temporary_document_id"]
+        hop.update(
+            conversation_binding_id=binding["binding_id"],
+            send_attempt_id=attempt["attempt_id"],
+            writer_lease_epoch=attempt["lease_epoch"],
+            writer_identity_key=attempt["writer_identity_key"],
+        )
+
+    def _restore_lost_sending_projection(
+        self, state: dict[str, Any], hop: dict[str, Any], control: dict[str, Any],
+        record: DurableRequestRecord, slot: str, command: Mapping[str, Any] | None,
+        prior_absence: Mapping[str, Any] | None,
+    ) -> None:
+        from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
+
+        role = hop["target_role"]
+        role_record = state["roles"][role]
+        writer = ConversationWriterLease(self.runtime_db)
+        try:
+            predecessor = (prior_absence or {}).get("payload", {}).get("send_attempt", {})
+            old_binding_id = predecessor.get("owner_binding_id")
+            if (
+                record.error != _SENDING_CONTINUATION_STARTED or record.attempts != 1
+                or record.files or record.accepted_at is not None
+                or record.role != hop["physical_role"] or record.role != role_record["physical_role"]
+                or not old_binding_id or hop.get("send_attempt_id") != predecessor.get("attempt_id")
+                or hop.get("writer_lease_epoch") != predecessor.get("lease_epoch")
+                or hop.get("writer_identity_key") not in {None, predecessor.get("writer_identity_key")}
+                or hop.get("conversation_binding_id") != old_binding_id
+                or role_record.get("conversation_binding_id") != old_binding_id
+            ):
+                raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The lost-page Send has no exact retired projection")
+            attempt, binding = self._gate_c_exact_request_attempt(
+                writer, state, hop, record, slot, command,
+                allowed_states={"intent_recorded"}, restore_successor=True,
+            )
+            original = writer.get_binding(old_binding_id)
+            endpoint_id = self._execution_endpoint_id(state, role)
+            if (
+                predecessor.get("text_hash") != attempt["text_hash"]
+                or original["binding_status"] != "sealed"
+                or original["task_id"] != state["task_id"] or original["role_key"] != role
+                or original["page_target_identity"] != role_record.get("page_id")
+                or binding["page_target_identity"] == original["page_target_identity"]
+                or not binding["verified_new_chat"]
+                or binding["endpoint_id"] != endpoint_id or original["endpoint_id"] != endpoint_id
+                or hop.get("browser_endpoint_id") not in {None, endpoint_id}
+                or binding["temporary_chat"] and (
+                    original["temporary_document_id"] != role_record.get("temporary_document_id")
+                    or not binding["temporary_document_id"]
+                    or binding["temporary_document_id"] == original["temporary_document_id"]
+                )
+            ):
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "The retired and successor bindings do not match the lost-page Send")
+        except ConversationLeaseError as exc:
+            self._require_resume_recovery(
+                state, control, action="none", reason_code=exc.code, reason=sanitize_exception(exc),
+                next_safe_action="Preserve the exact pages and request. Do not Send again.",
+            )
+            return
+
+        # The marker precedes the manifest save, which precedes the click.
+        # Restore ownership only. Ordinary Resume still requires positive acceptance.
+        role_record.update(
+            page_id=binding["page_target_identity"], page_url=binding["conversation_url"], context_source="fresh",
+        )
+        role_record.pop("bootstrap_source_donor", None)
+        hop["conversation_url"] = binding["conversation_url"]
+        self._project_lost_sending_writer(role_record, hop, binding, attempt)
+        self._require_resume_recovery(
+            state, control, action="none", reason_code="sending_provenance_ambiguous",
+            reason="The exact successor was restored after interruption before its Send.",
+            next_safe_action="Preserve the successor page and request. Resume can check for positive acceptance evidence without replay.",
+        )
+
     async def _recover_lost_sending_nonacceptance(
         self,
         state: dict[str, Any],
@@ -12790,6 +12878,8 @@ class CDPAWorker:
         click_callback = {}
         if writer is not None:
             try:
+                if persist_admission is None:
+                    raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Gate C replacement Send requires manifest persistence")
                 if (
                     binding.page_id != acquired.page_id or binding.page_id == record.binding.page_id
                     or baseline.message_ids or baseline.logical_turn_ids
@@ -12822,15 +12912,7 @@ class CDPAWorker:
         )
         if writer is not None:
             self._record_acquired(state, role, projection)
-            role_record["conversation_binding_id"] = lease["binding_id"]
-            if state.get("conversation_mode") == "temporary":
-                role_record["temporary_document_id"] = lease["temporary_document_id"]
-            hop.update(
-                conversation_binding_id=lease["binding_id"],
-                send_attempt_id=attempt["attempt_id"],
-                writer_lease_epoch=attempt["lease_epoch"],
-                writer_identity_key=attempt["writer_identity_key"],
-            )
+            self._project_lost_sending_writer(role_record, hop, lease, attempt)
         role_record["context_source"] = "fresh"
         role_record.pop("bootstrap_source_donor", None)
         hop["conversation_url"] = getattr(snapshot, "conversation_url", None) or acquired.url
@@ -13865,16 +13947,23 @@ class CDPAWorker:
         # the only admissible acceptance evidence; ambiguity remains fail-closed.
 
         prior_absence = None
-        if (
+        slot, command = "", None
+        team_writer = (
             not is_independent_task(state)
             and str(state.get("workflow_mode") or "team").strip().lower() == "team"
-            and self.runtime_db.path.is_file()
-        ):
-            _, _, predecessors = self._gate_c_send_slot(hop)
+        )
+        if team_writer and self.runtime_db.path.is_file():
+            slot, command, predecessors = self._gate_c_send_slot(hop)
             prior_absence = next((
                 item for item in reversed(predecessors)
                 if item["payload"]["send_attempt"].get("reconciliation_reason") == _LOST_PAGE_ATOMIC_ABSENCE
             ), None)
+        if continuation_started and team_writer and (
+            state["roles"][role].get("page_id") != record.binding.page_id
+            or prior_absence is not None and hop.get("send_attempt_id") != (command or {}).get("command_id")
+        ):
+            self._restore_lost_sending_projection(state, hop, control, record, slot, command, prior_absence)
+            return
         try:
             acquired = await actions.locate_owned(state, role)
         except (RoleOwnershipError, PageOwnershipError) as exc:
@@ -13904,6 +13993,17 @@ class CDPAWorker:
                     "If the prompt was sent, repair the record without resuming Fresh. "
                     "Resume Fresh only after confirming the prompt was never sent on that page."
                 ),
+            )
+            return
+        if (
+            prior_absence is not None and continuation_started and acquired is not None
+            and state.get("conversation_mode") == "temporary"
+            and await self._temporary_document_token(acquired.client) != state["roles"][role].get("temporary_document_id")
+        ):
+            self._require_resume_recovery(
+                state, control, action="none", reason_code="temporary_document_changed",
+                reason="The successor page no longer carries the recorded Temporary Chat document.",
+                next_safe_action="Preserve the exact page and request. Do not Send again.",
             )
             return
         if provisional_session:
@@ -14343,7 +14443,9 @@ class CDPAWorker:
                 return
             if hop_state == "sent":
                 if self._reconcile_pristine_sent_projection(state, hop):
-                    await self._recover_resume_sending(state, hop, control, actions)
+                    await self._recover_resume_sending(
+                        state, hop, control, actions, persist_admission=persist_admission,
+                    )
                     return
                 self._start_wait_budget_from_sent(hop)
                 hop["state"] = "waiting"
