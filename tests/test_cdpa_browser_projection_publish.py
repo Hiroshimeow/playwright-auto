@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 from pathlib import Path
@@ -760,3 +761,173 @@ def test_added_independent_generation_reprojects_its_agent_siblings(calm):
     assert sorted(calm.calls) == ["task-new", "task-proj-0"]
     detail = _equals_fresh_full_build(calm)
     assert len(_find_key(detail["task-proj-0"], "independent_history")) == 2
+
+
+# --- cp22h: terminal endpoint tasks defer, maintenance results are cached ----
+
+def test_independent_task_moving_agent_reprojects_its_old_agent_siblings(harness):
+    for task_id, generation in (("task-proj-0", 1), ("task-proj-1", 2)):
+        _replace(harness, task_id, status="RUNNING",
+                 independent={"agent_key": "ag1", "agent_generation": generation},
+                 updated_at="2090-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t0"))
+    _replace(harness, "task-proj-0", independent={"agent_key": "ag2", "agent_generation": 1},
+             updated_at="2091-01-01T00:00:00+00:00")
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    # The old ag1 sibling reads the mover only through the previous task dict.
+    assert "task-proj-1" in harness.calls
+    _equals_fresh_full_build(harness)
+
+
+def test_replacer_retargeting_reprojects_the_previous_replaced_task(harness):
+    _replace(harness, "task-proj-0", replaces_task_id="task-proj-2", updated_at="2090-01-01T00:00:00+00:00")
+    harness.publish(_inventory("t0"))
+    _replace(harness, "task-proj-0", replaces_task_id="task-proj-a", updated_at="2091-01-01T00:00:00+00:00")
+    harness.calls.clear()
+    harness.publish(_inventory("t1"))
+    assert "task-proj-2" in harness.calls
+    detail = _equals_fresh_full_build(harness)
+    assert _find_key(detail["task-proj-2"], "replacement_task_id") is None
+    assert _find_key(detail["task-proj-a"], "replacement_task_id") == "task-proj-0"
+
+
+TERMINAL_COUNT = 40
+BACK = {"9222": True, "9333": True}
+
+
+@pytest.fixture
+def returning(harness):
+    """One RUNNING task and 40 DONE/STOPPED tasks look up endpoint 9333, which is absent."""
+    _calm(harness)
+    _replace(harness, "task-proj-a", roles={"WRITER": {"browser_endpoint_id": "9333"}})
+    harness.terminal_ids = []
+    for i in range(TERMINAL_COUNT):
+        task_id = f"task-done-{i:02d}"
+        status = "DONE" if i % 2 else "STOPPED"
+        _add_task(harness, task_id, status=status, roles={"WRITER": {"browser_endpoint_id": "9333"}})
+        harness.terminal_ids.append(task_id)
+    harness.count = len(harness.worker.registry.tasks_by_id)
+    harness.publish(_inventory("t0", endpoint_connected={"9222": True}))
+    harness.calls.clear()
+    return harness
+
+
+def test_returning_endpoint_builds_running_task_now_and_defers_terminal_tasks(returning):
+    returning.publish(_inventory("t1", endpoint_connected=BACK))
+    assert "task-proj-a" in returning.calls
+    terminal_built = [t for t in returning.calls if t in returning.terminal_ids]
+    assert 0 < len(terminal_built) <= REFRESH_BATCH < TERMINAL_COUNT
+    assert len(returning.calls) == len(set(returning.calls))
+
+
+def test_deferred_terminal_tasks_all_refresh_within_the_rolling_batches(returning):
+    built: list[str] = []
+    for i in range(math.ceil(TERMINAL_COUNT / REFRESH_BATCH)):
+        returning.publish(_inventory(f"t{i + 1}", endpoint_connected=BACK))
+        built.extend(returning.calls)
+        returning.calls.clear()
+    assert sorted(t for t in built if t in returning.terminal_ids) == sorted(returning.terminal_ids)
+    assert returning.publish(_inventory("t-idle", endpoint_connected=BACK)) == 0
+    _equals_fresh_full_build(returning)
+
+
+def test_deferred_terminal_tasks_are_not_starved_by_repeated_endpoint_flaps(returning):
+    seen: set[str] = set()
+    for i in range(2 * math.ceil(TERMINAL_COUNT / REFRESH_BATCH)):
+        connected = BACK if i % 2 == 0 else {"9222": True}
+        returning.publish(_inventory(f"t{i + 1}", endpoint_connected=connected))
+        seen.update(returning.calls)
+        returning.calls.clear()
+    assert set(returning.terminal_ids) <= seen
+
+
+def test_returning_endpoint_rebuilds_every_non_terminal_task_immediately(harness):
+    _calm(harness)
+    statuses = {"task-proj-a": "RUNNING", "task-proj-0": "PAUSED", "task-proj-1": "BLOCKED", "task-proj-2": "RUNNING"}
+    for task_id, status in statuses.items():
+        _replace(harness, task_id, status=status, roles={"WRITER": {"browser_endpoint_id": "9333"}},
+                 updated_at=f"2092-01-01T00:00:00+00:00-{task_id}")
+    harness.publish(_inventory("t0", endpoint_connected={"9222": True}))
+    harness.calls.clear()
+    harness.publish(_inventory("t1", endpoint_connected=BACK))
+    assert sorted(harness.calls) == sorted(statuses)
+    _equals_fresh_full_build(harness)
+
+
+def test_terminal_task_that_also_references_a_changed_page_is_built_immediately(returning):
+    victim = returning.terminal_ids[0]
+    _replace(returning, victim,
+             roles={"WRITER": {"browser_endpoint_id": "9333", "page_id": "page-9"}},
+             updated_at="2093-01-01T00:00:00+00:00")
+    returning.publish(_inventory("t1", pages=[_page("page-9", endpoint="9333")], endpoint_connected=BACK))
+    returning.calls.clear()
+    returning.publish(_inventory("t2", pages=[_page("page-9", "https://chatgpt.com/c/moved", endpoint="9333")],
+                                 endpoint_connected=BACK))
+    assert victim in returning.calls
+
+
+def test_terminal_task_that_changed_itself_is_built_immediately_when_the_endpoint_returns(returning):
+    victim = returning.terminal_ids[-1]
+    _replace(returning, victim, updated_at="2094-01-01T00:00:00+00:00")
+    returning.publish(_inventory("t1", endpoint_connected=BACK))
+    assert victim in returning.calls
+
+
+@pytest.fixture
+def maintenance_spy(stopped, monkeypatch):
+    spy = []
+    inner = worker_module.writer_maintenance_projections
+
+    def counting(tasks, evidence):
+        spy.append(1)
+        return inner(tasks, evidence)
+
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", counting)
+    stopped.spy = spy
+    return stopped
+
+
+def test_idle_publish_with_equal_evidence_does_not_recompute_maintenance(maintenance_spy):
+    # A fresh but equal evidence object, as the owner returns on every publish.
+    maintenance_spy.evidence = copy.deepcopy(maintenance_spy.evidence)
+    maintenance_spy.publish(_inventory("t1"))
+    maintenance_spy.publish(_inventory("t2"))
+    assert maintenance_spy.spy == []
+    assert maintenance_spy.calls == []
+
+
+def test_changed_evidence_recomputes_maintenance(maintenance_spy):
+    maintenance_spy.evidence = {**maintenance_spy.evidence,
+                                "bindings": [_binding("task-proj-0", "REVIEW"), *map(_binding, STOPPED_IDS[1:])]}
+    maintenance_spy.publish(_inventory("t1"))
+    assert maintenance_spy.spy == [1]
+    assert maintenance_spy.calls == ["task-proj-0"]
+
+
+def test_stopped_identity_or_membership_change_recomputes_maintenance(maintenance_spy):
+    _replace(maintenance_spy, "task-proj-1", updated_at="2099-01-01T00:00:00+00:00")
+    maintenance_spy.publish(_inventory("t1"))
+    assert len(maintenance_spy.spy) == 1
+    _replace(maintenance_spy, "task-proj-1", status="RUNNING", updated_at="2099-02-01T00:00:00+00:00")
+    maintenance_spy.publish(_inventory("t2"))
+    assert len(maintenance_spy.spy) == 2
+    maintenance_spy.publish(_inventory("t3"))
+    assert len(maintenance_spy.spy) == 2
+    _equals_fresh_full_build(maintenance_spy)
+
+
+def test_maintenance_failure_keeps_the_snapshot_logs_and_rebuilds_stopped_tasks(maintenance_spy, monkeypatch, capsys):
+    def boom(tasks, evidence):
+        raise RuntimeError("maintenance exploded")
+
+    working = worker_module.writer_maintenance_projections
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", boom)
+    maintenance_spy.evidence = {**maintenance_spy.evidence, "leases": {"k": {"owner_binding_id": "b-task-proj-0"}}}
+    maintenance_spy.publish(_inventory("t1"))
+    assert "maintenance exploded" in capsys.readouterr().err
+    assert maintenance_spy.worker.runtime_db.get_snapshot("browser")["payload"]["observed_at"] == "t1"
+    assert sorted(maintenance_spy.calls) == sorted(STOPPED_IDS)
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", working)
+    maintenance_spy.publish(_inventory("t2"))
+    _equals_fresh_full_build(maintenance_spy)

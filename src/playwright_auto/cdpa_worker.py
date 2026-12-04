@@ -258,6 +258,9 @@ PROJECTION_REFRESH_BATCH = 25
 # has elapsed, but always refreshes at least one stale task so the rolling
 # refresh keeps progressing. PROJECTION_REFRESH_BATCH stays the hard cap.
 PROJECTION_REFRESH_BUDGET_SECONDS = 0.25
+# Base timestamp (seconds, far before any monotonic clock reading) of tasks whose
+# refresh was deferred; see CDPAWorker._mark_projections_stale.
+_DEFERRED_PROJECTION_EPOCH = -1.0e9
 _LEGACY_CONSECUTIVE_SELF_ROUTE_BLOCK_CODE = "consecutive_self_route_limit"
 _LEGACY_NO_PROGRESS_ROUTE_CYCLE_BLOCK_CODE = "no_progress_route_cycle"
 _AUTONOMOUS_EXECUTION_BUDGET_BLOCK_CODE = "autonomous_execution_budget_exhausted"
@@ -658,12 +661,15 @@ class CDPAWorker:
         self._projection_queue_ids: tuple[str, ...] | None = None
         # task_id -> monotonic time of its last projection (rolling refresh).
         self._projection_projected_at: dict[str, float] = {}
+        self._projection_deferral_seq = 0
         # Held so task-dict ids in the fingerprint cannot be recycled.
         self._projection_task_refs: list[dict[str, Any]] = []
         # Baselines of the per-task and per-endpoint diffs of the inventory publish.
         self._projection_task_ids: frozenset[str] = frozenset()
         self._projection_endpoints: Any = None
         self._projection_maintenance: dict[str, dict[str, Any]] = {}
+        # (evidence, STOPPED task keys) the maintenance map above was computed from.
+        self._projection_maintenance_basis: tuple[Any, dict[str, Any]] | None = None
         self._projection_immutable_ids: set[str] = set()
         self._browser_inventory_task: asyncio.Task[Any] | None = None
         self._browser_connected = False
@@ -18944,7 +18950,6 @@ class CDPAWorker:
         page_index = self._projection_page_index(pages)
         endpoints = copy.deepcopy(normalized.get("endpoint_connected"))
         task_ids = frozenset(str(task.get("task_id") or "") for task in tasks)
-        maintenance = writer_maintenance_projections(tasks, maintenance_evidence)
         # Inputs that every task reads and that cannot be narrowed: a change forces
         # an all-task rebuild. Everything else is diffed per task, per endpoint,
         # per page or per queue in _incremental_projection_ids. The snapshot's own
@@ -18959,17 +18964,26 @@ class CDPAWorker:
             str(task.get("task_id") or ""): (id(task), task.get("updated_at"))
             for task in tasks
         }
+        maintenance = self._maintenance_projection_results(tasks, maintenance_evidence, task_keys)
+        maintenance_failed = maintenance is None
+        if maintenance is None:
+            maintenance = self._projection_maintenance
         now = time.monotonic()
         queue_ids = browser_queue_task_ids(tasks)
         stale_ids: list[str] = []
-        projection_ids = (
+        incremental = (
             self._incremental_projection_ids(
                 tasks, waiting_order, task_ids, task_keys, endpoints, maintenance,
-                page_index, queue_ids,
+                page_index, queue_ids, maintenance_failed=maintenance_failed,
             )
             if global_key == self._projection_global_key
             else None
         )
+        if incremental is not None:
+            projection_ids, deferred_ids = incremental
+            self._mark_projections_stale(deferred_ids, now)
+        else:
+            projection_ids = None
         if projection_ids is None:
             projection_ids = set(task_ids)
             self._projection_projected_at = {
@@ -18999,6 +19013,40 @@ class CDPAWorker:
             stale_ids=stale_ids,
         )
 
+    def _maintenance_projection_results(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        evidence: Any,
+        task_keys: Mapping[str, tuple[int, Any]],
+    ) -> dict[str, dict[str, Any]] | None:
+        """Per-task maintenance results, reused while their inputs are unchanged.
+
+        The result of each STOPPED task depends only on its own task dict (the
+        identity key) and on the evidence, so an equal evidence and an unchanged
+        STOPPED key set reproduce the previous map. None means the computation
+        failed: the caller keeps the old map and rebuilds every STOPPED task.
+        """
+        stopped = {
+            task_id: task_keys[task_id]
+            for task_id in (
+                str(task.get("task_id") or "") for task in tasks if task.get("status") == "STOPPED"
+            )
+        }
+        basis = self._projection_maintenance_basis
+        if basis is not None and basis[1] == stopped and basis[0] == evidence:
+            return self._projection_maintenance
+        try:
+            result = writer_maintenance_projections(tasks, evidence)
+        except Exception as exc:
+            self._projection_maintenance_basis = None
+            print(
+                f"cdpa-worker: writer maintenance projection failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return None
+        self._projection_maintenance_basis = (evidence, stopped)
+        return result
+
     def _incremental_projection_ids(
         self,
         tasks: Sequence[Mapping[str, Any]],
@@ -19009,12 +19057,19 @@ class CDPAWorker:
         maintenance: Mapping[str, Any],
         page_index: Mapping[str, Any],
         queue_ids: tuple[str, ...],
-    ) -> set[str] | None:
-        """Tasks whose projection can differ from the last publish, or None for all.
+        *,
+        maintenance_failed: bool = False,
+    ) -> tuple[set[str], set[str]] | None:
+        """(must-do ids, deferred ids) that can differ from the last publish, or None for all.
 
         None (an all-task rebuild) is kept where narrowing is not provable:
         a removed task, and endpoint_connected switching between None and a
         mapping (every task's page fallback and online state changes).
+
+        Deferred ids are terminal tasks selected only because an endpoint they
+        look up changed: their online state is correct to refresh but nothing
+        depends on it, so the budgeted stale refresh rebuilds them oldest-first
+        instead of the publish blocking on all of them.
         """
         if self._projection_task_ids - task_ids:
             return None
@@ -19036,11 +19091,9 @@ class CDPAWorker:
             for task_id in maintenance.keys() | self._projection_maintenance.keys()
             if maintenance.get(task_id) != self._projection_maintenance.get(task_id)
         }
-        if changed_endpoints:
+        if maintenance_failed:
             explicit |= {
-                str(task.get("task_id") or "")
-                for task in tasks
-                if task_lookup_endpoints(task) & changed_endpoints
+                str(task.get("task_id") or "") for task in tasks if task.get("status") == "STOPPED"
             }
         explicit |= self._tasks_referencing_pages(
             self._changed_page_ids(self._projection_pages, page_index), tasks
@@ -19051,9 +19104,19 @@ class CDPAWorker:
         include_waiting = waiting_order != self._projection_waiting_order or any(
             self._is_waiting(self.registry.tasks_by_id.get(task_id)) for task_id in changed
         )
-        return self._projection_ids(
+        must_do = self._projection_ids(
             tasks, explicit, queue_ids=queue_ids, include_waiting=include_waiting
         )
+        by_endpoint = {
+            str(task.get("task_id") or ""): str(task.get("status") or "").upper()
+            for task in tasks
+            if changed_endpoints and task_lookup_endpoints(task) & changed_endpoints
+        }
+        deferred = {
+            task_id for task_id, status in by_endpoint.items()
+            if status in TERMINAL and task_id not in must_do
+        }
+        return must_do | (by_endpoint.keys() - deferred), deferred
 
     @staticmethod
     def _changed_endpoints(old: Any, new: Any) -> set[str] | None:
@@ -19188,6 +19251,21 @@ class CDPAWorker:
             and not 0 <= now - projected_at.get(task_id, never) < PROJECTION_FULL_REFRESH_SECONDS
         )
         return [task_id for _at, task_id in stale[:PROJECTION_REFRESH_BATCH]]
+
+    def _mark_projections_stale(self, task_ids: set[str], now: float) -> None:
+        """Hand deferred tasks to the budgeted stale pass, first in first out.
+
+        Each task not already stale gets a distinct, ever-increasing timestamp far
+        in the past, so the oldest-first stale sort refreshes tasks in the order
+        they were deferred. A constant such as -inf would tie every task, and a
+        flapping endpoint would then keep refreshing the lowest ids and starve
+        the rest. Already stale tasks keep their place.
+        """
+        projected_at = self._projection_projected_at
+        for task_id in sorted(task_ids):
+            if 0 <= now - projected_at.get(task_id, float("-inf")) < PROJECTION_FULL_REFRESH_SECONDS:
+                self._projection_deferral_seq += 1
+                projected_at[task_id] = _DEFERRED_PROJECTION_EPOCH + self._projection_deferral_seq
 
     @staticmethod
     def _is_waiting(task: Mapping[str, Any] | None) -> bool:
