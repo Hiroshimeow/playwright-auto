@@ -305,7 +305,7 @@ def test_pool_wait_burst_projects_each_task_once_per_cycle(tmp_path, monkeypatch
     all_tasks, waiting_order, evidence = worker._projection_inputs()
     browser = worker._browser_projection or {}
     worker._upsert_task_projections(
-        all_tasks, waiting_order, evidence, set(registry),
+        worker.registry, all_tasks, waiting_order, evidence, set(registry),
         browser_pages=browser.get("pages", ()),
         browser_connected=browser.get("connected"),
         endpoint_connected=browser.get("endpoint_connected"),
