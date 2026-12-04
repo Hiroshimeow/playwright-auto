@@ -643,6 +643,7 @@ class CDPAWorker:
         self._command_loop_ready = False
         self._registry_publication_lock = threading.Lock()
         self._startup_command_states: dict[str, dict[str, Any]] = {}
+        self._catalog_history: dict[str, Mapping[str, Any]] = {}
         self._last_heartbeat_at = 0.0
         self._worker_started_at = utc_now()
         self._worker_lease_acquired_at: str | None = None
@@ -16362,7 +16363,12 @@ class CDPAWorker:
         self._publish_affected(affected)
         return affected
 
-    def _activate_independent_agents(self, *, defer_rows: bool = False) -> set[str]:
+    def _activate_independent_agents(self) -> set[str]:
+        changed = self._claim_independent_events()
+        self._publish_affected(changed)
+        return changed
+
+    def _claim_independent_events(self) -> set[str]:
         if not self.config.independent_activation_enabled:
             return set()
         if self.registry is None:
@@ -16396,8 +16402,6 @@ class CDPAWorker:
                 continue
             changed.update(self.registry.update_task(saved, now=time.time()))
             tasks = list(self.registry.tasks_by_id.values())
-        if changed and not defer_rows:
-            self._publish_affected(changed)
         return changed
 
     async def _close_idle_independent_tabs(
@@ -16481,8 +16485,6 @@ class CDPAWorker:
             saved = self.store.update(path, record_closed)
             if saved != snapshot:
                 changed.update(self.registry.update_task(saved, now=current_epoch))
-        if changed:
-            self._publish_affected(changed)
         return changed
 
     def hydrate_runtime(
@@ -16624,6 +16626,7 @@ class CDPAWorker:
                 latest_independent[agent_key] = task
         runtime_tasks.extend(latest_independent.values())
         with self._registry_publication_lock:
+            previous_registry = self.registry if not startup and not self.runtime_degraded else None
             if self._startup_command_states:
                 startup_states = dict(self._startup_command_states)
                 task_positions = {
@@ -16681,19 +16684,56 @@ class CDPAWorker:
                     projection_context.append(task)
             waiting_order = build_waiting_order(runtime_tasks)
             maintenance_evidence = self._writer_maintenance_evidence(runtime_tasks)
+            history = {
+                str(task["task_id"]): task for task in projection_context
+                if task["task_id"] not in runtime_by_id
+            }
+            projection_ids = set(runtime_by_id)
+            browser = self._browser_projection or {}
+            if previous_registry is not None:
+                previous = {**previous_registry.tasks_by_id, **self._catalog_history}
+                current = {**runtime_by_id, **history}
+                changed = {
+                    task_id for task_id in previous.keys() | current.keys()
+                    if previous.get(task_id) != current.get(task_id)
+                }
+                changed.update(previous_registry.tasks_by_id.keys() ^ runtime_by_id.keys())
+                projection_ids = self._projection_readers(
+                    changed, changed, runtime_tasks, previous=previous, current=current,
+                    previous_immutable=previous_registry.immutable_task_ids,
+                )
+                for task_id in changed:
+                    projection_ids.update(previous_registry.affected_by(task_id))
+                previous_tasks = list(previous_registry.tasks_by_id.values())
+                queue_ids = browser_queue_task_ids(runtime_tasks)
+                if queue_ids != browser_queue_task_ids(previous_tasks):
+                    projection_ids.update(queue_ids)
+                previous_waiting = build_waiting_order(previous_tasks)
+                projection_ids.update(
+                    task_id for task_id in waiting_order
+                    if waiting_order[task_id] != previous_waiting.get(task_id)
+                )
             projections = [
                 build_task_projection(
                     task,
                     tasks=projection_context,
                     waiting_order=waiting_order,
+                    browser_pages=browser.get("pages", ()),
+                    browser_connected=browser.get("connected"),
+                    endpoint_connected=browser.get("endpoint_connected"),
                     repository_allowed_roots=self.config.repository_allowed_roots,
                     writer_maintenance_evidence=maintenance_evidence,
                 )
                 for task in runtime_tasks
+                if task["task_id"] in projection_ids
             ]
-            self.runtime_db.replace_task_projections(
-                projections, catalog=catalog
-            )
+            if previous_registry is None:
+                self.runtime_db.replace_task_projections(projections, catalog=catalog)
+            else:
+                self.runtime_db.replace_task_projections(
+                    projections, catalog=catalog, retained_task_ids=set(runtime_by_id),
+                )
+            self._catalog_history = history
         self.runtime_degraded = False
         self._runtime_ready = True
         self._publish_agents(runtime_tasks)
@@ -18977,9 +19017,9 @@ class CDPAWorker:
     ) -> None:
         if self.registry is None or normalized is None:
             return
-        pending = self._live_pending_projection_rows()
+        has_pending = bool(self._live_pending_projection_rows())
         deferred = self._projection_deferred_ids.intersection(self.registry.tasks_by_id)
-        if normalized is self._projection_inventory_observation and not (deferred or pending):
+        if normalized is self._projection_inventory_observation and not (deferred or has_pending):
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
@@ -19025,7 +19065,6 @@ class CDPAWorker:
                 if task_id in projection_ids
             }
         else:
-            projection_ids.update(task_id for task_id, _ in pending)
             projection_ids.update(deferred)
             stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
         self._projection_inventory_observation = normalized
@@ -19040,7 +19079,7 @@ class CDPAWorker:
         self._projection_maintenance = maintenance
         self._projection_maintenance_basis = maintenance_basis
         self._projection_immutable_ids = set(self.registry.immutable_task_ids)
-        if not projection_ids and not stale_ids:
+        if not (projection_ids or stale_ids or has_pending):
             return
         if budgeted:
             self._projection_deferred_ids = projection_ids
@@ -19050,7 +19089,6 @@ class CDPAWorker:
             browser_connected=normalized.get("connected"),
             endpoint_connected=normalized.get("endpoint_connected"),
             stale_ids=stale_ids,
-            pending=pending,
             budgeted=budgeted,
         )
         self._projection_deferred_ids.difference_update(refreshed)
@@ -19183,6 +19221,10 @@ class CDPAWorker:
         changed: set[str],
         added: set[str],
         tasks: Sequence[Mapping[str, Any]],
+        *,
+        previous: Mapping[str, Mapping[str, Any]] | None = None,
+        current: Mapping[str, Mapping[str, Any]] | None = None,
+        previous_immutable: set[str] | None = None,
     ) -> set[str]:
         """changed ids plus every task whose projection reads one of them.
 
@@ -19197,12 +19239,17 @@ class CDPAWorker:
         Queue order and waiting order are diffed separately.
         """
         registry = self.registry
-        previous = {str(task.get("task_id") or ""): task for task in self._projection_task_refs}
+        if previous is None:
+            previous = {str(task.get("task_id") or ""): task for task in self._projection_task_refs}
+        if current is None:
+            current = registry.tasks_by_id
+        if previous_immutable is None:
+            previous_immutable = self._projection_immutable_ids
         ids = set(changed)
         agent_keys: set[str] = set()
         for task_id in changed:
             ids |= registry.affected_by(task_id)
-            for task in (registry.tasks_by_id.get(task_id), previous.get(task_id)):
+            for task in (current.get(task_id), previous.get(task_id)):
                 if task is None:
                     continue
                 replaced = str(task.get("replaces_task_id") or "").strip()
@@ -19211,7 +19258,7 @@ class CDPAWorker:
                 independent = task.get("independent")
                 if isinstance(independent, Mapping) and independent.get("agent_key"):
                     agent_keys.add(str(independent["agent_key"]))
-        ids |= registry.immutable_task_ids ^ self._projection_immutable_ids
+        ids |= registry.immutable_task_ids ^ previous_immutable
         for task in tasks:
             independent = task.get("independent")
             if isinstance(independent, Mapping) and str(independent.get("agent_key") or "") in agent_keys:
@@ -19339,8 +19386,7 @@ class CDPAWorker:
         browser_pages: Any,
         browser_connected: Any,
         endpoint_connected: Any,
-        stale_ids: Sequence[str] = (),
-        pending: Iterable[tuple[str, object]] = (),
+        stale_ids: Sequence[str] | None = None,
         budgeted: bool = False,
     ) -> set[str]:
         """Publish one atomic batch and report the rows that reached it."""
@@ -19356,24 +19402,28 @@ class CDPAWorker:
                 writer_maintenance_evidence=maintenance_evidence,
             )
 
-        mandatory = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
+        pending = self._live_pending_projection_rows()
+        mandatory = projection_ids.intersection(self.registry.tasks_by_id)
         refreshed = set() if budgeted else mandatory.copy()
-        budget_ids = stale_ids
-        if budgeted and mandatory:
-            pending = tuple(pending)
-            pending_ids = {task_id for task_id, _ in pending}
-            budget_ids = sorted(mandatory.union(stale_ids), key=lambda task_id: (
-                task_id not in pending_ids,
-                self._projection_projected_at.get(task_id, float("-inf")),
-                task_id,
-            ))[:PROJECTION_REFRESH_BATCH]
+        # Only an inventory row pass supplies rolling work and selects retry IDs.
+        # An immediate caller can acknowledge a captured marker for its own row.
+        pending_ids = {task_id for task_id, _ in pending} if stale_ids is not None else set()
+        budget_ids = pending_ids.union(stale_ids or ())
+        if budgeted:
+            budget_ids.update(mandatory)
+        mandatory.update(pending_ids)
+        ordered_ids = sorted(budget_ids - refreshed, key=lambda task_id: (
+            task_id not in pending_ids,
+            self._projection_projected_at.get(task_id, float("-inf")),
+            task_id,
+        ))[:PROJECTION_REFRESH_BATCH]
         try:
             projections = [build(task_id) for task_id in sorted(refreshed)]
             # Browser cycles budget invalidations and age refresh together.
-            # Immediate publications always get at least one rolling refresh.
+            # The inventory pass always attempts at least one budgeted row.
             budget_started = time.monotonic()
             budget_done = 0
-            for task_id in budget_ids:
+            for task_id in ordered_ids:
                 if task_id not in self.registry.tasks_by_id:
                     continue
                 if budget_done and time.monotonic() - budget_started > PROJECTION_REFRESH_BUDGET_SECONDS:
@@ -19405,7 +19455,6 @@ class CDPAWorker:
         if (
             self._browser_projection is not None
             and self._browser_projection.get("connected") is False
-            and not self._live_pending_projection_rows()
         ):
             return
         self._last_browser_inventory_at = 0.0
@@ -19416,8 +19465,12 @@ class CDPAWorker:
                 "observed_at": utc_now(),
                 "page_count": None,
                 "pages": [],
-            }
+            },
+            defer_rows=True,
         )
+        if self.registry is not None:
+            # Losing browser connectivity invalidates availability for the board.
+            self._publish_affected(set(self.registry.tasks_by_id))
 
     async def _publish_browser_pool_inventory(
         self,
@@ -19532,26 +19585,27 @@ class CDPAWorker:
         self._publish_browser_projection(projection, defer_rows=defer_rows)
 
     def _publish_affected(self, task_ids: set[str]) -> None:
-        pending = self._live_pending_projection_rows()
-        if self.registry is None or not (task_ids or pending):
+        if self.registry is None or not task_ids:
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         browser = self._browser_projection or {}
-        projection_ids: set[str] = set()
-        if task_ids:
-            queue_ids = browser_queue_task_ids(tasks)
-            projection_ids = self._projection_ids(
-                tasks, task_ids, queue_ids=queue_ids, include_waiting=True
-            )
-            self._projection_queue_ids = queue_ids
-        projection_ids.update(task_id for task_id, _ in pending)
+        queue_ids = browser_queue_task_ids(tasks)
+        projection_ids = self._projection_ids(
+            tasks, task_ids, queue_ids=queue_ids, include_waiting=False
+        )
+        previous_waiting_order = self._projection_waiting_order or {}
+        projection_ids.update(
+            task_id for task_id in waiting_order
+            if waiting_order[task_id] != previous_waiting_order.get(task_id)
+        )
         self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=browser.get("pages", ()),
             browser_connected=browser.get("connected"),
             endpoint_connected=browser.get("endpoint_connected"),
-            pending=pending,
         )
+        self._projection_queue_ids = queue_ids
+        self._projection_waiting_order = waiting_order
 
     def _ambient_page_has_active_controller(
         self, binding: Mapping[str, Any], *, endpoint_id: str | None = None
@@ -19824,14 +19878,15 @@ class CDPAWorker:
                 if publish_browser:
                     await self._publish_browser_inventory(browser_context, defer_rows=True)
                 await self._refresh_rate_limit_cooldown(browser_context)
-            affected = self._activate_independent_agents(defer_rows=True)
+            affected = self._claim_independent_events()
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 for current_endpoint_id, context in list(contexts.items()):
                     try:
-                        await self._close_idle_independent_tabs(
+                        closed = await self._close_idle_independent_tabs(
                             CDPATabActions(context, self.config), endpoint_id=current_endpoint_id,
                         )
+                        affected.update(closed or ())
                     except Exception as exc:
                         if not is_cdp_disconnect(exc):
                             raise
@@ -19840,9 +19895,10 @@ class CDPAWorker:
                         await endpoint_pool.mark_unavailable(current_endpoint_id, exc)
             else:
                 assert browser_context is not None
-                await self._close_idle_independent_tabs(
+                closed = await self._close_idle_independent_tabs(
                     CDPATabActions(browser_context, self.config)
                 )
+                affected.update(closed or ())
             now = time.time()
             due_at = now + MINIMUM_DEADLINE_SECONDS if hydrated_now else now
             results: list[dict[str, Any] | None] = []
@@ -20271,8 +20327,8 @@ class CDPAWorker:
                 )
             if disconnect is not None:
                 raise disconnect
-            affected.update(self._activate_independent_agents(defer_rows=True))
-            if affected and projection_error is None:
+            affected.update(self._claim_independent_events())
+            if projection_error is None:
                 self._publish_affected(affected)
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:

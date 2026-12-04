@@ -388,6 +388,7 @@ class RuntimeDB:
         projections: Sequence[TaskProjection],
         *,
         catalog: Mapping[str, Any],
+        retained_task_ids: set[str] | None = None,
     ) -> int:
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -398,6 +399,8 @@ class RuntimeDB:
                 return current_board
             changed = self._upsert_unlocked(connection, projections)
             task_ids = {projection.task_id for projection in projections}
+            if retained_task_ids is not None:
+                task_ids.update(retained_task_ids)
             rows = connection.execute("SELECT task_id FROM task_projection").fetchall()
             stale = [row[0] for row in rows if row[0] not in task_ids]
             if stale:

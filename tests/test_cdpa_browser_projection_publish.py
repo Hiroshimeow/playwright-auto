@@ -16,6 +16,8 @@ import pytest
 
 import playwright_auto.cdpa_worker as worker_module
 from test_cdpa_worker import setup_task
+from test_cdpa_worker_endpoints import _pool
+from test_independent_agent_simple_ui import mark_responded
 from test_stopped_writer_maintenance_api_projection import sealed_evidence
 
 
@@ -226,6 +228,124 @@ def test_activation_with_only_pending_rows_waits_for_scheduler(scheduler_project
     assert events.index("advance") == 0
     assert len(events[1:]) == REFRESH_BATCH
     assert len(worker._pending_projection_rows) == len(unrelated) - REFRESH_BATCH
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single", "pool"])
+@pytest.mark.parametrize("change", ["idle-close", "advance-pauses", "activation"])
+def test_scheduler_keeps_unrelated_retries_in_the_row_budget(
+    scheduler_projection_cycle, monkeypatch, pooled, change
+):
+    worker, state, context = scheduler_projection_cycle
+    store = worker.store
+    worker.config = dataclasses.replace(worker.config, independent_activation_enabled=True)
+    task_id = state["task_id"]
+    if change != "advance-pauses":
+        agent = store.create_independent_agent(
+            "Budget fixture", system_prompt="Inspect the fixture.", temporary_chat=True,
+            trigger_settings={"task_done": change == "activation"},
+        )
+        task_id = agent["task_id"]
+        if change == "idle-close":
+            responded = mark_responded(store, agent)
+            agent = store.complete_independent_task(
+                responded["manifest_path"], outcome="SUCCESS", summary="Finished fixture work."
+            )
+
+            def idle(current):
+                current["independent"]["close_tab_when_idle"] = True
+                current["roles"]["AGENT"]["browser_endpoint_id"] = store.endpoints.resolve()["endpoint_id"]
+                return current
+
+            agent = store.update(agent["manifest_path"], idle)
+        else:
+            done = store.create_task("Completed trigger target", requested_team="completed")
+            done = store.update(done["manifest_path"], lambda current: {
+                **current, "status": "DONE", "terminal_state": "DONE", "active_role": None,
+                "active_hop_id": None, "completed_at": "2099-07-01T00:00:00+00:00",
+            })
+            worker.registry.update_task(done, now=time.time())
+        worker.registry.update_task(agent, now=time.time())
+
+    worker._publish_browser_disconnected()
+    unrelated = {f"paused-{index:02}" for index in range(44)}
+    for row_id in sorted(unrelated):
+        worker.registry.update_task({**state, "task_id": row_id, "team": row_id, "status": "PAUSED"}, now=0.0)
+    db = worker.runtime_db
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("retry fixture rollback")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="retry fixture rollback"):
+            worker._publish_affected(unrelated)
+    assert {row_id for row_id, _ in worker._pending_projection_rows} == unrelated
+
+    events = []
+    batches = []
+    closed_tabs = []
+    original = worker_module.build_task_projection
+
+    def build(raw, **kwargs):
+        events.append(("build", raw["task_id"]))
+        return original(raw, **kwargs)
+
+    def collect_batch(connection, projections):
+        batches.append({projection.task_id for projection in projections})
+        return upsert(connection, projections)
+
+    async def advance(path, context, **kwargs):
+        saved = store.load(path)
+        events.append(("advance", saved["task_id"]))
+        if change == "advance-pauses":
+            return store.update(path, lambda current: {**current, "status": "PAUSED"})
+        return worker.registry.tasks_by_id[saved["task_id"]]
+
+    class IdleActions:
+        def __init__(self, context, config):
+            pass
+
+        async def preflight_team(self, snapshot):
+            return [] if closed_tabs else ["saved-page"]
+
+        async def close_team(self, snapshot, *, preflighted_pages):
+            closed_tabs.extend(preflighted_pages)
+            return len(preflighted_pages)
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", IdleActions)
+    monkeypatch.setattr(worker_module, "build_task_projection", build)
+    monkeypatch.setattr(db, "_upsert_unlocked", collect_batch)
+    monkeypatch.setattr(worker, "advance", advance)
+    monkeypatch.setattr(worker_module, "PROJECTION_REFRESH_BUDGET_SECONDS", math.inf)
+
+    async def run():
+        if not pooled:
+            return await worker.run_once(context)
+        pool = await _pool(store)
+        try:
+            return await worker.run_once_pool(pool)
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
+
+    assert events[0][0] == "advance"
+    budgeted, immediate = batches
+    assert len(budgeted) == REFRESH_BATCH and budgeted <= unrelated
+    assert immediate == {task_id}
+    assert {row_id for row_id, _ in worker._pending_projection_rows} == unrelated - budgeted
+    persisted = store.load(worker.registry.paths_by_id[task_id])
+    if change == "idle-close":
+        assert closed_tabs == ["saved-page"]
+        assert persisted["independent"]["idle_tab_closed_at"]
+        assert db.get_task_detail(task_id)["agent"]["idle_tab_closed_at"]
+    elif change == "activation":
+        assert persisted["independent"]["active_event"]["target_task_id"] == done["task_id"]
+        assert db.get_task_detail(task_id)["status"] == "RUNNING"
+    else:
+        assert persisted["status"] == "PAUSED"
 
 
 @pytest.mark.parametrize("fault", ["row-build", "row-rollback"])
@@ -519,9 +639,9 @@ def test_allowed_roots_change_forces_full_rebuild(paged, tmp_path):
     assert paged.publish(_inventory("t1", pages=paged.pages)) == paged.count
 
 
-def test_publish_affected_reprojects_affected_and_waiting_tasks(paged):
+def test_publish_affected_leaves_unchanged_waiting_rows_alone(paged):
     paged.worker._publish_affected({"task-proj-a"})
-    assert sorted(paged.calls) == _expected(paged, "task-proj-a")
+    assert paged.calls == ["task-proj-a"]
 
 
 def _grow(harness, total):
@@ -1411,6 +1531,9 @@ def test_catalog_row_build_does_not_block_inventory_or_event_loop(harness, monke
     worker = harness.worker
     db = worker.runtime_db
     harness.publish(_inventory("t0"))
+    harness.store.update(harness.states[0]["manifest_path"], lambda current: {
+        **current, "pause_reason": "External catalog edit",
+    })
     worker._browser_cycle_active = True
     db.enqueue_command(
         command_id="catalog-reload", idempotency_key="catalog-reload", kind="reload_catalog",
@@ -1463,6 +1586,36 @@ def test_catalog_row_build_does_not_block_inventory_or_event_loop(harness, monke
     assert ordering == [("inventory", False, False), ("loop callback", False, False)]
 
 
+def test_catalog_reload_does_not_build_an_unchanged_pending_row(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    harness.publish(_inventory("warm"))
+    victim = harness.states[-1]["task_id"]
+
+    def reject_after_sql(connection, projections):
+        upsert(connection, projections)
+        raise sqlite3.OperationalError("catalog fixture rollback")
+
+    upsert = db._upsert_unlocked
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="catalog fixture rollback"):
+            worker._publish_affected({victim})
+    assert {task_id for task_id, _ in worker._pending_projection_rows} == {victim}
+
+    changed = harness.states[0]
+    harness.store.update(changed["manifest_path"], lambda current: {
+        **current, "pause_reason": "External catalog edit",
+    })
+    db.enqueue_command(command_id="catalog-delta", idempotency_key="catalog-delta",
+                       kind="reload_catalog", task_id=None, expected_task_version=None, payload={})
+    harness.calls.clear()
+    assert worker.dispatch_command_once()["status"] == "applied"
+    assert harness.calls == [changed["task_id"]]
+    assert db.get_task_detail(victim) is not None
+    assert {task_id for task_id, _ in worker._pending_projection_rows} == {victim}
+
+
 @pytest.mark.parametrize("failure", ["build", "upsert"])
 def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypatch, failure):
     worker = harness.worker
@@ -1491,8 +1644,13 @@ def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypa
 
     assert db.get_snapshot("browser")["payload"]["connected"] is False
     assert db.get_task_detail(task_id)["roles"][0]["online"] is True
+    harness.calls.clear()
     worker._publish_browser_disconnected()
+    assert not harness.calls
+    assert task_id in {row_id for row_id, _ in worker._pending_projection_rows}
+    worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
     assert db.get_task_detail(task_id)["roles"][0]["online"] is None
+    assert not worker._pending_projection_rows
     assert harness.publish(worker._browser_projection) == 0
 
 
@@ -1654,6 +1812,8 @@ def test_failed_projection_publish_retries_only_the_unpersisted_row(stopped, mon
         retrying.setattr(db, "_upsert_unlocked", check_pending_during_write)
         if retry == "affected":
             worker._publish_affected(set())
+            assert not stopped.calls
+            worker._publish_affected({task_id})
         else:
             if retry == "new_observation":
                 inventory = {**inventory, "observed_at": "t2"}
