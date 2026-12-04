@@ -1715,11 +1715,13 @@ def _overtake_inventory_batch(worker, monkeypatch, check_held, apply_newer_catal
     entered = threading.Event()
     release = threading.Event()
     upsert = db.upsert_task_projections
+    catalog_thread = threading.current_thread()
 
     def hold_batch(projections):
-        check_held(projections)
-        entered.set()
-        assert release.wait(timeout=10)
+        if threading.current_thread() is not catalog_thread:
+            check_held(projections)
+            entered.set()
+            assert release.wait(timeout=10)
         return upsert(projections)
 
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
@@ -1731,6 +1733,54 @@ def _overtake_inventory_batch(worker, monkeypatch, check_held, apply_newer_catal
         finally:
             release.set()
             older.result(timeout=10)
+
+
+@pytest.mark.parametrize("repair", ["inventory", "command"])
+def test_repaired_catalog_row_rejects_an_older_immediate_batch(harness, monkeypatch, repair):
+    worker, store = harness.worker, harness.store
+    db = worker.runtime_db
+    task = harness.states[0]
+    task_id = task["task_id"]
+    worker._publish_browser_projection(_inventory("warm"), defer_rows=True)
+    entered, release = threading.Event(), threading.Event()
+    upsert = db.upsert_task_projections
+    held_batches = []
+    repair_thread = threading.current_thread()
+
+    def hold_old_batch(batch):
+        if threading.current_thread() is not repair_thread:
+            assert next(row.status for row in batch if row.task_id == task_id) == "INBOX"
+            held_batches.append(batch)
+            entered.set()
+            assert release.wait(timeout=10)
+        return upsert(batch)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(db, "upsert_task_projections", hold_old_batch)
+        older = pool.submit(worker._publish_affected, {task_id})
+        try:
+            assert entered.wait(timeout=10)
+            paused = store.update(task["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+            _fail_after_catalog_rows(worker, monkeypatch)
+            assert db.get_task_detail(task_id)["status"] == "INBOX"
+            assert task_id in {row_id for row_id, _ in worker._live_pending_projection_rows()}
+
+            if repair == "inventory":
+                worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+            else:
+                worker._publish_command_state(paused)
+            assert db.get_task_detail(task_id)["status"] == "PAUSED"
+            assert not worker._live_pending_projection_rows()
+            assert _reload_catalog(worker, "repair-confirmed") == "applied"
+            assert db.get_task_detail(task_id)["status"] == "PAUSED"
+        finally:
+            release.set()
+            older.result(timeout=10)
+
+    assert task_id in held_batches[0].skipped_ids
+    assert db.get_task_detail(task_id)["status"] == "PAUSED"
+    assert _reload_catalog(worker, "after-older-write") == "applied"
+    assert db.get_task_detail(task_id)["status"] == "PAUSED"
 
 
 @pytest.mark.parametrize("deleted", [False, True])
@@ -1897,11 +1947,14 @@ def test_unrelated_catalog_commits_do_not_starve_inventory_rows(harness, monkeyp
             store.update(peer["manifest_path"], lambda state: {**state, "pause_reason": f"Edit {index}"})
             assert _reload_catalog(worker, f"unrelated-catalog-{index}") == "applied"
             assert online() is True
+        harness.publish(_inventory("still-online", pages=[_page("page-1", online=True)]))
+        worker._publish_affected({task_id})
+        assert online() is True
 
     _overtake_inventory_batch(worker, monkeypatch, check_held, apply_unrelated_catalogs)
     assert online() is False
     assert not worker._live_pending_projection_rows()
-    harness.publish(_inventory("current", pages=[_page("page-1", online=True)]))
+    harness.publish(_inventory("current", pages=[_page("page-1", "https://chatgpt.com/c/current", online=True)]))
     assert online() is True
 
 

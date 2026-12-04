@@ -160,6 +160,7 @@ class CDPARuntimeRegistry:
     cleanup_idle_seconds: float = 3600.0
     _due_at: dict[str, float] = field(default_factory=dict)
     catalog_revision: int = 0
+    projection_input_revisions: dict[str, int] = field(default_factory=dict)
     catalog_history: tuple[Mapping[str, Any], ...] = ()
 
     @classmethod

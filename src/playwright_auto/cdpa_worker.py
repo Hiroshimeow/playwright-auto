@@ -651,7 +651,6 @@ class CDPAWorker:
         self._command_loop_ready = False
         self._registry_publication_lock = threading.Lock()
         self._startup_command_states: dict[str, dict[str, Any]] = {}
-        self._catalog_history: dict[str, Mapping[str, Any]] = {}
         self._last_heartbeat_at = 0.0
         self._worker_started_at = utc_now()
         self._worker_lease_acquired_at: str | None = None
@@ -16673,10 +16672,6 @@ class CDPAWorker:
             registry.catalog_history = tuple(
                 task for task in tasks if task["task_id"] not in registry.tasks_by_id
             )
-            self.registry = registry
-            self._startup_command_states.clear()
-            # Keep this installation's revision and catalog context together
-            # through publication. Inventory can still read the installed registry.
             runtime_tasks = [
                 dict(task) for task in registry.tasks_by_id.values()
             ]
@@ -16704,7 +16699,10 @@ class CDPAWorker:
             pending = self._pending_projection_rows.copy()
             catalog_pending = {row for row in pending if isinstance(row[1], _CatalogProjectionRetry)}
             if previous_registry is not None:
-                previous = {**previous_registry.tasks_by_id, **self._catalog_history}
+                previous = {
+                    **previous_registry.tasks_by_id,
+                    **{task["task_id"]: task for task in previous_registry.catalog_history},
+                }
                 current = {**runtime_by_id, **history}
                 changed = {
                     task_id for task_id in previous.keys() | current.keys()
@@ -16713,7 +16711,7 @@ class CDPAWorker:
                 changed.update(previous_registry.tasks_by_id.keys() ^ runtime_by_id.keys())
                 projection_ids = self._projection_readers(
                     changed, changed, runtime_tasks, previous=previous, current=current,
-                    previous_immutable=previous_registry.immutable_task_ids,
+                    previous_immutable=previous_registry.immutable_task_ids, registry=registry,
                 )
                 for task_id in changed:
                     projection_ids.update(previous_registry.affected_by(task_id))
@@ -16726,9 +16724,19 @@ class CDPAWorker:
                     task_id for task_id in waiting_order
                     if waiting_order[task_id] != previous_waiting.get(task_id)
                 )
+                # Retrying an earlier change does not make it a new input revision.
+                registry.projection_input_revisions = {
+                    task_id: previous_registry.projection_input_revisions.get(
+                        task_id, previous_registry.catalog_revision,
+                    )
+                    for task_id in runtime_by_id.keys() - projection_ids
+                }
                 # The registry already reflects changes from rejected catalog writes.
                 projection_ids.update(task_id for task_id, _ in catalog_pending)
                 projection_ids.intersection_update(runtime_by_id)
+            # Inventory can read this installation while catalog SQL is in flight.
+            self.registry = registry
+            self._startup_command_states.clear()
             try:
                 projections = TaskProjectionBatch([
                     build_task_projection(
@@ -16743,7 +16751,7 @@ class CDPAWorker:
                     )
                     for task in runtime_tasks
                     if task["task_id"] in projection_ids
-                ], registry.catalog_revision)
+                ], registry.catalog_revision, registry.projection_input_revisions)
                 if previous_registry is None:
                     self.runtime_db.replace_task_projections(projections, catalog=catalog)
                 else:
@@ -16758,10 +16766,10 @@ class CDPAWorker:
                     # live in this registry. Removed IDs have no work to retry.
                     self._pending_projection_rows.difference_update(catalog_pending)
                 raise
-            self._pending_projection_rows.difference_update(
-                catalog_pending | {row for row in pending if row[0] in projection_ids}
-            )
-            self._catalog_history = history
+            self._pending_projection_rows.difference_update({
+                row for row in pending
+                if (row in catalog_pending or row[0] in projection_ids) and row[0] not in projections.skipped_ids
+            })
         self.runtime_degraded = False
         self._runtime_ready = True
         self._publish_agents(runtime_tasks)
@@ -19259,6 +19267,7 @@ class CDPAWorker:
         previous: Mapping[str, Mapping[str, Any]] | None = None,
         current: Mapping[str, Mapping[str, Any]] | None = None,
         previous_immutable: set[str] | None = None,
+        registry: CDPARuntimeRegistry | None = None,
     ) -> set[str]:
         """changed ids plus every task whose projection reads one of them.
 
@@ -19272,7 +19281,7 @@ class CDPAWorker:
         - a task id named in waiting_reason text (only a new id can appear late).
         Queue order and waiting order are diffed separately.
         """
-        registry = self.registry
+        registry = self.registry if registry is None else registry
         if previous is None:
             previous = {str(task.get("task_id") or ""): task for task in self._projection_task_refs}
         if current is None:
@@ -19480,7 +19489,7 @@ class CDPAWorker:
                 projections.append(build(task_id))
                 budget_done += 1
             if projections:
-                batch = TaskProjectionBatch(projections, registry.catalog_revision)
+                batch = TaskProjectionBatch(projections, registry.catalog_revision, registry.projection_input_revisions)
                 self.runtime_db.upsert_task_projections(batch)
                 refreshed.difference_update(batch.skipped_ids)
                 if batch.skipped_ids:
