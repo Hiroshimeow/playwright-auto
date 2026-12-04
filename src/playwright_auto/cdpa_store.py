@@ -475,9 +475,11 @@ class TaskStore(IndependentAgentStoreMixin):
                 f"manifest path is outside the CDPA plans root: {target}"
             ) from exc
 
-    def _catalog_entry(self, state: Mapping[str, Any]) -> dict[str, Any]:
+    def _catalog_entry(
+        self, state: Mapping[str, Any], *, target: Path | None = None
+    ) -> dict[str, Any]:
         return {
-            "manifest_path": str(Path(state["manifest_path"]).expanduser().resolve()),
+            "manifest_path": str(target or Path(state["manifest_path"]).expanduser().resolve()),
             "task_id": str(state["task_id"]),
             "team": str(state["team"]),
             "team_suffix": int(state.get("team_suffix") or 1),
@@ -1536,27 +1538,24 @@ class TaskStore(IndependentAgentStoreMixin):
                 if include_unreadable or manifest_lock.is_file():
                     candidates.append(candidate)
                 continue
-            if not isinstance(value, Mapping):
-                continue
-            looks_like_manifest = value.get("schema_version") == SCHEMA_VERSION or {
-                "manifest_path",
-                "task_id",
-                "team",
-            }.issubset(value)
-            if not looks_like_manifest:
-                continue
-            declared_team = str(value.get("team") or "")
-            declared_task_id = str(value.get("task_id") or "")
-            if declared_team and declared_task_id and (
-                declared_team != team_directory or declared_task_id != task_directory
-            ):
-                # Benchmark snapshots and exported evidence may contain a complete
-                # manifest copy. They are not runtime sources unless their physical
-                # <team>/<task_id>/ directory matches the declared identity.
-                continue
-            candidates.append(candidate)
+            if self._manifest_claims_directory(value, team_directory, task_directory):
+                candidates.append(candidate)
         self._prune_manifest_reads(seen)
         return sorted(set(candidates))
+
+    @staticmethod
+    def _manifest_claims_directory(value: Any, team: str, task_id: str) -> bool:
+        if not isinstance(value, Mapping) or not (
+            value.get("schema_version") == SCHEMA_VERSION
+            or {"manifest_path", "task_id", "team"}.issubset(value)
+        ):
+            return False
+        declared_team = str(value.get("team") or "")
+        declared_task_id = str(value.get("task_id") or "")
+        # Exported manifest copies occupy no slot outside their declared identity.
+        return not (declared_team and declared_task_id) or (
+            declared_team == team and declared_task_id == task_id
+        )
 
     def _prune_manifest_reads(self, seen: set[Path]) -> None:
         """Forget memo entries for files that no longer exist under the plans root."""
@@ -1596,23 +1595,81 @@ class TaskStore(IndependentAgentStoreMixin):
                 if include_unreadable or manifest_lock.is_file():
                     candidates.append(candidate)
                 continue
-            if not isinstance(value, Mapping):
-                continue
-            looks_like_manifest = value.get("schema_version") == SCHEMA_VERSION or {
-                "manifest_path",
-                "task_id",
-                "team",
-            }.issubset(value)
-            if not looks_like_manifest:
-                continue
-            declared_team = str(value.get("team") or "")
-            declared_task_id = str(value.get("task_id") or "")
-            if declared_team and declared_task_id and (
-                declared_team != team_directory or declared_task_id != task_directory
-            ):
-                continue
-            candidates.append(candidate)
+            if self._manifest_claims_directory(value, team_directory, task_directory):
+                candidates.append(candidate)
         return sorted(set(candidates))
+
+    def _fresh_catalog_manifests_unlocked(
+        self, entries: Mapping[str, Any]
+    ) -> dict[str, Mapping[str, Any]] | None:
+        """Reuse validated content under the allocation lock while topology agrees.
+
+        The catalog lacks completion timestamps and may miss an interrupted create.
+        Check the filesystem names and file identities, reusing the existing discovery
+        memo for manifest content. An unproven catalog goes through ordinary discovery.
+        """
+        if not entries or not self._manifest_reads:
+            return None
+        root = self.root.resolve()
+        manifests: dict[str, Mapping[str, Any]] = {}
+        try:
+            for path in sorted(root.glob("*/*/*.json")):
+                if path.name == "requests.json" or not path.is_file():
+                    continue
+                team, task_id, filename = path.relative_to(root).parts
+                key = f"{team}/{task_id}/{filename}"
+                read = self._cached_manifest(path)
+                if read is None:
+                    if path.resolve() != path:
+                        return None
+                    read = self._memoized_manifest(path)
+                if key not in entries:
+                    if self._manifest_claims_directory(read.value, team, task_id):
+                        return None
+                    continue
+                entry = entries[key]
+                if not isinstance(entry, Mapping) or task_id in manifests:
+                    return None
+                if not isinstance(read.value, Mapping):
+                    return None
+                if not read.content_checked:
+                    self._memoized_manifest_error(path, read, require_unique=False)
+                if read.content_error is not None:
+                    return None
+                validate_exact_team(team)
+                if (
+                    type(entry.get("team_suffix")) is not int
+                    or any(
+                        entry.get(field) != value
+                        for field, value in self._catalog_entry(read.value, target=path).items()
+                    )
+                ):
+                    return None
+                manifests[task_id] = read.value
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if len(manifests) != len(entries):
+            return None
+        return manifests
+
+    @staticmethod
+    def _reachable_dependencies(
+        manifests: Mapping[str, Mapping[str, Any]], parent_ids: Sequence[str]
+    ) -> list[Mapping[str, Any]]:
+        """Only the named parents and their ancestors can affect the new edge."""
+        todo = list(parent_ids)
+        seen: set[str] = set()
+        parents = []
+        while todo:
+            task_id = todo.pop()
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            parent = manifests.get(task_id)
+            if parent is not None:
+                parents.append(parent)
+                todo.extend(normalize_dependency_ids(parent.get("depends_on_task_ids")))
+        return parents
 
     def _filesystem_reservations(
         self, *, include_unreadable: bool | None = None
@@ -3780,55 +3837,54 @@ class TaskStore(IndependentAgentStoreMixin):
                 for entry in catalog["entries"].values()
                 if isinstance(entry, Mapping)
             ]
-            filesystem_reservations = self._filesystem_reservations(
-                include_unreadable=not bool(catalog["entries"])
-            )
-            catalog_task_ids = {
-                str(entry.get("task_id") or "")
+            if any(
+                str(entry.get("task_id") or "") == task_id
                 for entry in catalog_entries
-                if str(entry.get("task_id") or "")
-            }
-            if task_id in catalog_task_ids:
+            ):
                 raise ValueError(f"task_id is already cataloged: {task_id}")
-            filesystem_task_ids = {
-                str(entry.get("task_id") or "")
-                for entry in filesystem_reservations
-                if str(entry.get("task_id") or "")
-            }
-            if task_id in filesystem_task_ids:
-                raise ValueError(f"task_id is already reserved by corrupt filesystem state: {task_id}")
-
             exact_loaded = (
                 self._load_exact_team_states_unlocked(exact_reuse_team, catalog)
                 if exact_reuse_team is not None
                 else []
             )
-            manifests, _discovery_errors = self._discover_with_catalog_unlocked(catalog)
-            if normalized_parent and normalized_parent not in {
-                str(item.get("task_id") or "") for item in manifests
-            }:
-                raise ValueError("parent_task_id must identify an existing task")
-            if task_id in {
-                str(item.get("task_id") or "") for item in manifests
-            }:
-                raise ValueError(f"task_id is already used by a valid manifest: {task_id}")
             requested_dependencies = normalize_dependency_ids(depends_on_task_ids)
-            duplicate_task_ids = self.duplicate_task_ids()
-            ambiguous_dependencies = [
-                parent_id
-                for parent_id in requested_dependencies
-                if parent_id in duplicate_task_ids
-            ]
-            if ambiguous_dependencies:
-                raise ValueError(
-                    f"ambiguous dependency task(s): {ambiguous_dependencies!r}"
+            known_manifests = (
+                self._fresh_catalog_manifests_unlocked(catalog["entries"])
+                if exact_reuse_team is None and context_policy == "fresh"
+                else None
+            )
+            filesystem_reservations = []
+            if known_manifests is not None:
+                manifests = list(known_manifests.values())
+                if normalized_parent and normalized_parent not in known_manifests:
+                    raise ValueError("parent_task_id must identify an existing task")
+                dependency_states = self._reachable_dependencies(
+                    known_manifests, requested_dependencies
                 )
+            else:
+                filesystem_reservations = self._filesystem_reservations(
+                    include_unreadable=not bool(catalog["entries"])
+                )
+                if any(entry["task_id"] == task_id for entry in filesystem_reservations):
+                    raise ValueError(f"task_id is already reserved by corrupt filesystem state: {task_id}")
+                manifests, _discovery_errors = self._discover_with_catalog_unlocked(catalog)
+                manifest_ids = {str(item.get("task_id") or "") for item in manifests}
+                if normalized_parent and normalized_parent not in manifest_ids:
+                    raise ValueError("parent_task_id must identify an existing task")
+                if task_id in manifest_ids:
+                    raise ValueError(f"task_id is already used by a valid manifest: {task_id}")
+                if requested_dependencies:
+                    duplicate_ids = self.duplicate_task_ids()
+                    ambiguous = [parent for parent in requested_dependencies if parent in duplicate_ids]
+                    if ambiguous:
+                        raise ValueError(f"ambiguous dependency task(s): {ambiguous!r}")
+                dependency_states = manifests
             normalized_dependencies = validate_new_dependencies(
-                task_id, requested_dependencies, manifests
+                task_id, requested_dependencies, dependency_states
             )
             readiness = dependency_readiness(
                 {"task_id": task_id, "depends_on_task_ids": normalized_dependencies},
-                manifests,
+                dependency_states,
             )
             queue_blocked_by: str | None = None
             endpoint = self.endpoints.resolve(browser_endpoint_id)
