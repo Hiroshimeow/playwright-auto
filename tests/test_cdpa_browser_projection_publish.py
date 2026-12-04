@@ -18,7 +18,7 @@ import pytest
 import playwright_auto.cdpa_worker as worker_module
 from test_cdpa_worker import setup_task
 from test_cdpa_worker_endpoints import _pool
-from test_independent_agent_simple_ui import mark_responded
+from test_independent_agent_simple_ui import mark_responded, setup_agent
 from test_stopped_writer_maintenance_api_projection import sealed_evidence
 
 
@@ -1785,6 +1785,42 @@ def test_budgeted_row_pass_repairs_failed_catalog_reload(harness, monkeypatch):
     harness.calls.clear()
     assert _reload_catalog(worker, "reload-settled") == "applied"
     assert not harness.calls
+
+
+def test_catalog_retry_preserves_independent_generation_history(tmp_path, monkeypatch):
+    _, store, prior, worker = setup_agent(tmp_path)
+    store.update(prior["manifest_path"], lambda current: {
+        **current, "status": "DONE", "active_role": None, "active_hop_id": None, "active_action": "done",
+    })
+    current = store.create_independent_agent(
+        "Simple Agent", system_prompt="Second generation.", task_id="agent-simple-g2",
+    )
+    task_id = current["task_id"]
+    db = worker.runtime_db
+    worker.hydrate_runtime()
+    expected_generations = {prior["task_id"], task_id}
+
+    def generations():
+        return {row["task_id"] for row in db.get_task_detail(task_id)["independent_history"]}
+
+    assert generations() == expected_generations
+    worker._publish_browser_projection(_inventory("warm"), defer_rows=True)
+    store.update(current["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("catalog projection rolled back")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        assert _reload_catalog(worker, "reload-rejected") == "failed"
+    worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+    assert db.get_task_detail(task_id)["status"] == "PAUSED"
+    assert generations() == expected_generations
+    assert not worker._live_pending_projection_rows()
+    assert _reload_catalog(worker, "reload-after-inventory") == "applied"
+    assert generations() == expected_generations
 
 
 @pytest.mark.parametrize("failure", ["build", "upsert"])

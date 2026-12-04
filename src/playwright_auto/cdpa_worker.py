@@ -613,6 +613,9 @@ def _remote_report_path(remote_repository: str, expected_report_path: str) -> st
 class _CatalogProjectionRetry:
     """A failed catalog publication's token in the shared row retry set."""
 
+    def __init__(self, history: tuple[Mapping[str, Any], ...]) -> None:
+        self.history = history
+
 
 class CDPAWorker:
     def __init__(self, config: CDPAConfig, *, store: TaskStore | None = None) -> None:
@@ -16744,7 +16747,7 @@ class CDPAWorker:
                 )
             except BaseException:
                 if previous_registry is not None:
-                    failure = _CatalogProjectionRetry()
+                    failure = _CatalogProjectionRetry(tuple(history.values()))
                     self._pending_projection_rows.update((task_id, failure) for task_id in projection_ids)
                     self._pending_projection_rows.difference_update(
                         row for row in catalog_pending if row[0] in projection_ids
@@ -19415,10 +19418,17 @@ class CDPAWorker:
         budgeted: bool = False,
     ) -> set[str]:
         """Publish one atomic batch and report the rows that reached it."""
+        pending = self._live_pending_projection_rows()
+        catalog_retries = {
+            task_id: retry for task_id, retry in pending if isinstance(retry, _CatalogProjectionRetry)
+        }
+
         def build(task_id: str) -> Any:
+            # Catalog rows can read generations outside the live registry.
+            retry = catalog_retries.get(task_id)
             return build_task_projection(
                 self.registry.tasks_by_id[task_id],
-                tasks=tasks,
+                tasks=(*tasks, *retry.history) if retry and retry.history else tasks,
                 waiting_order=waiting_order,
                 browser_pages=browser_pages,
                 browser_connected=browser_connected,
@@ -19427,7 +19437,6 @@ class CDPAWorker:
                 writer_maintenance_evidence=maintenance_evidence,
             )
 
-        pending = self._live_pending_projection_rows()
         mandatory = projection_ids.intersection(self.registry.tasks_by_id)
         refreshed = set() if budgeted else mandatory.copy()
         # Only an inventory row pass supplies rolling work and selects retry IDs.
