@@ -18936,11 +18936,12 @@ class CDPAWorker:
 
     def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
         normalized = dict(projection)
-        if normalized == self._browser_projection:
+        previous = self._browser_projection
+        if normalized == previous:
             return
+        self._browser_projection = normalized
         self.runtime_db.put_snapshot("browser", normalized)
         if self.registry is None:
-            self._browser_projection = normalized
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
@@ -18978,29 +18979,15 @@ class CDPAWorker:
             if global_key == self._projection_global_key
             else None
         )
-        full_rebuild = projection_ids is None
         if projection_ids is None:
             projection_ids = set(task_ids)
-        else:
-            stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
-        immutable_ids = set(self.registry.immutable_task_ids)
-        persisted = False
-        if projection_ids or stale_ids:
-            persisted = self._upsert_task_projections(
-                tasks, waiting_order, maintenance_evidence, projection_ids,
-                browser_pages=pages,
-                browser_connected=normalized.get("connected"),
-                endpoint_connected=normalized.get("endpoint_connected"),
-                stale_ids=stale_ids,
-            )
-
-        # A failed build or upsert leaves the previous inputs available for an exact retry.
-        if full_rebuild:
             self._projection_projected_at = {
                 task_id: at
                 for task_id, at in self._projection_projected_at.items()
-                if task_id in task_ids
+                if task_id in projection_ids
             }
+        else:
+            stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
         self._projection_task_refs = tasks
@@ -19011,10 +18998,16 @@ class CDPAWorker:
         self._projection_endpoints = endpoints
         self._projection_maintenance = maintenance
         self._projection_maintenance_basis = maintenance_basis
-        self._projection_immutable_ids = immutable_ids
-        self._browser_projection = normalized
-        if persisted:
-            self._publish_dashboard_actions()
+        self._projection_immutable_ids = set(self.registry.immutable_task_ids)
+        if not projection_ids and not stale_ids:
+            return
+        self._upsert_task_projections(
+            tasks, waiting_order, maintenance_evidence, projection_ids,
+            browser_pages=pages,
+            browser_connected=normalized.get("connected"),
+            endpoint_connected=normalized.get("endpoint_connected"),
+            stale_ids=stale_ids,
+        )
 
     def _maintenance_projection_results(
         self,
@@ -19301,7 +19294,7 @@ class CDPAWorker:
         browser_connected: Any,
         endpoint_connected: Any,
         stale_ids: Sequence[str] = (),
-    ) -> bool:
+    ) -> None:
         """Project projection_ids, then stale_ids oldest-first within the time budget."""
         def build(task_id: str) -> Any:
             return build_task_projection(
@@ -19330,13 +19323,12 @@ class CDPAWorker:
             projections.append(build(task_id))
             refreshed.add(task_id)
             stale_done += 1
-        if not projections:
-            return False
-        self.runtime_db.upsert_task_projections(projections)
-        now = time.monotonic()
-        for task_id in refreshed:
-            self._projection_projected_at[task_id] = now
-        return True
+        if projections:
+            self.runtime_db.upsert_task_projections(projections)
+            now = time.monotonic()
+            for task_id in refreshed:
+                self._projection_projected_at[task_id] = now
+            self._publish_dashboard_actions()
 
     def _publish_browser_disconnected(self) -> None:
         if self._browser_projection is not None and self._browser_projection.get("connected") is False:
@@ -19469,15 +19461,13 @@ class CDPAWorker:
         projection_ids = self._projection_ids(
             tasks, set(task_ids), queue_ids=queue_ids, include_waiting=True
         )
-        persisted = self._upsert_task_projections(
+        self._projection_queue_ids = queue_ids
+        self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=browser.get("pages", ()),
             browser_connected=browser.get("connected"),
             endpoint_connected=browser.get("endpoint_connected"),
         )
-        self._projection_queue_ids = queue_ids
-        if persisted:
-            self._publish_dashboard_actions()
 
     def _ambient_page_has_active_controller(
         self, binding: Mapping[str, Any], *, endpoint_id: str | None = None
