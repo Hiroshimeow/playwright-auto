@@ -127,10 +127,14 @@ class Harness:
             self.age_report_check()
             await self.worker.run_once_pool(pool)
 
-    def run(self, cycles=CYCLES, *, partition=False):
+    def run(self, cycles=CYCLES, *, partition=False, drop_contexts=False):
         async def main():
             pool = await _pool(self.store)
             try:
+                if drop_contexts:
+                    # Endpoints stay selectable, but no browser context is attached to them.
+                    for runtime in pool._runtimes.values():
+                        runtime.context = None
                 if partition:
                     for endpoint_id in list(pool.contexts):
                         await pool.mark_unavailable(endpoint_id, "partitioned")
@@ -428,6 +432,27 @@ def test_pool_wait_with_unusable_endpoint_keeps_report_poll_without_dispatch(tmp
     assert h.counts["advance"] == 0
     assert h.counts["_observe_due_report"] >= CYCLES - 1
     assert h.ledger_unchanged()
+
+
+# --- E2: an endpoint is selected but has no browser context ----------------------------------
+
+
+@pytest.mark.parametrize("pool_wait", [False, True], ids=["running", "pool-wait"])
+def test_selected_endpoint_without_context_keeps_report_poll_without_dispatch(
+    tmp_path, monkeypatch, pool_wait
+):
+    h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
+    if pool_wait:
+        _to_pool_wait(h)
+
+    saved = h.run(drop_contexts=True)
+
+    assert h.counts["advance"] == 0
+    assert h.counts["_dispatch_browser_provider"] == 0
+    assert h.counts["_observe_due_report"] >= CYCLES - 1
+    assert saved["status"] in {"RUNNING", "WAITING"}  # the pool wait may end before the context check
+    assert h.ledger_unchanged()
+    assert not h.client_calls
 
 
 # --- F: a queued control is never starved by the report-only path -----------------------------

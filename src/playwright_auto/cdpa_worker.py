@@ -19025,8 +19025,8 @@ class CDPAWorker:
 
         Results are reused while their inputs are unchanged. The result of each
         STOPPED task depends only on its own task dict (the identity key) and on the
-        evidence, so an identical evidence and an unchanged STOPPED key set reproduce the previous map. Evidence identity is its
-        type-preserving JSON text: Python equality would alias True, 1 and 1.0,
+        evidence, so an identical evidence and an unchanged STOPPED key set reproduce
+        the previous map. Evidence identity is its type-preserving JSON text: Python equality would alias True, 1 and 1.0,
         which the proof projection tells apart. Evidence that does not serialize
         is never cached. None means the computation failed: the caller keeps the
         old map, marks the basis failed and rebuilds every STOPPED task now and on
