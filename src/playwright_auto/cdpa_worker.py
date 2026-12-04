@@ -16479,7 +16479,8 @@ class CDPAWorker:
             saved = self.store.update(path, record_closed)
             if saved != snapshot:
                 changed.update(self.registry.update_task(saved, now=current_epoch))
-        self._publish_affected(changed)
+        if changed:
+            self._publish_affected(changed)
         return changed
 
     def hydrate_runtime(

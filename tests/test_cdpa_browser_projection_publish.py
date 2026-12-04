@@ -184,7 +184,6 @@ def scheduler_projection_cycle(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_module, "build_browser_projection", browser_observation)
     monkeypatch.setattr(worker, "_maintain_ambient_page_automation", noop)
     monkeypatch.setattr(worker, "_refresh_rate_limit_cooldown", noop)
-    monkeypatch.setattr(worker, "_close_idle_independent_tabs", noop)
     return worker, state, SimpleNamespace(pages=[])
 
 
