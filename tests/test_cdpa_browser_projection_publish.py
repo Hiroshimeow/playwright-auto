@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +67,106 @@ class SimpleHarness:
         before = len(self.calls)
         self.worker._publish_browser_projection(projection)
         return len(self.calls) - before
+
+
+def test_browser_cycle_schedules_before_projection_and_drains_to_full_build(
+    tmp_path, monkeypatch
+):
+    _config, _store, state, worker = setup_task(tmp_path, task_id="just-admitted")
+    worker.hydrate_runtime()
+    worker.registry.update_task(state, now=0.0)
+    for index in range(304):
+        worker.registry.update_task({
+            **state,
+            "task_id": f"paused-{index:03}",
+            "team": f"paused-{index:03}",
+            "status": "PAUSED",
+        }, now=0.0)
+
+    events = []
+    original = worker_module.build_task_projection
+
+    def build(raw, **kwargs):
+        events.append(("build", raw["task_id"]))
+        return original(raw, **kwargs)
+
+    async def advance(path, context, **kwargs):
+        events.append(("advance", "just-admitted"))
+        return None
+
+    async def browser_observation(context, **kwargs):
+        return _inventory("connected")
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(worker_module, "build_task_projection", build)
+    monkeypatch.setattr(worker_module, "build_browser_projection", browser_observation)
+    monkeypatch.setattr(worker, "advance", advance)
+    monkeypatch.setattr(worker, "_maintain_ambient_page_automation", noop)
+    monkeypatch.setattr(worker, "_refresh_rate_limit_cooldown", noop)
+    monkeypatch.setattr(worker, "_close_idle_independent_tabs", noop)
+    monkeypatch.setattr(worker_module, "PROJECTION_REFRESH_BUDGET_SECONDS", math.inf)
+    context = SimpleNamespace(pages=[])
+    asyncio.run(worker.run_once(context))
+
+    assert events[0] == ("advance", "just-admitted")
+    unrelated = [task_id for kind, task_id in events[1:]
+                 if kind == "build" and task_id.startswith("paused-")]
+    assert len(unrelated) == REFRESH_BATCH - 1
+    assert worker._projection_deferred_ids
+
+    cycles = math.ceil(len(worker.registry.tasks_by_id) / REFRESH_BATCH)
+    for _ in range(cycles - 1):
+        asyncio.run(worker.run_once(context))
+    assert not worker._projection_deferred_ids
+
+    def stored_rows():
+        with worker.runtime_db.connection() as connection:
+            return connection.execute(
+                "SELECT task_id, summary_json, detail_json, private_json FROM task_projection "
+                "ORDER BY task_id"
+            ).fetchall()
+
+    incremental = stored_rows()
+    assert len(incremental) == 305
+    worker._projection_global_key = None
+    worker._publish_browser_projection(_inventory("oracle"))
+    assert stored_rows() == incremental
+
+
+def test_rejected_budgeted_invalidation_keeps_unattempted_rows_for_later_cycles(
+    harness, monkeypatch
+):
+    worker = harness.worker
+    _reference(harness, "task-proj-0", "page-1")
+    harness.publish(_inventory("initial"))
+    disconnected = _inventory("new", connected=False, endpoint_connected={"9222": False})
+    worker._publish_browser_projection(disconnected, defer_rows=True)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
+    db = worker.runtime_db
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("budgeted write rejected")
+
+    harness.calls.clear()
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="budgeted write rejected"):
+            worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+    assert len(harness.calls) == 1
+    assert {task_id for task_id, _ in worker._pending_projection_rows} == set(harness.calls)
+    assert worker._projection_deferred_ids == set(worker.registry.tasks_by_id)
+
+    harness.calls.clear()
+    for _ in range(harness.count):
+        worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+    assert set(harness.calls) == set(worker.registry.tasks_by_id)
+    assert len(harness.calls) == harness.count
+    assert not worker._pending_projection_rows
+    assert not worker._projection_deferred_ids
 
 
 def test_idle_inventory_publish_with_only_observed_at_change_skips_rebuild(harness):

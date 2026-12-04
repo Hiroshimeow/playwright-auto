@@ -652,6 +652,8 @@ class CDPAWorker:
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
         self._browser_projection: dict[str, Any] | None = None
+        self._projection_inventory_observation: Mapping[str, Any] | None = None
+        self._projection_deferred_ids: set[str] = set()
         self._projection_global_key: tuple[Any, ...] | None = None
         self._projection_task_keys: dict[str, tuple[int, Any]] = {}
         self._projection_pages: dict[str, list[tuple[Any, ...]]] = {}
@@ -18945,16 +18947,28 @@ class CDPAWorker:
             if row[0] in registry.tasks_by_id
         }
 
-    def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
+    def _publish_browser_projection(
+        self, projection: Mapping[str, Any], *, defer_rows: bool = False
+    ) -> None:
         normalized = dict(projection)
         previous = self._browser_projection
-        if normalized == previous and not self._live_pending_projection_rows():
-            return
-        self._browser_projection = normalized
-        self.runtime_db.put_snapshot("browser", normalized)
-        if self.registry is None:
+        if normalized != previous or self._live_pending_projection_rows():
+            self._browser_projection = normalized
+            self.runtime_db.put_snapshot("browser", normalized)
+        else:
+            normalized = previous
+        if not defer_rows:
+            self._publish_browser_projection_rows(normalized)
+
+    def _publish_browser_projection_rows(
+        self, normalized: Mapping[str, Any] | None, *, budgeted: bool = False
+    ) -> None:
+        if self.registry is None or normalized is None:
             return
         pending = self._live_pending_projection_rows()
+        deferred = self._projection_deferred_ids.intersection(self.registry.tasks_by_id)
+        if normalized is self._projection_inventory_observation and not (deferred or pending):
+            return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
         page_index = self._projection_page_index(pages)
@@ -19000,7 +19014,9 @@ class CDPAWorker:
             }
         else:
             projection_ids.update(task_id for task_id, _ in pending)
+            projection_ids.update(deferred)
             stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
+        self._projection_inventory_observation = normalized
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
         self._projection_task_refs = tasks
@@ -19014,14 +19030,18 @@ class CDPAWorker:
         self._projection_immutable_ids = set(self.registry.immutable_task_ids)
         if not projection_ids and not stale_ids:
             return
-        self._upsert_task_projections(
+        if budgeted:
+            self._projection_deferred_ids = projection_ids
+        refreshed = self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=pages,
             browser_connected=normalized.get("connected"),
             endpoint_connected=normalized.get("endpoint_connected"),
             stale_ids=stale_ids,
             pending=pending,
+            budgeted=budgeted,
         )
+        self._projection_deferred_ids.difference_update(refreshed)
 
     def _maintenance_projection_results(
         self,
@@ -19309,8 +19329,9 @@ class CDPAWorker:
         endpoint_connected: Any,
         stale_ids: Sequence[str] = (),
         pending: Iterable[tuple[str, object]] = (),
-    ) -> None:
-        """Project projection_ids, then stale_ids oldest-first within the time budget."""
+        budgeted: bool = False,
+    ) -> set[str]:
+        """Publish one atomic batch and report the rows that reached it."""
         def build(task_id: str) -> Any:
             return build_task_projection(
                 self.registry.tasks_by_id[task_id],
@@ -19324,28 +19345,38 @@ class CDPAWorker:
             )
 
         mandatory = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
-        refreshed = mandatory.copy()
+        refreshed = set() if budgeted else mandatory.copy()
+        budget_ids = stale_ids
+        if budgeted and mandatory:
+            pending = tuple(pending)
+            pending_ids = {task_id for task_id, _ in pending}
+            budget_ids = sorted(mandatory.union(stale_ids), key=lambda task_id: (
+                task_id not in pending_ids,
+                self._projection_projected_at.get(task_id, float("-inf")),
+                task_id,
+            ))[:PROJECTION_REFRESH_BATCH]
         try:
             projections = [build(task_id) for task_id in sorted(refreshed)]
-            # The budget bounds only the stale pass: it starts after the must-do builds
-            # and the pass always builds one task, so rolling refresh still progresses
-            # when the must-do builds alone exceed the budget.
-            stale_started = time.monotonic()
-            stale_done = 0
-            for task_id in stale_ids:
+            # Browser cycles budget invalidations and age refresh together.
+            # Immediate publications always get at least one rolling refresh.
+            budget_started = time.monotonic()
+            budget_done = 0
+            for task_id in budget_ids:
                 if task_id not in self.registry.tasks_by_id:
                     continue
-                if stale_done and time.monotonic() - stale_started > PROJECTION_REFRESH_BUDGET_SECONDS:
+                if budget_done and time.monotonic() - budget_started > PROJECTION_REFRESH_BUDGET_SECONDS:
                     break
                 refreshed.add(task_id)
                 projections.append(build(task_id))
-                stale_done += 1
+                budget_done += 1
             if projections:
                 self.runtime_db.upsert_task_projections(projections)
         except BaseException:
             failure = object()
             # Stale-only attempts retain their old ages and retry within the rolling budget.
-            self._pending_projection_rows.update({(task_id, failure) for task_id in mandatory})
+            self._pending_projection_rows.update({
+                (task_id, failure) for task_id in mandatory & refreshed
+            })
             raise
         finally:
             # On rollback the new markers supersede the captured ones. On commit
@@ -19356,6 +19387,7 @@ class CDPAWorker:
             for task_id in refreshed:
                 self._projection_projected_at[task_id] = now
             self._publish_dashboard_actions()
+        return refreshed
 
     def _publish_browser_disconnected(self) -> None:
         if (
@@ -19379,6 +19411,8 @@ class CDPAWorker:
         self,
         contexts: Mapping[str, Any],
         runtime_snapshot: Mapping[str, Any],
+        *,
+        defer_rows: bool = False,
     ) -> None:
         inventories = await asyncio.gather(
             *(
@@ -19449,9 +19483,11 @@ class CDPAWorker:
         }
         self._last_browser_inventory_at = time.time()
         self._last_browser_page_count = len(pages)
-        self._publish_browser_projection(projection)
+        self._publish_browser_projection(projection, defer_rows=defer_rows)
 
-    async def _publish_browser_inventory(self, browser_context: Any) -> None:
+    async def _publish_browser_inventory(
+        self, browser_context: Any, *, defer_rows: bool = False
+    ) -> None:
         now = time.time()
         page_count = len(list(getattr(browser_context, "pages", ())))
         if (
@@ -19481,7 +19517,7 @@ class CDPAWorker:
         projection = task.result()
         self._last_browser_inventory_at = now
         self._last_browser_page_count = page_count
-        self._publish_browser_projection(projection)
+        self._publish_browser_projection(projection, defer_rows=defer_rows)
 
     def _publish_affected(self, task_ids: set[str]) -> None:
         pending = self._live_pending_projection_rows()
@@ -19764,6 +19800,7 @@ class CDPAWorker:
                             running_executions=self._running_executions(),
                             cooldown_scopes=self._active_rate_limit_scopes(),
                         ),
+                        defer_rows=True,
                     )
                 if contexts:
                     await self._refresh_rate_limit_cooldown(
@@ -19773,7 +19810,7 @@ class CDPAWorker:
                 assert browser_context is not None
                 await self._maintain_ambient_page_automation(browser_context)
                 if publish_browser:
-                    await self._publish_browser_inventory(browser_context)
+                    await self._publish_browser_inventory(browser_context, defer_rows=True)
                 await self._refresh_rate_limit_cooldown(browser_context)
             self._activate_independent_agents()
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
@@ -20116,6 +20153,11 @@ class CDPAWorker:
 
             lease_endpoints_before = execution_lease_endpoints()
             schedule_due(due_at)
+            if publish_browser:
+                # Selection has used the current observation and taken its leases.
+                # Give command polling and scheduled advances a turn before row builds.
+                await asyncio.sleep(0)
+                self._publish_browser_projection_rows(self._browser_projection, budgeted=True)
             if (
                 endpoint_pool is not None
                 and publish_browser
@@ -20127,6 +20169,7 @@ class CDPAWorker:
                         running_executions=self._running_executions(),
                         cooldown_scopes=self._active_rate_limit_scopes(),
                     ),
+                    defer_rows=True,
                 )
             while running:
                 lease_endpoints_before = execution_lease_endpoints()
@@ -20204,6 +20247,7 @@ class CDPAWorker:
                             running_executions=self._running_executions(),
                             cooldown_scopes=self._active_rate_limit_scopes(),
                         ),
+                        defer_rows=True,
                     )
             if disconnect is not None:
                 raise disconnect
@@ -20218,6 +20262,7 @@ class CDPAWorker:
                             running_executions=self._running_executions(),
                             cooldown_scopes=self._active_rate_limit_scopes(),
                         ),
+                        defer_rows=True,
                     )
                 self._publish_heartbeat(
                     browser_connected=bool(contexts),
