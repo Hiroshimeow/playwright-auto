@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from .cdpa_commands import workflow_control_matrix
@@ -249,12 +249,9 @@ def task_lookup_endpoints(raw: Mapping[str, Any]) -> frozenset[str]:
     )
 
 
-def _roles(
-    raw: Mapping[str, Any],
+def _role_page_lookup(
     browser_pages: Sequence[Mapping[str, Any]],
-    browser_connected: bool | None,
-    endpoint_connected: Mapping[str, bool] | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[dict[tuple[str | None, str], Mapping[str, Any]], dict[str, list[Mapping[str, Any]]]]:
     pages: dict[tuple[str | None, str], Mapping[str, Any]] = {}
     candidates: dict[str, list[Mapping[str, Any]]] = {}
     for page in browser_pages:
@@ -264,9 +261,18 @@ def _roles(
         endpoint_key = str(page.get("endpoint_id") or "").strip() or None
         pages[(endpoint_key, page_key)] = page
         candidates.setdefault(page_key, []).append(page)
+    return pages, candidates
+
+
+def _role_browser_inputs(
+    raw: Mapping[str, Any],
+    pages: Mapping[tuple[str | None, str], Mapping[str, Any]],
+    candidates: Mapping[str, list[Mapping[str, Any]]],
+    browser_connected: bool | None,
+    endpoint_connected: Mapping[str, bool] | None,
+) -> Iterator[tuple[str, Mapping[str, Any], str | None, Mapping[str, Any], bool | None]]:
     source = raw.get("roles") if isinstance(raw.get("roles"), Mapping) else {}
     task_endpoint = _endpoint_id(raw.get("browser_endpoint_id"))
-    result: list[dict[str, Any]] = []
     for logical_role, value in source.items():
         if not isinstance(value, Mapping):
             continue
@@ -280,19 +286,58 @@ def _roles(
                 page = pages.get((None, page_id))
             if page is None and lookup_endpoint is None and len(candidates.get(page_id, ())) == 1:
                 page = candidates[page_id][0]
+        page = page or {}
         endpoint_observed = lookup_endpoint is not None and endpoint_connected is not None
         if endpoint_observed and lookup_endpoint not in endpoint_connected:
             online: bool | None = None
         elif endpoint_observed and not endpoint_connected[lookup_endpoint]:
             online = None
         elif endpoint_observed:
-            online = bool((page or {}).get("online"))
+            online = bool(page.get("online"))
         elif browser_connected is False:
             online = None
         elif browser_connected is True:
-            online = bool((page or {}).get("online"))
+            online = bool(page.get("online"))
         else:
-            online = bool((page or {}).get("online", value.get("online")))
+            online = bool(page.get("online", value.get("online")))
+        yield logical_role, value, role_endpoint, page, online
+
+
+def projection_browser_key(
+    browser: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    availability_only: bool = False,
+) -> tuple[Any, ...]:
+    """Browser inputs of command rows or of the dashboard's offline Resume action."""
+    connected = browser.get("connected")
+    if availability_only and connected is not True:
+        return (False,)
+    pages, candidates = _role_page_lookup(browser.get("pages", ()))
+    endpoints = None if availability_only else browser.get("endpoint_connected")
+    roles = (
+        role for task in tasks
+        for role in _role_browser_inputs(task, pages, candidates, connected, endpoints)
+    )
+    if availability_only:
+        return connected, tuple(online for _, _, _, _, online in roles)
+    return connected, tuple(
+        (online, _public_chat_url(page.get("url") or value.get("page_url")))
+        for _, value, _, page, online in roles
+    )
+
+
+def _roles(
+    raw: Mapping[str, Any],
+    browser_pages: Sequence[Mapping[str, Any]],
+    browser_connected: bool | None,
+    endpoint_connected: Mapping[str, bool] | None = None,
+) -> list[dict[str, Any]]:
+    pages, candidates = _role_page_lookup(browser_pages)
+    result: list[dict[str, Any]] = []
+    for logical_role, value, role_endpoint, page, online in _role_browser_inputs(
+        raw, pages, candidates, browser_connected, endpoint_connected,
+    ):
         result.append(
             {
                 "logical_role": str(logical_role),
@@ -305,7 +350,7 @@ def _roles(
                 "turn": int(value.get("turn") or 0),
                 "online": online,
                 "chat_url": _public_chat_url(
-                    (page or {}).get("url") or value.get("page_url")
+                    page.get("url") or value.get("page_url")
                 ),
                 "last_error": sanitize_text(value.get("last_error"), max_chars=500) or None,
                 "last_activity_at": value.get("last_activity_at"),

@@ -89,6 +89,7 @@ from .cdpa_projection import (
     build_dashboard_actions,
     build_task_projection,
     build_waiting_order,
+    projection_browser_key,
     task_lookup_endpoints,
     writer_maintenance_projections,
 )
@@ -16844,9 +16845,9 @@ class CDPAWorker:
                 ),
             )
             # A command can reach SQLite last with actions built before browser adoption.
-            if self._projection_browser_key(browser, resume_candidates, use_endpoints=False) == (
-                self._projection_browser_key(
-                    self._browser_projection or {}, resume_candidates, use_endpoints=False,
+            if projection_browser_key(browser, resume_candidates, availability_only=True) == (
+                projection_browser_key(
+                    self._browser_projection or {}, resume_candidates, availability_only=True,
                 )
             ):
                 return
@@ -19300,8 +19301,6 @@ class CDPAWorker:
     @staticmethod
     def _projection_page_index(
         pages: Sequence[Mapping[str, Any]],
-        *,
-        page_ids: set[str] | None = None,
     ) -> dict[str, list[tuple[Any, ...]]]:
         """page_id -> entries, keeping only the fields cdpa_projection._roles reads.
 
@@ -19319,7 +19318,7 @@ class CDPAWorker:
         index: dict[str, list[tuple[Any, ...]]] = {}
         for page in pages:
             page_id = str(page.get("page_id") or "").strip()
-            if not page_id or (page_ids is not None and page_id not in page_ids):
+            if not page_id:
                 continue
             index.setdefault(page_id, []).append((
                 str(page.get("endpoint_id") or "").strip() or None,
@@ -19328,29 +19327,6 @@ class CDPAWorker:
                 ("online" in page, page.get("online")),
             ))
         return index
-
-    def _projection_browser_key(
-        self, browser: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]], *,
-        use_endpoints: bool = True,
-    ) -> tuple[Any, ...]:
-        """Browser inputs read by these rows, excluding snapshot and page metadata."""
-        page_ids = {
-            str(role["page_id"])
-            for task in tasks
-            for role in (task["roles"].values() if isinstance(task.get("roles"), Mapping) else ())
-            if isinstance(role, Mapping) and role.get("page_id")
-        }
-        pages = self._projection_page_index(browser.get("pages", ()), page_ids=page_ids)
-        endpoints = browser.get("endpoint_connected") if use_endpoints else None
-        endpoint_values = None
-        if endpoints is not None:
-            lookup_ids = {endpoint for task in tasks for endpoint in task_lookup_endpoints(task)}
-            if lookup_ids:
-                endpoint_values = {
-                    endpoint: (endpoint in endpoints, bool(endpoints.get(endpoint)))
-                    for endpoint in lookup_ids
-                }
-        return browser.get("connected"), pages, endpoint_values
 
     @staticmethod
     def _changed_page_ids(old: Mapping[str, Any], new: Mapping[str, Any]) -> set[str]:
@@ -19662,7 +19638,7 @@ class CDPAWorker:
             published = published or bool(refreshed)
             if not recheck_browser or not refreshed:
                 break
-            if self._projection_browser_key(browser, row_tasks) == self._projection_browser_key(
+            if projection_browser_key(browser, row_tasks) == projection_browser_key(
                 self._browser_projection or {}, row_tasks,
             ):
                 break

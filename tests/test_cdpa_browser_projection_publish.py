@@ -1827,7 +1827,11 @@ def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypa
 
 @pytest.mark.parametrize(
     ("change", "expected_rows"),
-    [("observed-at", 1), ("exact-copy", 1), ("unreferenced-page", 1), ("referenced-page", 2)],
+    [
+        ("observed-at", 1), ("exact-copy", 1), ("unreferenced-page", 1),
+        ("other-endpoint-url", 1), ("referenced-page", 2), ("endpoint-moved", 2),
+        ("matching-availability", 2),
+    ],
 )
 def test_command_recomputes_only_changed_browser_inputs_once(harness, monkeypatch, change, expected_rows):
     worker = harness.worker
@@ -1835,7 +1839,10 @@ def test_command_recomputes_only_changed_browser_inputs_once(harness, monkeypatc
     task_id = "task-proj-a"
     _calm(harness, task_id)
     _reference(harness, task_id, "page-1")
-    initial = _inventory("initial", pages=[_page("page-1", online=True)])
+    pages = [_page("page-1", online=True)]
+    if change == "other-endpoint-url":
+        pages.append(_page("page-1", endpoint="9333", online=True))
+    initial = _inventory("initial", pages=pages)
     harness.publish(initial)
     if change == "exact-copy":
         # An unrelated live marker makes the browser owner adopt equal snapshots.
@@ -1886,8 +1893,16 @@ def test_command_recomputes_only_changed_browser_inputs_once(harness, monkeypatc
                     observation["observed_at"] = f"observation-{attempt}"
                 elif change == "unreferenced-page":
                     observation["pages"].append(_page(f"unrelated-{attempt}", online=True))
+                elif change == "other-endpoint-url":
+                    observation["pages"][1]["url"] = f"https://chatgpt.com/c/other-{attempt}"
                 elif change == "referenced-page":
                     observation["pages"][0]["url"] = f"https://chatgpt.com/c/revision-{attempt}"
+                elif change == "endpoint-moved":
+                    observation["observed_at"] = f"observation-{attempt}"
+                    observation["pages"][0]["endpoint_id"] = "9333"
+                elif change == "matching-availability":
+                    observation["observed_at"] = f"observation-{attempt}"
+                    observation["pages"][0]["online"] = False
                 worker._publish_browser_projection(observation, defer_rows=True)
                 assert worker._browser_projection is not before
                 gates[attempt].set()
@@ -1900,6 +1915,46 @@ def test_command_recomputes_only_changed_browser_inputs_once(harness, monkeypatc
     assert len(action_writes) == 1
     if change == "exact-copy":
         assert db.get_snapshot("browser")["version"] == 1
+    if change in {"endpoint-moved", "matching-availability"}:
+        assert db.get_task_detail(task_id)["roles"][0]["online"] is False
+        assert any(
+            item["task_id"] == task_id and item["reason"] == "offline"
+            for item in action_writes[0]["resume_teams"]
+        )
+
+
+@pytest.mark.parametrize(("change", "expected_writes"), [("url", 1), ("online", 2)])
+def test_command_actions_rechecks_availability_only(harness, monkeypatch, change, expected_writes):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _calm(harness, task_id)
+    _reference(harness, task_id, "page-1")
+    initial = _inventory("initial", pages=[_page("page-1", online=True)])
+    harness.publish(initial)
+    observation = copy.deepcopy(initial)
+    observation["pages"][0][change] = "https://chatgpt.com/c/changed" if change == "url" else False
+    action_writes = []
+    put_snapshot = db.put_snapshot
+
+    def change_browser_during_actions(name, payload):
+        if name == "dashboard_actions":
+            action_writes.append(payload)
+            if len(action_writes) == 1:
+                worker._publish_browser_projection(observation, defer_rows=True)
+        return put_snapshot(name, payload)
+
+    monkeypatch.setattr(db, "put_snapshot", change_browser_during_actions)
+    state = {**worker.registry.tasks_by_id[task_id], "updated_at": "2099-01-01T00:00:00+00:00"}
+    worker._publish_command_state(state)
+
+    assert db.get_snapshot("browser")["payload"] == observation
+    assert len(action_writes) == expected_writes
+    after = db.get_snapshot("dashboard_actions")["payload"]
+    assert any(
+        item["task_id"] == task_id and item["reason"] == "offline"
+        for item in after["resume_teams"]
+    ) == (change == "online")
 
 
 def test_command_after_browser_commit_preserves_offline_resume_action(harness, monkeypatch):
