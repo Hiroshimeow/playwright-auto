@@ -1320,6 +1320,44 @@ def test_failed_reconnect_does_not_leave_disconnected_publisher_memoizing_connec
     assert db.get_snapshot("browser")["payload"]["connected"] is False
 
 
+def test_exact_browser_snapshot_retry_commits_before_task_rows(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    _add_task(harness, "unreferenced")
+    linked = [state["task_id"] for state in harness.states]
+    for task_id in linked:
+        _reference(harness, task_id, "page-1")
+    initial = _inventory("A", pages=[], connected=False, endpoint_connected={"9222": False})
+    reconnected = _inventory("B", pages=[_page("page-1", online=True)])
+    assert harness.publish(initial) == 5
+    with db.connection() as connection:
+        connection.execute("""
+            CREATE TRIGGER reject_browser BEFORE UPDATE ON runtime_snapshot
+            WHEN NEW.name = 'browser'
+            BEGIN SELECT RAISE(ABORT, 'browser snapshot rejected'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="browser snapshot rejected"):
+        harness.publish(reconnected)
+    assert db.get_snapshot("browser")["payload"] == initial
+    assert all(db.get_task_detail(task_id)["roles"][0]["online"] is not True for task_id in linked)
+    with db.connection() as connection:
+        connection.execute("DROP TRIGGER reject_browser")
+
+    snapshots_at_row_write = []
+    upsert = db.upsert_task_projections
+
+    def observe_row_write(projections):
+        snapshot = db.get_snapshot("browser")
+        snapshots_at_row_write.append((snapshot["version"], snapshot["payload"]))
+        return upsert(projections)
+
+    monkeypatch.setattr(db, "upsert_task_projections", observe_row_write)
+    harness.publish(reconnected)
+
+    assert snapshots_at_row_write == [(2, reconnected)]
+    assert all(db.get_task_detail(task_id)["roles"][0]["online"] is True for task_id in linked)
+
+
 def test_catalog_row_build_does_not_block_inventory_or_event_loop(harness, monkeypatch):
     worker = harness.worker
     db = worker.runtime_db

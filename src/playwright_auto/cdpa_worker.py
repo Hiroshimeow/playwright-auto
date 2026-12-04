@@ -16765,16 +16765,21 @@ class CDPAWorker:
     def _publish_dashboard_actions(self) -> None:
         if self.registry is None:
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        browser = self._browser_projection or {}
-        self.runtime_db.put_snapshot(
-            "dashboard_actions",
-            build_dashboard_actions(
-                tasks,
-                browser_pages=browser.get("pages", ()),
-                browser_connected=browser.get("connected"),
-            ),
-        )
+        while True:
+            tasks = list(self.registry.tasks_by_id.values())
+            observation = self._browser_projection
+            browser = observation or {}
+            self.runtime_db.put_snapshot(
+                "dashboard_actions",
+                build_dashboard_actions(
+                    tasks,
+                    browser_pages=browser.get("pages", ()),
+                    browser_connected=browser.get("connected"),
+                ),
+            )
+            # A command can reach SQLite last with actions built before browser adoption.
+            if observation is self._browser_projection:
+                return
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -18952,8 +18957,8 @@ class CDPAWorker:
         normalized = dict(projection)
         previous = self._browser_projection
         if normalized != previous or self._live_pending_projection_rows():
-            self._browser_projection = normalized
             self.runtime_db.put_snapshot("browser", normalized)
+            self._browser_projection = normalized
         else:
             normalized = previous
         if not defer_rows:
