@@ -13,9 +13,11 @@ import asyncio
 import collections
 import hashlib
 import json
+import socket
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -38,7 +40,7 @@ INTERVAL = registry_module.ACTIVE_REPORT_CHECK_SECONDS
 
 
 class Harness:
-    """One RUNNING waiting hop driven through the real pool scheduler."""
+    """One accepted waiting hop driven through the real scheduler."""
 
     def __init__(self, tmp_path: Path, monkeypatch, *, snapshot_factory=None, locate=None,
                  task_id="cadence"):
@@ -127,6 +129,14 @@ class Harness:
             self.age_report_check()
             await self.worker.run_once_pool(pool)
 
+    async def run_single(self, cycles=CYCLES):
+        context = SimpleNamespace(pages=[])
+        self.worker.hydrate_runtime()
+        for _ in range(cycles):
+            self.age_report_check()
+            await self.worker.run_once(context, publish_browser=False)
+        return self.store.load(self.path)
+
     def run(self, cycles=CYCLES, *, partition=False, drop_contexts=False):
         async def main():
             pool = await _pool(self.store)
@@ -165,14 +175,15 @@ def _responding(state):
     )
 
 
-def test_waiting_hop_gets_dom_tick_every_slow_cycle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("single_context", [False, True], ids=["pool", "single-context"])
+def test_waiting_hop_gets_dom_tick_every_slow_cycle(tmp_path, monkeypatch, single_context):
     h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
 
-    saved = h.run()
+    saved = asyncio.run(h.run_single()) if single_context else h.run()
 
-    assert h.counts["_dispatch_browser_provider"] >= CYCLES - 1
-    assert h.counts["_poll_running_report_result"] >= CYCLES - 1
-    assert h.report_polls() >= CYCLES
+    assert h.counts["_dispatch_browser_provider"] == CYCLES
+    assert h.counts["_poll_running_report_result"] == CYCLES
+    assert h.counts["_observe_due_report"] == 0
     wait = _active_hop(saved)["wait"]
     assert wait.get("active_stall_since"), "the first dispatched tick must start the stall clock"
     assert wait.get("controller_progress_at")
@@ -413,9 +424,9 @@ def test_pool_wait_ends_and_gets_dom_tick_when_endpoint_is_usable_on_slow_cycles
 
     assert saved["status"] == "RUNNING"
     assert (saved.get("waiting") or {}).get("reason") is None
-    assert h.counts["advance"] >= 1
-    assert h.counts["_dispatch_browser_provider"] >= CYCLES - 2
-    assert h.report_polls() >= CYCLES - 1
+    assert h.counts["_dispatch_browser_provider"] == CYCLES
+    assert h.counts["_poll_running_report_result"] == CYCLES
+    assert h.counts["_observe_due_report"] == 0
     assert h.ledger_unchanged()
     assert not h.client_calls
 
@@ -431,6 +442,62 @@ def test_pool_wait_with_unusable_endpoint_keeps_report_poll_without_dispatch(tmp
     assert h.counts["_dispatch_browser_provider"] == 0
     assert h.counts["advance"] == 0
     assert h.counts["_observe_due_report"] >= CYCLES - 1
+    assert h.ledger_unchanged()
+
+
+@pytest.mark.parametrize("with_report", [True, False], ids=["exact-report", "no-report"])
+def test_single_context_pool_wait_polls_report_without_advance(tmp_path, monkeypatch, with_report):
+    h = Harness(tmp_path, monkeypatch)
+    _to_pool_wait(h)
+    before = h.store.load(h.path)
+    accepted = _active_hop(before)
+    ledger = worker_module.RequestLedger(h.ledger_path).peek(accepted["request_id"])
+    assert ledger.status is worker_module.RequestStatus.SENT
+    assert ledger.attempts == h.receipt.attempts == 1
+    assert before["endpoint_pinned"]
+    if with_report:
+        report = _write_report(h, tmp_path)
+        verified = h.worker._read_completed_report_result(before, accepted)
+        assert verified is not None and verified[0].route == "DEV"
+        assert verified[1].path == report.relative_to(tmp_path).as_posix()
+    h._count("_read_completed_report_result")
+
+    class NoBrowserActions:
+        def __getattr__(self, name):
+            h.client_calls[name] += 1
+            pytest.fail(f"Unexpected browser action: {name}")
+
+    def reject_network(*_args, **_kwargs):
+        h.client_calls["network"] += 1
+        pytest.fail("Unexpected network access")
+
+    async def run():
+        # Patch after creating the event loop, which uses a local wakeup socket.
+        monkeypatch.setattr(socket, "getaddrinfo", reject_network)
+        monkeypatch.setattr(socket.socket, "connect", reject_network)
+        monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+        return await h.run_single(cycles)
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda _ctx, _cfg: NoBrowserActions())
+    cycles = 1 if with_report else CYCLES
+    saved = asyncio.run(run())
+
+    if with_report:
+        assert saved["hops"][0]["state"] == "routed"
+        assert saved["route_timeline"][-1]["kind"] == "report_route_recovered"
+        assert _active_hop(saved)["target_role"] == "DEV"
+        assert _active_hop(saved)["state"] == "pre_send"
+        assert _active_hop(saved)["receipt"] is None
+    else:
+        assert (saved["status"], saved["waiting"]["reason"]) == ("WAITING", "browser_pool")
+        assert saved["hops"][0]["state"] == "waiting"
+    assert h.counts["_observe_due_report"] == cycles
+    assert h.counts["_read_completed_report_result"] == cycles
+    assert h.counts["advance"] == 0
+    assert h.counts["_dispatch_browser_provider"] == 0
+    assert not h.client_calls
+    assert saved["hops"][0]["receipt"] == accepted["receipt"]
+    assert saved["endpoint_pinned"] and saved["browser_endpoint_id"] == before["browser_endpoint_id"]
     assert h.ledger_unchanged()
 
 
