@@ -253,6 +253,8 @@ _STREAM_STATUS_RECOVERY_SECONDS = 30.0
 # PROJECTION_FULL_REFRESH_SECONDS plus ceil(N / PROJECTION_REFRESH_BATCH)
 # publishes.
 PROJECTION_FULL_REFRESH_SECONDS = 60.0
+# Basis recorded by a failed maintenance recompute: never matches any evidence.
+_MAINTENANCE_FAILED_BASIS: tuple[str, dict[str, Any]] = ("", {})
 PROJECTION_REFRESH_BATCH = 25
 # The stale batch is also bounded by time: it stops once this much build time
 # has elapsed, but always refreshes at least one stale task so the rolling
@@ -18960,7 +18962,9 @@ class CDPAWorker:
             str(task.get("task_id") or ""): (id(task), task.get("updated_at"))
             for task in tasks
         }
-        maintenance = self._maintenance_projection_results(tasks, maintenance_evidence, task_keys)
+        maintenance, maintenance_basis = self._maintenance_projection_results(
+            tasks, maintenance_evidence, task_keys
+        )
         maintenance_failed = maintenance is None
         if maintenance is None:
             maintenance = self._projection_maintenance
@@ -18993,6 +18997,7 @@ class CDPAWorker:
         self._projection_queue_ids = queue_ids
         self._projection_endpoints = endpoints
         self._projection_maintenance = maintenance
+        self._projection_maintenance_basis = maintenance_basis
         self._projection_immutable_ids = set(self.registry.immutable_task_ids)
         if not projection_ids and not stale_ids:
             return
@@ -19009,8 +19014,16 @@ class CDPAWorker:
         tasks: Sequence[Mapping[str, Any]],
         evidence: Any,
         task_keys: Mapping[str, tuple[int, Any]],
-    ) -> dict[str, dict[str, Any]] | None:
-        """Per-task maintenance results, reused while their inputs are unchanged.
+    ) -> tuple[
+        dict[str, dict[str, Any]] | None, tuple[str, dict[str, Any]] | None
+    ]:
+        """Per-task maintenance results and the cache basis they were computed for.
+
+        The basis is returned, not stored: the caller commits it together with the
+        adopted map, so an exception before adoption cannot leave a basis that
+        claims an evidence the held map was not computed for.
+
+        Per-task maintenance results, reused while their inputs are unchanged.
 
         The result of each STOPPED task depends only on its own task dict (the
         identity key) and on the evidence, so an identical evidence and an unchanged
@@ -19018,7 +19031,8 @@ class CDPAWorker:
         type-preserving JSON text: Python equality would alias True, 1 and 1.0,
         which the proof projection tells apart. Evidence that does not serialize
         is never cached. None means the computation failed: the caller keeps the
-        old map and rebuilds every STOPPED task.
+        old map, marks the basis failed and rebuilds every STOPPED task now and on
+        the next publish.
         """
         stopped = {
             task_id: task_keys[task_id]
@@ -19032,18 +19046,16 @@ class CDPAWorker:
             canonical = None
         basis = self._projection_maintenance_basis
         if canonical is not None and basis is not None and basis[1] == stopped and basis[0] == canonical:
-            return self._projection_maintenance
+            return self._projection_maintenance, basis
         try:
             result = writer_maintenance_projections(tasks, evidence)
         except Exception as exc:
-            self._projection_maintenance_basis = None
             print(
                 f"cdpa-worker: writer maintenance projection failed: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
-            return None
-        self._projection_maintenance_basis = None if canonical is None else (canonical, stopped)
-        return result
+            return None, _MAINTENANCE_FAILED_BASIS
+        return result, None if canonical is None else (canonical, stopped)
 
     def _incremental_projection_ids(
         self,
@@ -19090,7 +19102,10 @@ class CDPAWorker:
                 for task in tasks
                 if task_lookup_endpoints(task) & changed_endpoints
             }
-        if maintenance_failed:
+        # A failed recompute rebuilt the STOPPED rows from the evidence while the
+        # held map stayed old, so the next publish must rebuild them again even if
+        # its own map equals the held one.
+        if maintenance_failed or self._projection_maintenance_basis is _MAINTENANCE_FAILED_BASIS:
             explicit |= {
                 str(task.get("task_id") or "") for task in tasks if task.get("status") == "STOPPED"
             }

@@ -1008,3 +1008,44 @@ def test_maintenance_evidence_that_does_not_serialize_is_never_cached(maintenanc
     maintenance_spy.publish(_inventory("t1"))
     maintenance_spy.publish(_inventory("t2"))
     assert len(maintenance_spy.spy) == 2
+
+
+def _role_changed_evidence(harness):
+    """Evidence whose maintenance result for task-proj-0 differs from the fixture's."""
+    return {**harness.evidence,
+            "bindings": [_binding("task-proj-0", "REVIEW"), *map(_binding, STOPPED_IDS[1:])]}
+
+
+def test_exception_before_adoption_does_not_leave_a_basis_for_the_unadopted_map(stopped, monkeypatch):
+    worker = stopped.worker
+    stopped.evidence = _role_changed_evidence(stopped)
+    real = worker._stale_projection_ids
+    state = {"raise": True}
+
+    def flaky(*args, **kwargs):
+        if state.pop("raise", False):
+            raise RuntimeError("transient")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_stale_projection_ids", flaky)
+    with pytest.raises(RuntimeError):
+        stopped.publish(_inventory("t1"))
+    stopped.publish(_inventory("t2"))
+    _equals_fresh_full_build(stopped)
+
+
+def test_failed_maintenance_recompute_clears_the_basis_so_returning_evidence_recomputes(stopped, monkeypatch):
+    original = stopped.evidence
+    working = worker_module.writer_maintenance_projections
+
+    def boom(tasks, evidence):
+        raise RuntimeError("maintenance exploded")
+
+    stopped.evidence = _role_changed_evidence(stopped)
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", boom)
+    stopped.publish(_inventory("t1"))
+    assert sorted(stopped.calls) == sorted(STOPPED_IDS)
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", working)
+    stopped.evidence = original
+    stopped.publish(_inventory("t2"))
+    _equals_fresh_full_build(stopped)
