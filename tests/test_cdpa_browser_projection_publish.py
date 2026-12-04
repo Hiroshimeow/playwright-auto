@@ -1316,7 +1316,6 @@ def test_command_started_after_new_browser_snapshot_commit_cannot_overwrite_new_
     publisher = threading.current_thread()
     command_built, release_command = threading.Event(), threading.Event()
     put_snapshot = db.put_snapshot
-    projection_inputs = worker._projection_inputs
     upsert = db.upsert_task_projections
     command = None
 
@@ -1326,12 +1325,8 @@ def test_command_started_after_new_browser_snapshot_commit_cannot_overwrite_new_
         if name == "browser":
             assert db.get_snapshot("browser")["payload"] == inventory
             command = executor.submit(worker._publish_command_state, state)
-        return version
-
-    def wait_for_command_build():
-        if threading.current_thread() is publisher:
             assert command_built.wait(timeout=10)
-        return projection_inputs()
+        return version
 
     def hold_command_upsert(projections):
         if threading.current_thread() is not publisher:
@@ -1341,7 +1336,6 @@ def test_command_started_after_new_browser_snapshot_commit_cannot_overwrite_new_
 
     with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
         patch.setattr(db, "put_snapshot", start_command_after_commit)
-        patch.setattr(worker, "_projection_inputs", wait_for_command_build)
         patch.setattr(db, "upsert_task_projections", hold_command_upsert)
         try:
             harness.publish(inventory)

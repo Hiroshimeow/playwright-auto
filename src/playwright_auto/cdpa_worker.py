@@ -16959,7 +16959,12 @@ class CDPAWorker:
                 )
                 return
             affected = self.registry.update_task(snapshot, now=time.time())
-        self._publish_affected(affected)
+        while True:
+            observation = self._browser_projection
+            self._publish_affected(affected)
+            # A command row written across browser adoption must converge on the new observation.
+            if not affected or observation is self._browser_projection:
+                break
         self._publish_agents()
 
     def _command_replay_state(
