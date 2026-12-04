@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
 import json
 import math
+import sqlite3
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -352,6 +356,30 @@ def test_set_pool_wait_defers_publish_to_the_callers_affected_set(harness):
     assert "task-proj-a" in harness.calls
 
 
+def test_pool_wait_reprojects_dependency_status_in_stopped_child_context(harness):
+    parent_id = "task-proj-a"
+    child_id = "task-proj-0"
+    _replace(harness, child_id, status="STOPPED", depends_on_task_ids=[parent_id])
+    worker = harness.worker
+    db = worker.runtime_db
+    harness.publish(_inventory("t0"))
+    parent = worker.registry.tasks_by_id[parent_id]
+    assert parent["status"] == "INBOX"
+    diagnostics = db.get_task_detail(child_id)["dependency_diagnostics"]
+
+    def projected_dependency_status():
+        context = db.get_task_private(child_id)["materials"]["runtime-task-context"]
+        return json.loads(context["content"])["dependencies"]
+
+    assert projected_dependency_status() == [{"task_id": parent_id, "status": "INBOX"}]
+    for waiting, status in ((True, "WAITING"), (False, "INBOX")):
+        affected: set[str] = set()
+        parent = worker._set_pool_wait(parent, waiting=waiting, affected=affected)
+        worker._publish_affected(affected)
+        assert db.get_task_detail(child_id)["dependency_diagnostics"] == diagnostics
+        assert projected_dependency_status() == [{"task_id": parent_id, "status": status}]
+
+
 def _queue_position(harness, task_id):
     detail = harness.worker.runtime_db.get_task_detail(task_id)
 
@@ -387,6 +415,35 @@ def test_leaving_the_inbox_queue_updates_peer_queue_position_on_affected_publish
     harness.worker._publish_affected(harness.worker.registry.update_task(state, now=0.0))
     after = {t: _queue_position(harness, t) for t in QUEUE_IDS if t != leader}
     assert sorted(after.values()) == [1, 2, 3]
+
+
+def test_failed_affected_upsert_retries_the_queue_peers(harness, monkeypatch):
+    _make_inbox(harness, *QUEUE_IDS)
+    inventory = _inventory("t0")
+    harness.publish(inventory)
+    before = {task_id: _queue_position(harness, task_id) for task_id in QUEUE_IDS}
+    assert sorted(before.values()) == [1, 2, 3, 4]
+    leader = min(before, key=before.get)
+    _replace(harness, leader, status="RUNNING", updated_at="2099-01-01T00:00:00+00:00")
+    worker = harness.worker
+    db = worker.runtime_db
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("queue upsert rejected")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="queue upsert rejected"):
+            worker._publish_affected({leader})
+
+    assert {task_id: _queue_position(harness, task_id) for task_id in QUEUE_IDS} == before
+    harness.calls.clear()
+    worker._publish_affected({leader})
+    assert sorted(harness.calls) == sorted(QUEUE_IDS)
+    assert sorted(_queue_position(harness, task_id) for task_id in before if task_id != leader) == [1, 2, 3]
+    assert harness.publish(inventory) == 0
 
 
 def test_inventory_publish_updates_queue_positions_when_queue_order_changed(harness):
@@ -948,6 +1005,216 @@ def test_old_command_publication_cannot_leave_a_terminal_row_without_the_returne
     assert detail[victim] == _fresh_detail(returning, victim)
 
 
+def test_command_started_after_new_browser_snapshot_commit_cannot_overwrite_new_row(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _reference(harness, task_id, "page-9", endpoint="9333")
+    harness.publish(_inventory("t0"))
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is None
+    inventory = _inventory(
+        "t1", pages=[*_pages(), _page("page-9", endpoint="9333", online=True)], endpoint_connected=BACK
+    )
+    state = {**worker.registry.tasks_by_id[task_id], "updated_at": "2099-01-01T00:00:00+00:00"}
+    publisher = threading.current_thread()
+    command_built, release_command = threading.Event(), threading.Event()
+    put_snapshot = db.put_snapshot
+    projection_inputs = worker._projection_inputs
+    upsert = db.upsert_task_projections
+    command = None
+
+    def start_command_after_commit(name, payload):
+        nonlocal command
+        version = put_snapshot(name, payload)
+        if name == "browser":
+            assert db.get_snapshot("browser")["payload"] == inventory
+            command = executor.submit(worker._publish_command_state, state)
+        return version
+
+    def wait_for_command_build():
+        if threading.current_thread() is publisher:
+            assert command_built.wait(timeout=10)
+        return projection_inputs()
+
+    def hold_command_upsert(projections):
+        if threading.current_thread() is not publisher:
+            command_built.set()
+            assert release_command.wait(timeout=10)
+        return upsert(projections)
+
+    with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
+        patch.setattr(db, "put_snapshot", start_command_after_commit)
+        patch.setattr(worker, "_projection_inputs", wait_for_command_build)
+        patch.setattr(db, "upsert_task_projections", hold_command_upsert)
+        try:
+            harness.publish(inventory)
+            assert db.get_task_detail(task_id)["roles"][0]["online"] is True
+        finally:
+            release_command.set()
+        assert command is not None
+        command.result(timeout=10)
+
+    persisted = db.get_task_detail(task_id)["roles"][0]["online"]
+    expected = _fresh_detail(harness, task_id)["roles"][0]["online"]
+    assert expected is True
+    assert persisted == expected
+
+
+def test_failed_reconnect_does_not_leave_disconnected_publisher_memoizing_connected_db(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    worker._publish_browser_disconnected()
+    assert db.get_snapshot("browser")["payload"]["connected"] is False
+
+    def fail_build(raw, **kwargs):
+        raise RuntimeError("reconnect build rejected")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(worker_module, "build_task_projection", fail_build)
+        with pytest.raises(RuntimeError, match="reconnect build rejected"):
+            harness.publish(_inventory("reconnect"))
+
+    assert db.get_snapshot("browser")["payload"]["connected"] is True
+    worker._publish_browser_disconnected()
+    assert db.get_snapshot("browser")["payload"]["connected"] is False
+
+
+def test_catalog_row_build_does_not_block_inventory_or_event_loop(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    harness.publish(_inventory("t0"))
+    worker._browser_cycle_active = True
+    db.enqueue_command(
+        command_id="catalog-reload", idempotency_key="catalog-reload", kind="reload_catalog",
+        task_id=None, expected_task_version=None, payload={},
+    )
+    publisher = threading.current_thread()
+    catalog_building = threading.Event()
+    release = threading.Event()
+    hold_expired = threading.Event()
+    ordering = []
+    build = worker_module.build_task_projection
+    put_snapshot = db.put_snapshot
+
+    def hold_first_catalog_build(raw, **kwargs):
+        if threading.current_thread() is not publisher and not catalog_building.is_set():
+            catalog_building.set()
+            if not release.wait(timeout=5):
+                hold_expired.set()
+        return build(raw, **kwargs)
+
+    def observe_snapshot(name, payload):
+        if name == "browser":
+            ordering.append(("inventory", release.is_set(), hold_expired.is_set()))
+        return put_snapshot(name, payload)
+
+    async def exercise_catalog_overlap():
+        loop = asyncio.get_running_loop()
+        # The harness freezes time.monotonic for rolling-refresh tests.
+        monkeypatch.setattr(loop, "time", time.perf_counter)
+        command = asyncio.create_task(asyncio.to_thread(worker.dispatch_command_once))
+        try:
+            assert await asyncio.to_thread(catalog_building.wait, 10)
+            callback = asyncio.Event()
+
+            def tick():
+                ordering.append(("loop callback", release.is_set(), hold_expired.is_set()))
+                callback.set()
+
+            loop.call_later(0.05, tick)
+            harness.publish(_inventory("t1"))
+            await asyncio.wait_for(callback.wait(), timeout=5)
+        finally:
+            release.set()
+            result = await asyncio.wait_for(command, timeout=10)
+        assert result["status"] == "applied"
+
+    monkeypatch.setattr(worker_module, "build_task_projection", hold_first_catalog_build)
+    monkeypatch.setattr(db, "put_snapshot", observe_snapshot)
+    asyncio.run(exercise_catalog_overlap())
+    assert ordering == [("inventory", False, False), ("loop callback", False, False)]
+
+
+@pytest.mark.parametrize("failure", ["build", "upsert"])
+def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypatch, failure):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _reference(harness, task_id, "page-1")
+    harness.publish(_inventory("t0", pages=[_page("page-1", online=True)]))
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is True
+
+    with monkeypatch.context() as rejected:
+        if failure == "build":
+            def reject_build(raw, **kwargs):
+                raise RuntimeError("disconnect build rejected")
+
+            rejected.setattr(worker_module, "build_task_projection", reject_build)
+        else:
+            upsert = db._upsert_unlocked
+
+            def reject_upsert(connection, projections):
+                assert upsert(connection, projections)
+                raise sqlite3.OperationalError("disconnect upsert rejected")
+
+            rejected.setattr(db, "_upsert_unlocked", reject_upsert)
+        with pytest.raises(RuntimeError if failure == "build" else sqlite3.OperationalError, match="rejected"):
+            worker._publish_browser_disconnected()
+
+    assert db.get_snapshot("browser")["payload"]["connected"] is False
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is True
+    worker._publish_browser_disconnected()
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is None
+    assert harness.publish(worker._browser_projection) == 0
+
+
+def test_command_after_browser_commit_preserves_offline_resume_action(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _calm(harness, task_id)
+    _reference(harness, task_id, "page-1")
+    harness.publish(_inventory("t0", pages=[_page("page-1", online=True)]))
+
+    def has_offline_resume():
+        actions = db.get_snapshot("dashboard_actions")["payload"]["resume_teams"]
+        return any(item["task_id"] == task_id and item["reason"] == "offline" for item in actions)
+
+    assert not has_offline_resume()
+    inventory = _inventory("t1", pages=[])
+    state = {**worker.registry.tasks_by_id[task_id], "updated_at": "2099-01-01T00:00:00+00:00"}
+    publisher = threading.current_thread()
+    actions_built = threading.Event()
+    release = threading.Event()
+    put_snapshot = db.put_snapshot
+    command = None
+
+    def overlap_command_actions(name, payload):
+        nonlocal command
+        if name == "dashboard_actions" and threading.current_thread() is not publisher:
+            actions_built.set()
+            assert release.wait(timeout=10)
+        version = put_snapshot(name, payload)
+        if name == "browser":
+            assert db.get_snapshot("browser")["payload"] == inventory
+            command = executor.submit(worker._publish_command_state, state)
+            assert actions_built.wait(timeout=10)
+        return version
+
+    with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
+        patch.setattr(db, "put_snapshot", overlap_command_actions)
+        try:
+            harness.publish(inventory)
+            assert has_offline_resume()
+        finally:
+            release.set()
+        assert command is not None
+        command.result(timeout=10)
+
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is False
+    assert has_offline_resume()
+
+
 def _fresh_detail(harness, task_id):
     worker = harness.worker
     tasks, waiting_order, evidence = worker._projection_inputs()
@@ -1014,6 +1281,111 @@ def _role_changed_evidence(harness):
     """Evidence whose maintenance result for task-proj-0 differs from the fixture's."""
     return {**harness.evidence,
             "bindings": [_binding("task-proj-0", "REVIEW"), *map(_binding, STOPPED_IDS[1:])]}
+
+
+@pytest.mark.parametrize("failure", ["build", "upsert"])
+@pytest.mark.parametrize("retry", ["identical", "new_observation", "affected"])
+def test_failed_projection_publish_retries_only_the_unpersisted_row(stopped, monkeypatch, failure, retry):
+    worker = stopped.worker
+    db = worker.runtime_db
+    task_id = "task-proj-0"
+    previous = db.get_task_detail(task_id)
+    stopped.evidence = _role_changed_evidence(stopped)
+    inventory = _inventory("t1")
+
+    with monkeypatch.context() as rejected:
+        if failure == "build":
+            def fail_build(raw, **kwargs):
+                assert raw["task_id"] == task_id
+                raise RuntimeError("build rejected")
+
+            rejected.setattr(worker_module, "build_task_projection", fail_build)
+        else:
+            real_upsert = db._upsert_unlocked
+
+            def fail_upsert(connection, projections):
+                assert real_upsert(connection, projections)
+                raise sqlite3.OperationalError("upsert rejected")
+
+            rejected.setattr(db, "_upsert_unlocked", fail_upsert)
+        with pytest.raises(RuntimeError if failure == "build" else sqlite3.OperationalError, match="rejected"):
+            stopped.publish(inventory)
+
+    assert db.get_task_detail(task_id) == previous
+    assert db.get_snapshot("browser")["payload"] == inventory
+    upsert = db._upsert_unlocked
+
+    def check_pending_during_write(connection, projections):
+        changed = upsert(connection, projections)
+        assert changed
+        assert worker._pending_projection_rows, "retry was acknowledged before SQLite committed"
+        return changed
+
+    stopped.calls.clear()
+    with monkeypatch.context() as retrying:
+        retrying.setattr(db, "_upsert_unlocked", check_pending_during_write)
+        if retry == "affected":
+            worker._publish_affected(set())
+        else:
+            if retry == "new_observation":
+                inventory = {**inventory, "observed_at": "t2"}
+            stopped.publish(inventory)
+    assert stopped.calls == [task_id]
+    persisted = db.get_task_detail(task_id)
+    assert persisted["writer_maintenance"]["bindings"][0]["role"] == "REVIEW"
+    assert not worker._pending_projection_rows
+    assert stopped.publish(inventory) == 0
+
+
+def test_successful_retry_does_not_acknowledge_a_newer_failed_batch(stopped, monkeypatch):
+    worker = stopped.worker
+    db = worker.runtime_db
+    task_id = "task-proj-0"
+    stopped.evidence = _role_changed_evidence(stopped)
+    publisher = threading.current_thread()
+    retry_built = threading.Event()
+    release = threading.Event()
+    upsert = db.upsert_task_projections
+    upsert_unlocked = db._upsert_unlocked
+
+    def reject_inventory_after_sql(connection, projections):
+        changed = upsert_unlocked(connection, projections)
+        if threading.current_thread() is publisher:
+            assert changed
+            raise sqlite3.OperationalError("inventory upsert rejected")
+        return changed
+
+    def hold_affected_upsert(projections):
+        if threading.current_thread() is not publisher:
+            retry_built.set()
+            assert release.wait(timeout=10)
+        return upsert(projections)
+
+    inventory = _inventory("t2")
+    with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
+        patch.setattr(db, "upsert_task_projections", hold_affected_upsert)
+        patch.setattr(db, "_upsert_unlocked", reject_inventory_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="inventory upsert rejected"):
+            stopped.publish(_inventory("t1"))
+        older_retry = executor.submit(worker._publish_affected, {task_id})
+        try:
+            assert retry_built.wait(timeout=10)
+            stopped.evidence = {
+                **stopped.evidence, "bindings": [_binding(task_id, "LEAD"), *map(_binding, STOPPED_IDS[1:])],
+            }
+            with pytest.raises(sqlite3.OperationalError, match="inventory upsert rejected"):
+                stopped.publish(inventory)
+        finally:
+            release.set()
+        older_retry.result(timeout=10)
+
+    assert db.get_task_detail(task_id)["writer_maintenance"]["bindings"][0]["role"] == "REVIEW"
+    stopped.calls.clear()
+    stopped.publish(inventory)
+    assert stopped.calls == [task_id]
+    assert db.get_task_detail(task_id)["writer_maintenance"]["bindings"][0]["role"] == "LEAD"
+    assert not worker._pending_projection_rows
+    assert stopped.publish(inventory) == 0
 
 
 def test_exception_before_adoption_does_not_leave_a_basis_for_the_unadopted_map(stopped, monkeypatch):

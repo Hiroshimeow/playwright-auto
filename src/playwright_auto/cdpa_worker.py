@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
@@ -660,6 +660,8 @@ class CDPAWorker:
         self._projection_queue_ids: tuple[str, ...] | None = None
         # task_id -> monotonic time of its last projection (rolling refresh).
         self._projection_projected_at: dict[str, float] = {}
+        # Failure markers let a batch acknowledge only failures it saw before building.
+        self._pending_projection_rows: set[tuple[str, object]] = set()
         # Held so task-dict ids in the fingerprint cannot be recycled.
         self._projection_task_refs: list[dict[str, Any]] = []
         # Baselines of the per-task and per-endpoint diffs of the inventory publish.
@@ -18937,12 +18939,13 @@ class CDPAWorker:
     def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
         normalized = dict(projection)
         previous = self._browser_projection
-        if normalized == previous:
+        if normalized == previous and not self._pending_projection_rows:
             return
         self._browser_projection = normalized
         self.runtime_db.put_snapshot("browser", normalized)
         if self.registry is None:
             return
+        pending = self._pending_projection_rows.copy()
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
         page_index = self._projection_page_index(pages)
@@ -18987,6 +18990,7 @@ class CDPAWorker:
                 if task_id in projection_ids
             }
         else:
+            projection_ids.update(task_id for task_id, _ in pending)
             stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
         self._projection_global_key = global_key
         self._projection_task_keys = task_keys
@@ -19007,6 +19011,7 @@ class CDPAWorker:
             browser_connected=normalized.get("connected"),
             endpoint_connected=normalized.get("endpoint_connected"),
             stale_ids=stale_ids,
+            pending=pending,
         )
 
     def _maintenance_projection_results(
@@ -19294,6 +19299,7 @@ class CDPAWorker:
         browser_connected: Any,
         endpoint_connected: Any,
         stale_ids: Sequence[str] = (),
+        pending: Iterable[tuple[str, object]] = (),
     ) -> None:
         """Project projection_ids, then stale_ids oldest-first within the time budget."""
         def build(task_id: str) -> Any:
@@ -19309,29 +19315,43 @@ class CDPAWorker:
             )
 
         refreshed = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
-        projections = [build(task_id) for task_id in sorted(refreshed)]
-        # The budget bounds only the stale pass: it starts after the must-do builds
-        # and the pass always builds one task, so rolling refresh still progresses
-        # when the must-do builds alone exceed the budget.
-        stale_started = time.monotonic()
-        stale_done = 0
-        for task_id in stale_ids:
-            if task_id not in self.registry.tasks_by_id:
-                continue
-            if stale_done and time.monotonic() - stale_started > PROJECTION_REFRESH_BUDGET_SECONDS:
-                break
-            projections.append(build(task_id))
-            refreshed.add(task_id)
-            stale_done += 1
+        try:
+            projections = [build(task_id) for task_id in sorted(refreshed)]
+            # The budget bounds only the stale pass: it starts after the must-do builds
+            # and the pass always builds one task, so rolling refresh still progresses
+            # when the must-do builds alone exceed the budget.
+            stale_started = time.monotonic()
+            stale_done = 0
+            for task_id in stale_ids:
+                if task_id not in self.registry.tasks_by_id:
+                    continue
+                if stale_done and time.monotonic() - stale_started > PROJECTION_REFRESH_BUDGET_SECONDS:
+                    break
+                refreshed.add(task_id)
+                projections.append(build(task_id))
+                stale_done += 1
+            if projections:
+                self.runtime_db.upsert_task_projections(projections)
+        except BaseException:
+            failure = object()
+            self._pending_projection_rows.update({(task_id, failure) for task_id in refreshed})
+            raise
+        finally:
+            # On rollback the new markers supersede the captured ones. On commit
+            # only the captured markers are settled, preserving concurrent failures.
+            self._pending_projection_rows.difference_update({row for row in pending if row[0] in refreshed})
         if projections:
-            self.runtime_db.upsert_task_projections(projections)
             now = time.monotonic()
             for task_id in refreshed:
                 self._projection_projected_at[task_id] = now
             self._publish_dashboard_actions()
 
     def _publish_browser_disconnected(self) -> None:
-        if self._browser_projection is not None and self._browser_projection.get("connected") is False:
+        if (
+            self._browser_projection is not None
+            and self._browser_projection.get("connected") is False
+            and not self._pending_projection_rows
+        ):
             return
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
@@ -19453,20 +19473,25 @@ class CDPAWorker:
         self._publish_browser_projection(projection)
 
     def _publish_affected(self, task_ids: set[str]) -> None:
-        if self.registry is None or not task_ids:
+        pending = self._pending_projection_rows.copy()
+        if self.registry is None or not (task_ids or pending):
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         browser = self._browser_projection or {}
-        queue_ids = browser_queue_task_ids(tasks)
-        projection_ids = self._projection_ids(
-            tasks, set(task_ids), queue_ids=queue_ids, include_waiting=True
-        )
-        self._projection_queue_ids = queue_ids
+        projection_ids: set[str] = set()
+        if task_ids:
+            queue_ids = browser_queue_task_ids(tasks)
+            projection_ids = self._projection_ids(
+                tasks, task_ids, queue_ids=queue_ids, include_waiting=True
+            )
+            self._projection_queue_ids = queue_ids
+        projection_ids.update(task_id for task_id, _ in pending)
         self._upsert_task_projections(
             tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=browser.get("pages", ()),
             browser_connected=browser.get("connected"),
             endpoint_connected=browser.get("endpoint_connected"),
+            pending=pending,
         )
 
     def _ambient_page_has_active_controller(
