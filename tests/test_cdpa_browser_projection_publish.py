@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import json
 import math
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -350,6 +351,30 @@ def test_set_pool_wait_defers_publish_to_the_callers_affected_set(harness):
     assert harness.calls == []
     harness.worker._publish_affected(affected)
     assert "task-proj-a" in harness.calls
+
+
+def test_pool_wait_reprojects_dependency_status_in_stopped_child_context(harness):
+    parent_id = "task-proj-a"
+    child_id = "task-proj-0"
+    _replace(harness, child_id, status="STOPPED", depends_on_task_ids=[parent_id])
+    worker = harness.worker
+    db = worker.runtime_db
+    harness.publish(_inventory("t0"))
+    parent = worker.registry.tasks_by_id[parent_id]
+    assert parent["status"] == "INBOX"
+    diagnostics = db.get_task_detail(child_id)["dependency_diagnostics"]
+
+    def projected_dependency_status():
+        context = db.get_task_private(child_id)["materials"]["runtime-task-context"]
+        return json.loads(context["content"])["dependencies"]
+
+    assert projected_dependency_status() == [{"task_id": parent_id, "status": "INBOX"}]
+    for waiting, status in ((True, "WAITING"), (False, "INBOX")):
+        affected: set[str] = set()
+        parent = worker._set_pool_wait(parent, waiting=waiting, affected=affected)
+        worker._publish_affected(affected)
+        assert db.get_task_detail(child_id)["dependency_diagnostics"] == diagnostics
+        assert projected_dependency_status() == [{"task_id": parent_id, "status": status}]
 
 
 def _queue_position(harness, task_id):
@@ -1014,6 +1039,41 @@ def _role_changed_evidence(harness):
     """Evidence whose maintenance result for task-proj-0 differs from the fixture's."""
     return {**harness.evidence,
             "bindings": [_binding("task-proj-0", "REVIEW"), *map(_binding, STOPPED_IDS[1:])]}
+
+
+@pytest.mark.parametrize("failure", ["build", "upsert"])
+def test_failed_projection_publish_retries_only_the_unpersisted_row(stopped, monkeypatch, failure):
+    db = stopped.worker.runtime_db
+    task_id = "task-proj-0"
+    previous = db.get_task_detail(task_id)
+    stopped.evidence = _role_changed_evidence(stopped)
+    inventory = _inventory("t1")
+
+    with monkeypatch.context() as rejected:
+        if failure == "build":
+            def fail_build(raw, **kwargs):
+                assert raw["task_id"] == task_id
+                raise RuntimeError("build rejected")
+
+            rejected.setattr(worker_module, "build_task_projection", fail_build)
+        else:
+            real_upsert = db._upsert_unlocked
+
+            def fail_upsert(connection, projections):
+                assert real_upsert(connection, projections)
+                raise sqlite3.OperationalError("upsert rejected")
+
+            rejected.setattr(db, "_upsert_unlocked", fail_upsert)
+        with pytest.raises(RuntimeError if failure == "build" else sqlite3.OperationalError, match="rejected"):
+            stopped.publish(inventory)
+
+    assert db.get_task_detail(task_id) == previous
+    stopped.calls.clear()
+    stopped.publish(inventory)
+    assert stopped.calls == [task_id]
+    persisted = db.get_task_detail(task_id)
+    assert persisted["writer_maintenance"]["bindings"][0]["role"] == "REVIEW"
+    assert stopped.publish(inventory) == 0
 
 
 def test_exception_before_adoption_does_not_leave_a_basis_for_the_unadopted_map(stopped, monkeypatch):
