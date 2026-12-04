@@ -609,6 +609,10 @@ def _remote_report_path(remote_repository: str, expected_report_path: str) -> st
     return str(candidate)
 
 
+class _CatalogProjectionRetry:
+    """A failed catalog publication's token in the shared row retry set."""
+
+
 class CDPAWorker:
     def __init__(self, config: CDPAConfig, *, store: TaskStore | None = None) -> None:
         self.config = config
@@ -16690,6 +16694,8 @@ class CDPAWorker:
             }
             projection_ids = set(runtime_by_id)
             browser = self._browser_projection or {}
+            pending = self._pending_projection_rows.copy()
+            catalog_pending = {row for row in pending if isinstance(row[1], _CatalogProjectionRetry)}
             if previous_registry is not None:
                 previous = {**previous_registry.tasks_by_id, **self._catalog_history}
                 current = {**runtime_by_id, **history}
@@ -16713,26 +16719,39 @@ class CDPAWorker:
                     task_id for task_id in waiting_order
                     if waiting_order[task_id] != previous_waiting.get(task_id)
                 )
-            projections = [
-                build_task_projection(
-                    task,
-                    tasks=projection_context,
-                    waiting_order=waiting_order,
-                    browser_pages=browser.get("pages", ()),
-                    browser_connected=browser.get("connected"),
-                    endpoint_connected=browser.get("endpoint_connected"),
-                    repository_allowed_roots=self.config.repository_allowed_roots,
-                    writer_maintenance_evidence=maintenance_evidence,
-                )
-                for task in runtime_tasks
-                if task["task_id"] in projection_ids
-            ]
-            if previous_registry is None:
-                self.runtime_db.replace_task_projections(projections, catalog=catalog)
-            else:
+                # The registry already reflects changes from rejected catalog writes.
+                projection_ids.update(task_id for task_id, _ in catalog_pending)
+                projection_ids.intersection_update(runtime_by_id)
+            try:
+                projections = [
+                    build_task_projection(
+                        task,
+                        tasks=projection_context,
+                        waiting_order=waiting_order,
+                        browser_pages=browser.get("pages", ()),
+                        browser_connected=browser.get("connected"),
+                        endpoint_connected=browser.get("endpoint_connected"),
+                        repository_allowed_roots=self.config.repository_allowed_roots,
+                        writer_maintenance_evidence=maintenance_evidence,
+                    )
+                    for task in runtime_tasks
+                    if task["task_id"] in projection_ids
+                ]
                 self.runtime_db.replace_task_projections(
-                    projections, catalog=catalog, retained_task_ids=set(runtime_by_id),
+                    projections, catalog=catalog,
+                    retained_task_ids=set(runtime_by_id) if previous_registry is not None else None,
                 )
+            except BaseException:
+                if previous_registry is not None:
+                    failure = _CatalogProjectionRetry()
+                    self._pending_projection_rows.update((task_id, failure) for task_id in projection_ids)
+                    self._pending_projection_rows.difference_update(
+                        row for row in catalog_pending if row[0] in projection_ids
+                    )
+                raise
+            self._pending_projection_rows.difference_update(
+                catalog_pending | {row for row in pending if row[0] in projection_ids}
+            )
             self._catalog_history = history
         self.runtime_degraded = False
         self._runtime_ready = True
@@ -19469,6 +19488,8 @@ class CDPAWorker:
             self._pending_projection_rows.update({
                 (task_id, failure) for task_id in mandatory & refreshed
             })
+            # Only a successful write can settle a catalog reload's retry ownership.
+            pending = {row for row in pending if not isinstance(row[1], _CatalogProjectionRetry)}
             raise
         finally:
             # On rollback the new markers supersede the captured ones. On commit

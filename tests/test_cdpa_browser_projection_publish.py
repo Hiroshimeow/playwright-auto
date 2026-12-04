@@ -1681,6 +1681,112 @@ def test_catalog_reload_does_not_build_an_unchanged_pending_row(harness, monkeyp
     assert {task_id for task_id, _ in worker._pending_projection_rows} == {victim}
 
 
+def _reload_catalog(worker, command_id):
+    worker.runtime_db.enqueue_command(
+        command_id=command_id, idempotency_key=command_id, kind="reload_catalog",
+        task_id=None, expected_task_version=None, payload={},
+    )
+    return worker.dispatch_command_once()["status"]
+
+
+@pytest.mark.parametrize("intervening_failure", [False, True])
+def test_catalog_reload_repairs_a_rolled_back_existing_row(harness, monkeypatch, intervening_failure):
+    worker = harness.worker
+    db = worker.runtime_db
+    for peer in harness.states[1:]:
+        harness.store.update(peer["manifest_path"], lambda current: {**current, "status": "PAUSED"})
+    assert _reload_catalog(worker, "reload-seed") == "applied"
+    harness.publish(_inventory("warm"))
+    task = harness.states[0]
+    task_id = task["task_id"]
+    unrelated = (harness.states[-1]["task_id"], object())
+    worker._pending_projection_rows.add(unrelated)
+    harness.store.update(task["manifest_path"], lambda current: {**current, "status": "PAUSED"})
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("catalog projection rolled back")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        assert _reload_catalog(worker, "reload-rejected") == "failed"
+        assert worker.registry.tasks_by_id[task_id]["status"] == "PAUSED"
+        assert db.get_task_detail(task_id)["status"] == "INBOX"
+        if intervening_failure:
+            # Another failed publisher must preserve the reload's retry ownership.
+            with pytest.raises(sqlite3.OperationalError, match="catalog projection rolled back"):
+                worker._publish_affected({task_id})
+
+    harness.calls.clear()
+    assert _reload_catalog(worker, "reload-repair") == "applied"
+    assert db.get_task_detail(task_id)["status"] == "PAUSED"
+    assert harness.calls == [task_id]
+    assert worker._pending_projection_rows == {unrelated}
+
+
+def test_catalog_reload_repairs_a_rejected_external_insert(harness):
+    worker = harness.worker
+    db = worker.runtime_db
+    harness.publish(_inventory("warm"))
+    harness.store.create_task("external goal", requested_team="external", task_id="external")
+    assert db.get_task_detail("external") is None
+    with db.connection() as connection:
+        connection.execute("""
+            CREATE TRIGGER reject_external BEFORE INSERT ON task_projection
+            WHEN NEW.task_id = 'external'
+            BEGIN SELECT RAISE(ABORT, 'external row rejected'); END
+        """)
+    assert _reload_catalog(worker, "reload-rejected") == "failed"
+    assert "external" in worker.registry.tasks_by_id
+    assert db.get_task_detail("external") is None
+
+    with db.connection() as connection:
+        connection.execute("DROP TRIGGER reject_external")
+    assert _reload_catalog(worker, "reload-repair") == "applied"
+    assert db.get_task_detail("external")["status"] == "INBOX"
+
+
+def test_budgeted_row_pass_repairs_failed_catalog_reload(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    for index in range(REFRESH_BATCH):
+        state = harness.store.create_task(
+            "another goal", requested_team=f"extra-{index}", task_id=f"extra-{index}",
+        )
+        harness.states.append(state)
+    assert _reload_catalog(worker, "reload-seed") == "applied"
+    harness.publish(_inventory("warm"))
+    changed = {task["task_id"] for task in harness.states}
+    for task in harness.states:
+        harness.store.update(task["manifest_path"], lambda current: {**current, "status": "PAUSED"})
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("catalog projection rolled back")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        assert _reload_catalog(worker, "reload-rejected") == "failed"
+    assert all(db.get_task_detail(task_id)["status"] == "INBOX" for task_id in changed)
+    assert {task_id for task_id, _ in worker._live_pending_projection_rows()} == changed
+
+    remaining = set(changed)
+    for _ in range(math.ceil(len(changed) / REFRESH_BATCH)):
+        harness.calls.clear()
+        worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+        assert len(harness.calls) == min(len(remaining), REFRESH_BATCH)
+        assert set(harness.calls) <= remaining
+        remaining.difference_update(harness.calls)
+    assert not remaining
+    assert all(db.get_task_detail(task_id)["status"] == "PAUSED" for task_id in changed)
+    assert not worker._live_pending_projection_rows()
+    harness.calls.clear()
+    assert _reload_catalog(worker, "reload-settled") == "applied"
+    assert not harness.calls
+
+
 @pytest.mark.parametrize("failure", ["build", "upsert"])
 def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypatch, failure):
     worker = harness.worker
