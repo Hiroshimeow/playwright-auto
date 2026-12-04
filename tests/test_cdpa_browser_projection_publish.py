@@ -405,6 +405,70 @@ def test_projection_failure_does_not_cancel_started_advance(
     assert result == [state]
 
 
+def test_lease_snapshot_rollback_does_not_cancel_admitted_advance(
+    scheduler_projection_cycle, monkeypatch, capsys
+):
+    worker, state, _context = scheduler_projection_cycle
+    task_id = state["task_id"]
+    endpoint_id = worker.store.endpoints.resolve()["endpoint_id"]
+    db = worker.runtime_db
+    events = []
+    snapshot_failed = asyncio.Event()
+    fault = "active lease snapshot rejected"
+
+    with db.connection() as connection:
+        connection.execute("""
+            CREATE TRIGGER reject_active_lease BEFORE UPDATE ON runtime_snapshot
+            WHEN NEW.name = 'browser' AND EXISTS (
+                SELECT 1 FROM json_each(NEW.payload_json, '$.endpoints') AS endpoint
+                WHERE json_array_length(endpoint.value, '$.running_executions') > 0
+            )
+            BEGIN SELECT RAISE(ABORT, 'active lease snapshot rejected'); END
+        """)
+    put_snapshot = db.put_snapshot
+
+    def trace_snapshot_write(name, payload):
+        try:
+            return put_snapshot(name, payload)
+        except sqlite3.IntegrityError as exc:
+            assert name == "browser" and str(exc) == fault
+            events.append("fault")
+            snapshot_failed.set()
+            raise
+
+    async def advance(path, context, **kwargs):
+        events.append("advance-entry")
+        assert worker._execution_leases[task_id]["endpoint_id"] == endpoint_id
+        try:
+            await snapshot_failed.wait()
+        except asyncio.CancelledError:
+            events.append("advance-cancelled")
+            raise
+        assert task_id in worker._execution_leases
+        assert fault not in capsys.readouterr().err
+        events.append("advance-complete")
+        return state
+
+    monkeypatch.setattr(db, "put_snapshot", trace_snapshot_write)
+    monkeypatch.setattr(worker, "advance", advance)
+
+    async def cycle():
+        pool = await _pool(worker.store)
+        try:
+            return await asyncio.wait_for(worker.run_once_pool(pool), timeout=10)
+        except sqlite3.IntegrityError as exc:
+            return exc
+        finally:
+            await pool.close()
+
+    result = asyncio.run(cycle())
+    assert events == ["advance-entry", "fault", "advance-complete"]
+    assert task_id not in worker._execution_leases
+    assert fault in capsys.readouterr().err
+    assert result == [state]
+    assert not any(endpoint["running_executions"] for endpoint in db.get_snapshot("browser")["payload"]["endpoints"])
+
+
 def test_idle_inventory_publish_with_only_observed_at_change_skips_rebuild(harness):
     assert harness.publish(_inventory("2026-01-01T00:00:00Z")) == harness.count
     assert harness.publish(_inventory("2026-01-01T00:00:05Z")) == 0

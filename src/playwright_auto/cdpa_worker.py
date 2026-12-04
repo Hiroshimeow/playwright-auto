@@ -20264,6 +20264,30 @@ class CDPAWorker:
             lease_endpoints_before = execution_lease_endpoints()
             schedule_due(due_at)
             projection_error: Exception | None = None
+
+            async def refresh_lease_snapshot(before: dict[str, str]) -> None:
+                nonlocal projection_error
+                if (
+                    endpoint_pool is None or not publish_browser
+                    or execution_lease_endpoints() == before
+                ):
+                    return
+                try:
+                    await self._publish_browser_pool_inventory(
+                        contexts,
+                        endpoint_pool.snapshot(
+                            running_executions=self._running_executions(),
+                            cooldown_scopes=self._active_rate_limit_scopes(),
+                        ),
+                        defer_rows=True,
+                    )
+                except Exception as exc:
+                    if is_cdp_disconnect(exc):
+                        raise
+                    # The execution drain still owns every admitted lease.
+                    if projection_error is None:
+                        projection_error = exc
+
             if publish_browser:
                 # Selection has used the current observation and taken its leases.
                 # Give command polling and scheduled advances a turn before row builds.
@@ -20272,19 +20296,7 @@ class CDPAWorker:
                     self._publish_browser_projection_rows(self._browser_projection, budgeted=True)
                 except Exception as exc:
                     projection_error = exc
-            if (
-                endpoint_pool is not None
-                and publish_browser
-                and execution_lease_endpoints() != lease_endpoints_before
-            ):
-                await self._publish_browser_pool_inventory(
-                    contexts,
-                    endpoint_pool.snapshot(
-                        running_executions=self._running_executions(),
-                        cooldown_scopes=self._active_rate_limit_scopes(),
-                    ),
-                    defer_rows=True,
-                )
+            await refresh_lease_snapshot(lease_endpoints_before)
             while running:
                 lease_endpoints_before = execution_lease_endpoints()
                 done, _pending = await asyncio.wait(
@@ -20350,19 +20362,7 @@ class CDPAWorker:
                 # unrelated running tasks drain; active/version guards prevent
                 # duplicate scheduling.
                 schedule_due(time.time())
-                if (
-                    endpoint_pool is not None
-                    and publish_browser
-                    and execution_lease_endpoints() != lease_endpoints_before
-                ):
-                    await self._publish_browser_pool_inventory(
-                        contexts,
-                        endpoint_pool.snapshot(
-                            running_executions=self._running_executions(),
-                            cooldown_scopes=self._active_rate_limit_scopes(),
-                        ),
-                        defer_rows=True,
-                    )
+                await refresh_lease_snapshot(lease_endpoints_before)
             if projection_error is not None:
                 print(
                     f"cdpa-worker: dashboard projection failed: {type(projection_error).__name__}: {projection_error}",
