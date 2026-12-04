@@ -19779,13 +19779,25 @@ class CDPAWorker:
                     version = str(state.get("updated_at") or "")
                     if task_id in active_ids or scheduled_versions.get(task_id) == version:
                         continue
-                    check = held_report_check(state, at) or active_report_check(state)
-                    if not control_in_flight and check is not None and check[1] <= at:
+                    held_check = held_report_check(state, at)
+                    check = held_check or active_report_check(state)
+                    report_due = not control_in_flight and check is not None and check[1] <= at
+
+                    def observe_report_only() -> None:
                         path = self.registry.paths_by_id[task_id]
                         task = asyncio.create_task(self._observe_due_report(path))
                         running[task] = (task_id, path, None)
                         active_ids.add(task_id)
                         scheduled_versions[task_id] = version
+
+                    # A RUNNING waiting hop gets its report poll inside advance
+                    # (_waiting polls first), so the DOM wait tick is not starved
+                    # when the report check is due every cycle. The file-only
+                    # observation remains for held states, browser_pool waits and
+                    # a RUNNING hop that has no usable endpoint/context below.
+                    advance_polls_report = held_check is None and state.get("status") == "RUNNING"
+                    if report_due and not advance_polls_report:
+                        observe_report_only()
                         continue
                     selected_endpoint = endpoint_id
                     selected_context = browser_context
@@ -19987,6 +19999,8 @@ class CDPAWorker:
                             if not draining_repair and state.get("status") in {"INBOX", "RUNNING"}:
                                 state = self._set_pool_wait(state, waiting=True, affected=affected)
                                 affected.add(task_id)
+                            if report_due:
+                                observe_report_only()
                             continue
                         if (
                             selected_endpoint is not None
@@ -19998,8 +20012,12 @@ class CDPAWorker:
                             scheduling_tasks = list(self.registry.tasks_by_id.values())
                         selected_context = contexts.get(selected_endpoint) if selected_endpoint else SimpleNamespace(pages=[])
                         if selected_context is None:
+                            if report_due:
+                                observe_report_only()
                             continue
                     if selected_context is None:
+                        if report_due:
+                            observe_report_only()
                         continue
                     path = self.registry.paths_by_id[task_id]
                     kwargs: dict[str, Any] = {
@@ -20014,6 +20032,8 @@ class CDPAWorker:
                     if existing_open_tab_control is not None:
                         kwargs["expected_existing_open_tab_control"] = existing_open_tab_control
                     if task_id in self._execution_leases:
+                        if report_due:
+                            observe_report_only()
                         continue
                     canonical_status = str(state.get("status") or "").upper()
                     if selected_endpoint is not None and canonical_status not in TERMINAL:
