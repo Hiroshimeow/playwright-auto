@@ -16396,7 +16396,6 @@ class CDPAWorker:
                 continue
             changed.update(self.registry.update_task(saved, now=time.time()))
             tasks = list(self.registry.tasks_by_id.values())
-        self._publish_affected(changed)
         return changed
 
     async def _close_idle_independent_tabs(
@@ -19812,7 +19811,7 @@ class CDPAWorker:
                 if publish_browser:
                     await self._publish_browser_inventory(browser_context, defer_rows=True)
                 await self._refresh_rate_limit_cooldown(browser_context)
-            self._activate_independent_agents()
+            affected = self._activate_independent_agents()
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 for current_endpoint_id, context in list(contexts.items()):
@@ -19835,7 +19834,6 @@ class CDPAWorker:
             due_at = now + MINIMUM_DEADLINE_SECONDS if hydrated_now else now
             results: list[dict[str, Any] | None] = []
             disconnect: BaseException | None = None
-            affected: set[str] = set()
             running: dict[
                 asyncio.Task[Any], tuple[str, Path, str | None]
             ] = {}
@@ -20251,8 +20249,9 @@ class CDPAWorker:
                     )
             if disconnect is not None:
                 raise disconnect
-            self._publish_affected(affected)
-            self._activate_independent_agents()
+            affected.update(self._activate_independent_agents())
+            if affected:
+                self._publish_affected(affected)
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 if publish_browser:

@@ -169,6 +169,66 @@ def test_rejected_budgeted_invalidation_keeps_unattempted_rows_for_later_cycles(
     assert not worker._projection_deferred_ids
 
 
+@pytest.fixture
+def scheduler_projection_cycle(tmp_path, monkeypatch):
+    _config, _store, state, worker = setup_task(tmp_path, task_id="just-admitted")
+    worker.hydrate_runtime()
+    worker.registry.update_task(state, now=0.0)
+
+    async def browser_observation(context, **kwargs):
+        return _inventory("connected")
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(worker_module, "build_browser_projection", browser_observation)
+    monkeypatch.setattr(worker, "_maintain_ambient_page_automation", noop)
+    monkeypatch.setattr(worker, "_refresh_rate_limit_cooldown", noop)
+    monkeypatch.setattr(worker, "_close_idle_independent_tabs", noop)
+    return worker, state, SimpleNamespace(pages=[])
+
+
+def test_activation_with_only_pending_rows_waits_for_scheduler(scheduler_projection_cycle, monkeypatch):
+    worker, state, context = scheduler_projection_cycle
+    worker.config = dataclasses.replace(worker.config, independent_activation_enabled=True)
+    worker._publish_browser_disconnected()
+    unrelated = {f"paused-{index:02}" for index in range(44)}
+    for task_id in sorted(unrelated):
+        worker.registry.update_task({**state, "task_id": task_id, "team": task_id, "status": "PAUSED"}, now=0.0)
+    db = worker.runtime_db
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("pending batch rolled back")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="pending batch rolled back"):
+            worker._publish_affected(unrelated)
+    assert {task_id for task_id, _ in worker._pending_projection_rows} == unrelated
+
+    events = []
+    original = worker_module.build_task_projection
+
+    def build(raw, **kwargs):
+        events.append(raw["task_id"])
+        return original(raw, **kwargs)
+
+    async def advance(path, context, **kwargs):
+        events.append("advance")
+        return state
+
+    monkeypatch.setattr(worker_module, "build_task_projection", build)
+    monkeypatch.setattr(worker, "advance", advance)
+    monkeypatch.setattr(worker_module, "PROJECTION_REFRESH_BUDGET_SECONDS", math.inf)
+    asyncio.run(worker.run_once(context))
+
+    assert events.index("advance") == 0
+    assert len(events[1:]) == REFRESH_BATCH
+    assert len(worker._pending_projection_rows) == len(unrelated) - REFRESH_BATCH
+
+
 def test_idle_inventory_publish_with_only_observed_at_change_skips_rebuild(harness):
     assert harness.publish(_inventory("2026-01-01T00:00:00Z")) == harness.count
     assert harness.publish(_inventory("2026-01-01T00:00:05Z")) == 0
