@@ -651,6 +651,8 @@ class CDPAWorker:
         self._source_drift: dict[str, Any] = {"drifted": False, "changed": []}
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
+        self._committed_browser_projection: dict[str, Any] | None = None
+        # Browser inputs adopted by the incremental task-row publisher.
         self._browser_projection: dict[str, Any] | None = None
         self._projection_global_key: tuple[Any, ...] | None = None
         self._projection_task_keys: dict[str, tuple[int, Any]] = {}
@@ -16935,15 +16937,16 @@ class CDPAWorker:
                 self._startup_command_states[task_id] = snapshot
                 waiting_order = build_waiting_order([snapshot])
                 maintenance_evidence = self._writer_maintenance_evidence([snapshot])
+                browser = self._committed_browser_projection or {}
                 self.runtime_db.upsert_task_projections(
                     [
                         build_task_projection(
                             snapshot,
                             tasks=[snapshot],
                             waiting_order=waiting_order,
-                            browser_pages=(self._browser_projection or {}).get("pages", ()),
-                            browser_connected=(self._browser_projection or {}).get("connected"),
-                            endpoint_connected=(self._browser_projection or {}).get("endpoint_connected"),
+                            browser_pages=browser.get("pages", ()),
+                            browser_connected=browser.get("connected"),
+                            endpoint_connected=browser.get("endpoint_connected"),
                             repository_allowed_roots=self.config.repository_allowed_roots,
                             writer_maintenance_evidence=maintenance_evidence,
                         )
@@ -18936,9 +18939,13 @@ class CDPAWorker:
 
     def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
         normalized = dict(projection)
+        # Commands must see the new browser inputs once SQLite commits the snapshot.
+        with self._registry_publication_lock:
+            if normalized != self._committed_browser_projection:
+                self.runtime_db.put_snapshot("browser", normalized)
+                self._committed_browser_projection = normalized
         if normalized == self._browser_projection:
             return
-        self.runtime_db.put_snapshot("browser", normalized)
         if self.registry is None:
             self._browser_projection = normalized
             return
@@ -19339,7 +19346,7 @@ class CDPAWorker:
         return True
 
     def _publish_browser_disconnected(self) -> None:
-        if self._browser_projection is not None and self._browser_projection.get("connected") is False:
+        if (self._committed_browser_projection or {}).get("connected") is False:
             return
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
@@ -19464,7 +19471,8 @@ class CDPAWorker:
         if self.registry is None or not task_ids:
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
-        browser = self._browser_projection or {}
+        with self._registry_publication_lock:
+            browser = self._committed_browser_projection or {}
         queue_ids = browser_queue_task_ids(tasks)
         projection_ids = self._projection_ids(
             tasks, set(task_ids), queue_ids=queue_ids, include_waiting=True

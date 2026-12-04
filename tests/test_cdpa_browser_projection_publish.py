@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -971,6 +972,80 @@ def test_old_command_publication_cannot_leave_a_terminal_row_without_the_returne
     returning.publish(_inventory("t3", endpoint_connected=BACK))
     detail = _equals_fresh_full_build(returning)
     assert detail[victim] == _fresh_detail(returning, victim)
+
+
+def test_command_started_after_new_browser_snapshot_commit_cannot_overwrite_new_row(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _reference(harness, task_id, "page-9", endpoint="9333")
+    harness.publish(_inventory("t0"))
+    assert db.get_task_detail(task_id)["roles"][0]["online"] is None
+    inventory = _inventory(
+        "t1", pages=[*_pages(), _page("page-9", endpoint="9333", online=True)], endpoint_connected=BACK
+    )
+    state = {**worker.registry.tasks_by_id[task_id], "updated_at": "2099-01-01T00:00:00+00:00"}
+    publisher = threading.current_thread()
+    command_built, release_command = threading.Event(), threading.Event()
+    put_snapshot = db.put_snapshot
+    projection_inputs = worker._projection_inputs
+    upsert = db.upsert_task_projections
+    command = None
+
+    def start_command_after_commit(name, payload):
+        nonlocal command
+        version = put_snapshot(name, payload)
+        if name == "browser":
+            assert db.get_snapshot("browser")["payload"] == inventory
+            command = executor.submit(worker._publish_command_state, state)
+        return version
+
+    def wait_for_command_build():
+        if threading.current_thread() is publisher:
+            assert command_built.wait(timeout=10)
+        return projection_inputs()
+
+    def hold_command_upsert(projections):
+        if threading.current_thread() is not publisher:
+            command_built.set()
+            assert release_command.wait(timeout=10)
+        return upsert(projections)
+
+    with ThreadPoolExecutor(max_workers=1) as executor, monkeypatch.context() as patch:
+        patch.setattr(db, "put_snapshot", start_command_after_commit)
+        patch.setattr(worker, "_projection_inputs", wait_for_command_build)
+        patch.setattr(db, "upsert_task_projections", hold_command_upsert)
+        try:
+            harness.publish(inventory)
+            assert db.get_task_detail(task_id)["roles"][0]["online"] is True
+        finally:
+            release_command.set()
+        assert command is not None
+        command.result(timeout=10)
+
+    persisted = db.get_task_detail(task_id)["roles"][0]["online"]
+    expected = _fresh_detail(harness, task_id)["roles"][0]["online"]
+    assert expected is True
+    assert persisted == expected
+
+
+def test_failed_reconnect_does_not_leave_disconnected_publisher_memoizing_connected_db(harness, monkeypatch):
+    worker = harness.worker
+    db = worker.runtime_db
+    worker._publish_browser_disconnected()
+    assert db.get_snapshot("browser")["payload"]["connected"] is False
+
+    def fail_build(raw, **kwargs):
+        raise RuntimeError("reconnect build rejected")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(worker_module, "build_task_projection", fail_build)
+        with pytest.raises(RuntimeError, match="reconnect build rejected"):
+            harness.publish(_inventory("reconnect"))
+
+    assert db.get_snapshot("browser")["payload"]["connected"] is True
+    worker._publish_browser_disconnected()
+    assert db.get_snapshot("browser")["payload"]["connected"] is False
 
 
 def _fresh_detail(harness, task_id):
