@@ -118,3 +118,24 @@ def test_fresh_admission_falls_back_to_discovery(store, monkeypatch, unknown):
     monkeypatch.setattr(store, "_discover_with_catalog_unlocked", track_discovery)
     store.create_task("other", task_id="other")
     assert calls == [True]
+
+
+@pytest.mark.parametrize(
+    ("envelope", "error", "message"),
+    [
+        ("{", json.JSONDecodeError, "Expecting property name"),
+        ('{"version":-1,"entries":{}}', ValueError, "unsupported CDPA catalog version"),
+    ],
+)
+def test_fresh_admission_rejects_unreadable_catalog_envelope(store, envelope, error, message):
+    anchor = store.create_task("anchor", requested_team="alpha", task_id="anchor")
+    manifests, errors = store.discover_with_errors()
+    assert [manifest["task_id"] for manifest in manifests] == [anchor["task_id"]]
+    assert not errors
+
+    store.catalog_path.write_text(envelope, encoding="utf-8")
+    with pytest.raises(error, match=message):
+        store.create_task("new request", requested_team="beta", task_id="new-task")
+
+    assert not list(store.root.glob("*/new-task/*.json"))
+    assert store.catalog_path.read_text(encoding="utf-8") == envelope
