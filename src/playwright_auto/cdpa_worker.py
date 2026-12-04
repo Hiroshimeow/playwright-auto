@@ -16362,7 +16362,7 @@ class CDPAWorker:
         self._publish_affected(affected)
         return affected
 
-    def _activate_independent_agents(self) -> set[str]:
+    def _activate_independent_agents(self, *, defer_rows: bool = False) -> set[str]:
         if not self.config.independent_activation_enabled:
             return set()
         if self.registry is None:
@@ -16396,6 +16396,8 @@ class CDPAWorker:
                 continue
             changed.update(self.registry.update_task(saved, now=time.time()))
             tasks = list(self.registry.tasks_by_id.values())
+        if changed and not defer_rows:
+            self._publish_affected(changed)
         return changed
 
     async def _close_idle_independent_tabs(
@@ -19822,7 +19824,7 @@ class CDPAWorker:
                 if publish_browser:
                     await self._publish_browser_inventory(browser_context, defer_rows=True)
                 await self._refresh_rate_limit_cooldown(browser_context)
-            affected = self._activate_independent_agents()
+            affected = self._activate_independent_agents(defer_rows=True)
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 for current_endpoint_id, context in list(contexts.items()):
@@ -20269,7 +20271,7 @@ class CDPAWorker:
                 )
             if disconnect is not None:
                 raise disconnect
-            affected.update(self._activate_independent_agents())
+            affected.update(self._activate_independent_agents(defer_rows=True))
             if affected and projection_error is None:
                 self._publish_affected(affected)
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
