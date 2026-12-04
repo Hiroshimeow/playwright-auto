@@ -20011,14 +20011,6 @@ class CDPAWorker:
                             if report_due:
                                 observe_report_only()
                             continue
-                        if (
-                            selected_endpoint is not None
-                            and state.get("status") == "WAITING"
-                            and (state.get("waiting") or {}).get("reason") == "browser_pool"
-                        ):
-                            state = self._set_pool_wait(state, waiting=False, affected=affected)
-                            affected.add(task_id)
-                            scheduling_tasks = list(self.registry.tasks_by_id.values())
                         selected_context = contexts.get(selected_endpoint) if selected_endpoint else SimpleNamespace(pages=[])
                         if selected_context is None:
                             if report_due:
@@ -20028,6 +20020,19 @@ class CDPAWorker:
                         if report_due:
                             observe_report_only()
                         continue
+                    if task_id in self._execution_leases:
+                        if report_due:
+                            observe_report_only()
+                        continue
+                    if (
+                        endpoint_pool is not None
+                        and selected_endpoint is not None
+                        and state.get("status") == "WAITING"
+                        and (state.get("waiting") or {}).get("reason") == "browser_pool"
+                    ):
+                        state = self._set_pool_wait(state, waiting=False, affected=affected)
+                        affected.add(task_id)
+                        scheduling_tasks = list(self.registry.tasks_by_id.values())
                     path = self.registry.paths_by_id[task_id]
                     kwargs: dict[str, Any] = {
                         "scheduling_tasks": scheduling_tasks
@@ -20040,10 +20045,6 @@ class CDPAWorker:
                         kwargs["repair_resume_dispatch"] = repair_resume_dispatch
                     if existing_open_tab_control is not None:
                         kwargs["expected_existing_open_tab_control"] = existing_open_tab_control
-                    if task_id in self._execution_leases:
-                        if report_due:
-                            observe_report_only()
-                        continue
                     # A pool wait can persist in single-context mode, where advance
                     # would return at the WAITING continuation before polling.
                     if report_due and state.get("status") != "RUNNING":

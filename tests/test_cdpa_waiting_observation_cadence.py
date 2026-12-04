@@ -58,6 +58,7 @@ class Harness:
         self.snapshot_factory = snapshot_factory
         self.locate = locate
         self.client_calls: collections.Counter = collections.Counter()
+        self.selected_endpoints: list[str | None] = []
         for name in ("_refresh_rate_limit_cooldown", "_close_idle_independent_tabs",
                      "_maintain_ambient_page_automation"):
             monkeypatch.setattr(self.worker, name, _noop)
@@ -145,6 +146,14 @@ class Harness:
                     # Endpoints stay selectable, but no browser context is attached to them.
                     for runtime in pool._runtimes.values():
                         runtime.context = None
+                    select_endpoint = pool.select_endpoint
+
+                    def record_selection(*args, **kwargs):
+                        selected = select_endpoint(*args, **kwargs)
+                        self.selected_endpoints.append(selected)
+                        return selected
+
+                    self.monkeypatch.setattr(pool, "select_endpoint", record_selection)
                 if partition:
                     for endpoint_id in list(pool.contexts):
                         await pool.mark_unavailable(endpoint_id, "partitioned")
@@ -337,15 +346,21 @@ def test_stop_visible_past_timeout_waits_as_still_active(tmp_path, monkeypatch):
     assert h.ledger_unchanged()
 
 
-def test_stale_execution_lease_blocks_advance_but_not_the_report_poll(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pool_wait", [False, True], ids=["running", "pool-wait"])
+def test_stale_execution_lease_blocks_advance_but_not_the_report_poll(tmp_path, monkeypatch, pool_wait):
     h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
+    if pool_wait:
+        _to_pool_wait(h)
     h.worker._execution_leases["cadence"] = {"endpoint_id": "stale", "task_id": "cadence"}
 
-    h.run(1)  # the lease is released once the report-only task completes
+    saved = h.run(1)  # the lease is released once the report-only task completes
 
     assert h.counts["advance"] == 0
     assert h.counts["_dispatch_browser_provider"] == 0
     assert h.counts["_observe_due_report"] == 1
+    assert (saved["status"], saved["waiting"]["reason"]) == (
+        ("WAITING", "browser_pool") if pool_wait else ("RUNNING", None)
+    )
     assert not h.client_calls
     assert h.ledger_unchanged()
 
@@ -511,13 +526,17 @@ def test_selected_endpoint_without_context_keeps_report_poll_without_dispatch(
     h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
     if pool_wait:
         _to_pool_wait(h)
+    pinned_endpoint = h.store.load(h.path)["browser_endpoint_id"]
 
     saved = h.run(drop_contexts=True)
 
+    assert h.selected_endpoints == [pinned_endpoint] * CYCLES
     assert h.counts["advance"] == 0
     assert h.counts["_dispatch_browser_provider"] == 0
-    assert h.counts["_observe_due_report"] >= CYCLES - 1
-    assert saved["status"] in {"RUNNING", "WAITING"}  # the pool wait may end before the context check
+    assert h.counts["_observe_due_report"] == CYCLES
+    assert (saved["status"], saved["waiting"]["reason"]) == (
+        ("WAITING", "browser_pool") if pool_wait else ("RUNNING", None)
+    )
     assert h.ledger_unchanged()
     assert not h.client_calls
 
