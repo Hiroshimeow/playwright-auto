@@ -19805,13 +19805,13 @@ class CDPAWorker:
                         active_ids.add(task_id)
                         scheduled_versions[task_id] = version
 
-                    # A RUNNING waiting hop gets its report poll inside advance
-                    # (_waiting polls first), so the DOM wait tick is not starved
-                    # when the report check is due every cycle. The file-only
-                    # observation remains for held states, browser_pool waits and
-                    # a RUNNING hop that has no usable endpoint/context below.
-                    advance_polls_report = held_check is None and state.get("status") == "RUNNING"
-                    if report_due and not advance_polls_report:
+                    # Only held states (STOPPED/BLOCKED/PAUSED) poll their report here.
+                    # An active check (a RUNNING hop or a browser_pool wait) gets its
+                    # report poll inside advance (_waiting polls first), so the DOM wait
+                    # tick and the pool-wait exit are not starved when the report check
+                    # is due every cycle. The file-only observation remains the fallback
+                    # below when no usable endpoint/context is selected.
+                    if report_due and held_check is not None:
                         observe_report_only()
                         continue
                     selected_endpoint = endpoint_id

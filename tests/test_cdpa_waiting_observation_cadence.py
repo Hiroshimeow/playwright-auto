@@ -93,6 +93,14 @@ class Harness:
                                         url=CONVERSATION_URL, created=False, new_chat=False)
                 return acquired if harness.locate is None else harness.locate(acquired)
 
+            async def reopen(self, *_args, **_kwargs):
+                # A reopen of the accepted URL must not rebind the role: fail with the
+                # explicit ownership block instead of relying on an incidental ``None``.
+                from playwright_auto.cdpa_actions import RoleOwnershipError
+
+                harness.client_calls["actions.reopen"] += 1
+                raise RoleOwnershipError("reopen refused: the accepted conversation is not owned")
+
             def __getattr__(self, name):
                 return harness._forbidden(f"actions.{name}")
 
@@ -269,20 +277,27 @@ def _ambiguous(_acquired):
 
 
 @pytest.mark.parametrize(
-    "locate",
+    "locate, block_code, block_reason",
     [
-        pytest.param(_wrong_conversation, id="wrong-conversation"),
-        pytest.param(lambda acquired: replace(acquired, page_id="page-intruder"), id="wrong-page"),
-        pytest.param(_ambiguous, id="ambiguous-binding"),
+        pytest.param(_wrong_conversation, "CONVERSATION_IDENTITY_MISMATCH",
+                     "Existing role target changed conversation", id="wrong-conversation"),
+        pytest.param(lambda acquired: replace(acquired, page_id="page-intruder"),
+                     "role_ownership_ambiguous", "reopen refused", id="wrong-page"),
+        pytest.param(_ambiguous, "role_ownership_ambiguous", "two pages claim the role",
+                     id="ambiguous-binding"),
     ],
 )
-def test_ownership_failures_block_without_dispatch_or_side_effects(tmp_path, monkeypatch, locate):
+def test_ownership_failures_block_without_dispatch_or_side_effects(
+    tmp_path, monkeypatch, locate, block_code, block_reason
+):
     h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding, locate=locate)
 
     saved = h.run(2)
 
     assert h.counts["_dispatch_browser_provider"] == 0
     assert saved["status"] == "BLOCKED"
+    assert saved["block_code"] == block_code
+    assert block_reason in str(saved.get("block_reason"))
     assert _active_hop(saved)["state"] == "waiting"
     # Only the existing read-only team preflight and a reopen of the accepted conversation
     # URL are reachable; there is no Send, Retry, fresh_chat, new_chat, restart or rebind.
@@ -359,6 +374,8 @@ def test_stalled_waiting_hop_never_produces_refresh_or_repair(tmp_path, monkeypa
 
     saved = h.run(3)
 
+    # The fixture already holds ``controller_decision``; observing proves the DOM tick ran.
+    assert h.counts["_dispatch_browser_provider"] >= 1
     wait = _active_hop(saved)["wait"]
     assert wait.get("controller_decision") in {"wait", "block"}
     assert not wait.get("refresh_count") and not wait.get("last_refresh_at")
@@ -366,3 +383,85 @@ def test_stalled_waiting_hop_never_produces_refresh_or_repair(tmp_path, monkeypa
     assert len(saved["hops"]) == 1
     assert not h.client_calls
     assert h.ledger_unchanged()
+
+
+# --- E: a browser_pool wait is a waiting hop too ----------------------------------------------
+
+
+def _to_pool_wait(h: Harness) -> None:
+    state = h.store.load(h.path)
+    state["waiting"] = {
+        "reason": "browser_pool", "since": datetime.now(timezone.utc).isoformat(),
+        "waiting_on": [], "stopped": [], "missing": [],
+        "resume_status": "RUNNING", "resume_column": state["kanban_column"],
+        "resume_action": state["active_action"],
+    }
+    state.update(status="WAITING", kanban_column="WAITING", active_action="waiting_browser_capacity",
+                 waiting_code="browser_pool", waiting_reason="pool")
+    h.store.save(h.path, state)
+
+
+def test_pool_wait_ends_and_gets_dom_tick_when_endpoint_is_usable_on_slow_cycles(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
+    _to_pool_wait(h)
+
+    saved = h.run()
+
+    assert saved["status"] == "RUNNING"
+    assert (saved.get("waiting") or {}).get("reason") is None
+    assert h.counts["advance"] >= 1
+    assert h.counts["_dispatch_browser_provider"] >= CYCLES - 2
+    assert h.report_polls() >= CYCLES - 1
+    assert h.ledger_unchanged()
+    assert not h.client_calls
+
+
+def test_pool_wait_with_unusable_endpoint_keeps_report_poll_without_dispatch(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
+    _to_pool_wait(h)
+
+    saved = h.run(partition=True)
+
+    assert saved["status"] == "WAITING"
+    assert saved["waiting"]["reason"] == "browser_pool"
+    assert h.counts["_dispatch_browser_provider"] == 0
+    assert h.counts["advance"] == 0
+    assert h.counts["_observe_due_report"] >= CYCLES - 1
+    assert h.ledger_unchanged()
+
+
+# --- F: a queued control is never starved by the report-only path -----------------------------
+
+
+def test_queued_resume_control_on_held_task_is_not_starved_by_report_only_path(tmp_path, monkeypatch):
+    h = Harness(tmp_path, monkeypatch, snapshot_factory=_responding)
+    state = h.store.load(h.path)
+    state["status"] = "BLOCKED"
+    state["block_code"] = "operator_test_block"
+    h.store.save(h.path, state)
+    manifest = json.loads(h.path.read_text(encoding="utf-8"))
+    manifest["blocked_at"] = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+    h.path.write_text(json.dumps(manifest), encoding="utf-8")
+    h.store.request_control(h.path, "resume", reason="operator resume")
+    queued = h.store.load(h.path)
+    assert any(c.get("action") == "resume" and c.get("status") == "requested" for c in queued["controls"])
+    assert held_report_check_due(queued)
+
+    async def main():
+        pool = await _pool(h.store)
+        try:
+            await h.worker.run_once_pool(pool)
+        finally:
+            await pool.close()
+
+    asyncio.run(main())
+
+    assert h.counts["advance"] >= 1
+    assert h.counts["_observe_due_report"] == 0
+    saved = h.store.load(h.path)
+    assert not any(c.get("action") == "resume" and c.get("status") == "requested" for c in saved["controls"])
+
+
+def held_report_check_due(state) -> bool:
+    check = registry_module.held_report_check(state, datetime.now(timezone.utc).timestamp())
+    return check is not None and check[1] <= datetime.now(timezone.utc).timestamp()
