@@ -2039,6 +2039,53 @@ def test_catalog_retry_preserves_independent_generation_history(tmp_path, monkey
     assert generations() == expected_generations
 
 
+def test_failed_catalog_reloads_retire_removed_rows_and_old_history(tmp_path):
+    _, store, prior, worker = setup_agent(tmp_path)
+    store.update(prior["manifest_path"], lambda state: {
+        **state, "status": "DONE", "active_role": None, "active_hop_id": None, "active_action": "done",
+    })
+    current = store.create_independent_agent(
+        "Simple Agent", system_prompt="Second generation.", task_id="agent-simple-g2",
+    )
+    task_id = current["task_id"]
+    db = worker.runtime_db
+    worker.hydrate_runtime()
+    with db.connection() as connection:
+        connection.execute("""
+            CREATE TRIGGER reject_catalog_rows BEFORE INSERT ON task_projection
+            BEGIN SELECT RAISE(ABORT, 'catalog row rejected'); END
+        """)
+
+    rotated = None
+    for index in range(5):
+        if rotated is not None:
+            _remove_catalog_manifest(store, rotated)
+        rotated = store.create_task("Rotating manifest", requested_team=f"rotated-{index}", task_id=f"rotated-{index}")
+        store.update(current["manifest_path"], lambda state: {
+            **state, "status": "PAUSED", "pause_reason": f"Failed reload {index}",
+        })
+        assert _reload_catalog(worker, f"rejected-catalog-{index}") == "failed"
+
+    catalog_rows = {
+        (row_id, token) for row_id, token in worker._pending_projection_rows
+        if isinstance(token, worker_module._CatalogProjectionRetry)
+    }
+    ids = {row_id for row_id, _ in catalog_rows}
+    tokens = {token for _, token in catalog_rows}
+    old_histories = {id(token.history) for token in tokens if hasattr(token, "history")}
+    assert (ids, len(tokens), len(old_histories)) == ({task_id, rotated["task_id"]}, 1, 0)
+
+    with db.connection() as connection:
+        connection.execute("DROP TRIGGER reject_catalog_rows")
+    worker._publish_browser_projection(_inventory("warm"), defer_rows=True)
+    worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+    detail = db.get_task_detail(task_id)
+    assert detail["status"] == "PAUSED"
+    assert {row["task_id"] for row in detail["independent_history"]} == {prior["task_id"], task_id}
+    assert db.get_task_detail(rotated["task_id"])["status"] == "INBOX"
+    assert not worker._pending_projection_rows
+
+
 @pytest.mark.parametrize("failure", ["build", "upsert"])
 def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypatch, failure):
     worker = harness.worker

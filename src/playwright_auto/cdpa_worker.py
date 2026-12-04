@@ -613,9 +613,8 @@ def _remote_report_path(remote_repository: str, expected_report_path: str) -> st
 class _CatalogProjectionRetry:
     """A failed catalog publication's token in the shared row retry set."""
 
-    def __init__(self, revision: int, history: tuple[Mapping[str, Any], ...]) -> None:
+    def __init__(self, revision: int) -> None:
         self.revision = revision
-        self.history = history
 
 
 class CDPAWorker:
@@ -16753,11 +16752,11 @@ class CDPAWorker:
                     )
             except BaseException:
                 if previous_registry is not None:
-                    failure = _CatalogProjectionRetry(registry.catalog_revision, registry.catalog_history)
+                    failure = _CatalogProjectionRetry(registry.catalog_revision)
                     self._pending_projection_rows.update((task_id, failure) for task_id in projection_ids)
-                    self._pending_projection_rows.difference_update(
-                        row for row in catalog_pending if row[0] in projection_ids
-                    )
+                    # The replacement token covers all captured retries still
+                    # live in this registry. Removed IDs have no work to retry.
+                    self._pending_projection_rows.difference_update(catalog_pending)
                 raise
             self._pending_projection_rows.difference_update(
                 catalog_pending | {row for row in pending if row[0] in projection_ids}
@@ -19436,21 +19435,14 @@ class CDPAWorker:
                 or row[1].revision <= registry.catalog_revision
             )
         }
-        catalog_retries = {
-            task_id: retry for task_id, retry in pending if isinstance(retry, _CatalogProjectionRetry)
-        }
         pending_ids = {task_id for task_id, _ in pending}
 
         def build(task_id: str) -> Any:
             task = by_id[task_id]
-            retry = catalog_retries.get(task_id)
-            history = (
-                retry.history if retry and retry.revision == registry.catalog_revision
-                else registry.catalog_history
-            )
+            history = registry.catalog_history if task_id in pending_ids and is_independent_task(task) else ()
             return build_task_projection(
                 task,
-                tasks=(*tasks, *history) if history and task_id in pending_ids and is_independent_task(task) else tasks,
+                tasks=(*tasks, *history) if history else tasks,
                 waiting_order=waiting_order,
                 browser_pages=browser_pages,
                 browser_connected=browser_connected,
