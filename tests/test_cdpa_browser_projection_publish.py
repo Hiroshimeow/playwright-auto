@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
+import threading
 from pathlib import Path
 
 import pytest
 
 import playwright_auto.cdpa_worker as worker_module
 from test_cdpa_worker import setup_task
+from test_stopped_writer_maintenance_api_projection import sealed_evidence
 
 
 def _pages(url="https://chatgpt.com/c/one"):
@@ -763,7 +766,7 @@ def test_added_independent_generation_reprojects_its_agent_siblings(calm):
     assert len(_find_key(detail["task-proj-0"], "independent_history")) == 2
 
 
-# --- cp22h: terminal endpoint tasks defer, maintenance results are cached ----
+# --- cp22i: endpoint returns rebuild every looked-up task, maintenance cache is typed ----
 
 def test_independent_task_moving_agent_reprojects_its_old_agent_siblings(harness):
     for task_id, generation in (("task-proj-0", 1), ("task-proj-1", 2)):
@@ -813,33 +816,13 @@ def returning(harness):
     return harness
 
 
-def test_returning_endpoint_builds_running_task_now_and_defers_terminal_tasks(returning):
+def test_returning_endpoint_rebuilds_every_task_that_looks_it_up_in_the_same_publish(returning):
     returning.publish(_inventory("t1", endpoint_connected=BACK))
-    assert "task-proj-a" in returning.calls
-    terminal_built = [t for t in returning.calls if t in returning.terminal_ids]
-    assert 0 < len(terminal_built) <= REFRESH_BATCH < TERMINAL_COUNT
+    assert sorted(returning.calls) == sorted(["task-proj-a", *returning.terminal_ids])
     assert len(returning.calls) == len(set(returning.calls))
-
-
-def test_deferred_terminal_tasks_all_refresh_within_the_rolling_batches(returning):
-    built: list[str] = []
-    for i in range(math.ceil(TERMINAL_COUNT / REFRESH_BATCH)):
-        returning.publish(_inventory(f"t{i + 1}", endpoint_connected=BACK))
-        built.extend(returning.calls)
-        returning.calls.clear()
-    assert sorted(t for t in built if t in returning.terminal_ids) == sorted(returning.terminal_ids)
+    returning.calls.clear()
     assert returning.publish(_inventory("t-idle", endpoint_connected=BACK)) == 0
     _equals_fresh_full_build(returning)
-
-
-def test_deferred_terminal_tasks_are_not_starved_by_repeated_endpoint_flaps(returning):
-    seen: set[str] = set()
-    for i in range(2 * math.ceil(TERMINAL_COUNT / REFRESH_BATCH)):
-        connected = BACK if i % 2 == 0 else {"9222": True}
-        returning.publish(_inventory(f"t{i + 1}", endpoint_connected=connected))
-        seen.update(returning.calls)
-        returning.calls.clear()
-    assert set(returning.terminal_ids) <= seen
 
 
 def test_returning_endpoint_rebuilds_every_non_terminal_task_immediately(harness):
@@ -889,7 +872,7 @@ def maintenance_spy(stopped, monkeypatch):
 
 
 def test_idle_publish_with_equal_evidence_does_not_recompute_maintenance(maintenance_spy):
-    # A fresh but equal evidence object, as the owner returns on every publish.
+    # A fresh evidence object with the same canonical serialization, as the owner returns on every publish.
     maintenance_spy.evidence = copy.deepcopy(maintenance_spy.evidence)
     maintenance_spy.publish(_inventory("t1"))
     maintenance_spy.publish(_inventory("t2"))
@@ -931,3 +914,97 @@ def test_maintenance_failure_keeps_the_snapshot_logs_and_rebuilds_stopped_tasks(
     monkeypatch.setattr(worker_module, "writer_maintenance_projections", working)
     maintenance_spy.publish(_inventory("t2"))
     _equals_fresh_full_build(maintenance_spy)
+
+
+def test_old_command_publication_cannot_leave_a_terminal_row_without_the_returned_endpoint(returning):
+    """An affected publication that wrote with the old browser snapshot, finishing
+    around an endpoint's return, must not lose that endpoint's refresh."""
+    worker, victim = returning.worker, returning.terminal_ids[-1]
+    state = dict(worker.registry.tasks_by_id[victim])
+    state["updated_at"] = "2096-01-01T00:00:00+00:00"
+    written, release = threading.Event(), threading.Event()
+    publisher = threading.current_thread()
+    inner = worker.runtime_db.upsert_task_projections
+
+    def blocking(projections):
+        result = inner(projections)
+        if threading.current_thread() is not publisher:
+            written.set()
+            assert release.wait(timeout=10)
+        return result
+
+    worker.runtime_db.upsert_task_projections = blocking
+    command = threading.Thread(target=worker._publish_command_state, args=(state,))
+    command.start()
+    try:
+        assert written.wait(timeout=10)
+        returning.publish(_inventory("t1", endpoint_connected={"9222": True}))
+        returning.publish(_inventory("t2", endpoint_connected=BACK))
+    finally:
+        release.set()
+        command.join(timeout=10)
+    returning.publish(_inventory("t3", endpoint_connected=BACK))
+    detail = _equals_fresh_full_build(returning)
+    assert detail[victim] == _fresh_detail(returning, victim)
+
+
+def _fresh_detail(harness, task_id):
+    worker = harness.worker
+    tasks, waiting_order, evidence = worker._projection_inputs()
+    browser = worker._browser_projection
+    worker._upsert_task_projections(
+        tasks, waiting_order, evidence, {task_id},
+        browser_pages=browser["pages"], browser_connected=browser["connected"],
+        endpoint_connected=browser["endpoint_connected"],
+    )
+    return harness.worker.runtime_db.get_task_detail(task_id)
+
+
+def _typed_release_harness(harness, monkeypatch):
+    raw = {
+        "team": "alpha", "status": "STOPPED", "conversation_mode": "persistent",
+        "task_text": "Preserve the stopped work", "updated_at": "2026-11-27T00:01:00+00:00",
+        "cleanup": {"state": "CLEARING", "phase": "writer_stop_pending", "stop_control_id": 7},
+        "controls": [{"control_id": 7, "action": "stop", "status": "applied",
+                      "command_state": "APPLIED", "confirmed": True, "origin": "operator",
+                      "external_command_id": "original-stop", "role": None,
+                      "command": {"task_id": "task-stopped"},
+                      "result": {"writer_cleanup_pending": True}}],
+        "roles": {"DEV": {"physical_role": "alpha-dev", "turn": 1, "status": "active",
+                          "conversation_binding_id": "binding-dev", "page_id": "private-page",
+                          "conversation_generation": 1}},
+        "hops": [{"hop_id": 1, "target_role": "DEV", "physical_role": "alpha-dev",
+                  "turn": 1, "state": "waiting", "request_id": "private-request",
+                  "conversation_binding_id": "binding-dev", "conversation_generation": 1}],
+    }
+    _add_task(harness, "task-stopped", **raw)
+    pin = {"binding_id": "binding-dev", "stop_control_id": 7, "endpoint_id": "original-endpoint",
+           "endpoint_cdp_url": "http://127.0.0.1:9202", "physical_browser_id": "devtools:current",
+           "target_id": "existing-target"}
+    harness.evidence = json.loads(json.dumps(sealed_evidence(pin)))
+    monkeypatch.setattr(harness.worker, "_writer_maintenance_evidence", lambda tasks: harness.evidence)
+    return harness
+
+
+def _maintenance_state(harness):
+    return _find_key(harness.worker.runtime_db.get_task_detail("task-stopped"), "writer_maintenance")["state"]
+
+
+@pytest.mark.parametrize("flag", [1, 1.0])
+def test_maintenance_cache_distinguishes_values_python_considers_equal(harness, monkeypatch, flag):
+    _typed_release_harness(harness, monkeypatch)
+    harness.publish(_inventory("t0"))
+    assert _maintenance_state(harness) == "released"
+    result = next(iter(harness.evidence["commands_by_id"].values()))["result"]
+    assert result["controller_writer_released"] is True
+    result["controller_writer_released"] = flag
+    harness.publish(_inventory("t1"))
+    assert _maintenance_state(harness) == "pending"
+    _equals_fresh_full_build(harness)
+
+
+def test_maintenance_evidence_that_does_not_serialize_is_never_cached(maintenance_spy):
+    maintenance_spy.evidence = {**maintenance_spy.evidence, "leases": {"k": {"owner_binding_id": object()}}}
+    maintenance_spy.publish(_inventory("t1"))
+    maintenance_spy.publish(_inventory("t2"))
+    assert len(maintenance_spy.spy) == 2
