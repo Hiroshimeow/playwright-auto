@@ -229,6 +229,62 @@ def test_activation_with_only_pending_rows_waits_for_scheduler(scheduler_project
     assert len(worker._pending_projection_rows) == len(unrelated) - REFRESH_BATCH
 
 
+@pytest.mark.parametrize("fault", ["row-build", "row-rollback"])
+def test_projection_failure_does_not_cancel_started_advance(
+    scheduler_projection_cycle, monkeypatch, capsys, fault
+):
+    worker, state, context = scheduler_projection_cycle
+    task_id = state["task_id"]
+    events = []
+    publication_failed = asyncio.Event()
+
+    async def advance(path, context, **kwargs):
+        events.append("advance-entry")
+        assert worker._execution_leases[task_id]["endpoint_id"] == "fixture"
+        try:
+            await publication_failed.wait()
+        except asyncio.CancelledError:
+            events.append("advance-cancelled")
+            raise
+        assert task_id in worker._execution_leases
+        assert fault not in capsys.readouterr().err
+        events.append("advance-complete")
+        return state
+
+    upsert = worker.runtime_db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        events.append(fault)
+        publication_failed.set()
+        raise sqlite3.OperationalError(fault)
+
+    def reject_build(raw, **kwargs):
+        events.append(fault)
+        publication_failed.set()
+        raise RuntimeError(fault)
+
+    monkeypatch.setattr(worker, "advance", advance)
+    if fault == "row-rollback":
+        monkeypatch.setattr(worker.runtime_db, "_upsert_unlocked", reject_after_sql)
+    else:
+        monkeypatch.setattr(worker_module, "build_task_projection", reject_build)
+
+    async def cycle():
+        try:
+            return await asyncio.wait_for(worker.run_once(context, endpoint_id="fixture"), timeout=5)
+        except (RuntimeError, sqlite3.OperationalError) as exc:
+            return exc
+
+    result = asyncio.run(cycle())
+
+    assert events == ["advance-entry", fault, "advance-complete"]
+    assert task_id not in worker._execution_leases
+    assert {row_task_id for row_task_id, _ in worker._pending_projection_rows} == {task_id}
+    assert fault in capsys.readouterr().err
+    assert result == [state]
+
+
 def test_idle_inventory_publish_with_only_observed_at_change_skips_rebuild(harness):
     assert harness.publish(_inventory("2026-01-01T00:00:00Z")) == harness.count
     assert harness.publish(_inventory("2026-01-01T00:00:05Z")) == 0

@@ -20156,11 +20156,15 @@ class CDPAWorker:
 
             lease_endpoints_before = execution_lease_endpoints()
             schedule_due(due_at)
+            projection_error: Exception | None = None
             if publish_browser:
                 # Selection has used the current observation and taken its leases.
                 # Give command polling and scheduled advances a turn before row builds.
                 await asyncio.sleep(0)
-                self._publish_browser_projection_rows(self._browser_projection, budgeted=True)
+                try:
+                    self._publish_browser_projection_rows(self._browser_projection, budgeted=True)
+                except Exception as exc:
+                    projection_error = exc
             if (
                 endpoint_pool is not None
                 and publish_browser
@@ -20252,10 +20256,15 @@ class CDPAWorker:
                         ),
                         defer_rows=True,
                     )
+            if projection_error is not None:
+                print(
+                    f"cdpa-worker: dashboard projection failed: {type(projection_error).__name__}: {projection_error}",
+                    file=sys.stderr,
+                )
             if disconnect is not None:
                 raise disconnect
             affected.update(self._activate_independent_agents())
-            if affected:
+            if affected and projection_error is None:
                 self._publish_affected(affected)
             self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
