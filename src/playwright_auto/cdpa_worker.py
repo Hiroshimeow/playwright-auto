@@ -19023,11 +19023,9 @@ class CDPAWorker:
         adopted map, so an exception before adoption cannot leave a basis that
         claims an evidence the held map was not computed for.
 
-        Per-task maintenance results, reused while their inputs are unchanged.
-
-        The result of each STOPPED task depends only on its own task dict (the
-        identity key) and on the evidence, so an identical evidence and an unchanged
-        STOPPED key set reproduce the previous map. Evidence identity is its
+        Results are reused while their inputs are unchanged. The result of each
+        STOPPED task depends only on its own task dict (the identity key) and on the
+        evidence, so an identical evidence and an unchanged STOPPED key set reproduce the previous map. Evidence identity is its
         type-preserving JSON text: Python equality would alias True, 1 and 1.0,
         which the proof projection tells apart. Evidence that does not serialize
         is never cached. None means the computation failed: the caller keeps the

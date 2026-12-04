@@ -1034,7 +1034,7 @@ def test_exception_before_adoption_does_not_leave_a_basis_for_the_unadopted_map(
     _equals_fresh_full_build(stopped)
 
 
-def test_failed_maintenance_recompute_clears_the_basis_so_returning_evidence_recomputes(stopped, monkeypatch):
+def test_failed_maintenance_recompute_holds_the_sentinel_until_a_real_basis_is_adopted(stopped, monkeypatch):
     original = stopped.evidence
     working = worker_module.writer_maintenance_projections
 
@@ -1047,5 +1047,23 @@ def test_failed_maintenance_recompute_clears_the_basis_so_returning_evidence_rec
     assert sorted(stopped.calls) == sorted(STOPPED_IDS)
     monkeypatch.setattr(worker_module, "writer_maintenance_projections", working)
     stopped.evidence = original
+    stopped.calls.clear()
     stopped.publish(_inventory("t2"))
+    assert sorted(stopped.calls) == sorted(STOPPED_IDS)
     _equals_fresh_full_build(stopped)
+    # The sentinel is replaced by the basis of the successful recompute: one
+    # catch-up rebuild of the STOPPED rows, then cache hits with no recompute.
+    basis = stopped.worker._projection_maintenance_basis
+    assert basis is not None and basis is not worker_module._MAINTENANCE_FAILED_BASIS
+    stopped.calls.clear()
+    recomputes = []
+
+    def counting(tasks, evidence):
+        recomputes.append(1)
+        return working(tasks, evidence)
+
+    monkeypatch.setattr(worker_module, "writer_maintenance_projections", counting)
+    stopped.publish(_inventory("t3"))
+    stopped.publish(_inventory("t4"))
+    assert stopped.calls == []
+    assert recomputes == []
