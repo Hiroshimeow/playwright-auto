@@ -16808,10 +16808,14 @@ class CDPAWorker:
     def _publish_dashboard_actions(self) -> None:
         if self.registry is None:
             return
-        while True:
+        for _ in range(2):
             tasks = list(self.registry.tasks_by_id.values())
-            observation = self._browser_projection
-            browser = observation or {}
+            browser = self._browser_projection or {}
+            resume_candidates = [
+                task for task in tasks
+                if not is_independent_task(task)
+                and str(task.get("status") or "INBOX").upper() in {"INBOX", "RUNNING"}
+            ]
             self.runtime_db.put_snapshot(
                 "dashboard_actions",
                 build_dashboard_actions(
@@ -16821,7 +16825,11 @@ class CDPAWorker:
                 ),
             )
             # A command can reach SQLite last with actions built before browser adoption.
-            if observation is self._browser_projection:
+            if self._projection_browser_key(browser, resume_candidates, use_endpoints=False) == (
+                self._projection_browser_key(
+                    self._browser_projection or {}, resume_candidates, use_endpoints=False,
+                )
+            ):
                 return
 
     async def _heartbeat_loop(self) -> None:
@@ -17002,12 +17010,7 @@ class CDPAWorker:
                 )
                 return
             affected = self.registry.update_task(snapshot, now=time.time())
-        while True:
-            observation = self._browser_projection
-            self._publish_affected(affected)
-            # A command row written across browser adoption must converge on the new observation.
-            if not affected or observation is self._browser_projection:
-                break
+        self._publish_affected(affected, recheck_browser=True)
         self._publish_agents()
 
     def _command_replay_state(
@@ -19091,6 +19094,8 @@ class CDPAWorker:
             stale_ids=stale_ids,
             budgeted=budgeted,
         )
+        if refreshed:
+            self._publish_dashboard_actions()
         self._projection_deferred_ids.difference_update(refreshed)
 
     def _maintenance_projection_results(
@@ -19276,6 +19281,8 @@ class CDPAWorker:
     @staticmethod
     def _projection_page_index(
         pages: Sequence[Mapping[str, Any]],
+        *,
+        page_ids: set[str] | None = None,
     ) -> dict[str, list[tuple[Any, ...]]]:
         """page_id -> entries, keeping only the fields cdpa_projection._roles reads.
 
@@ -19293,7 +19300,7 @@ class CDPAWorker:
         index: dict[str, list[tuple[Any, ...]]] = {}
         for page in pages:
             page_id = str(page.get("page_id") or "").strip()
-            if not page_id:
+            if not page_id or (page_ids is not None and page_id not in page_ids):
                 continue
             index.setdefault(page_id, []).append((
                 str(page.get("endpoint_id") or "").strip() or None,
@@ -19302,6 +19309,29 @@ class CDPAWorker:
                 ("online" in page, page.get("online")),
             ))
         return index
+
+    def _projection_browser_key(
+        self, browser: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]], *,
+        use_endpoints: bool = True,
+    ) -> tuple[Any, ...]:
+        """Browser inputs read by these rows, excluding snapshot and page metadata."""
+        page_ids = {
+            str(role["page_id"])
+            for task in tasks
+            for role in (task["roles"].values() if isinstance(task.get("roles"), Mapping) else ())
+            if isinstance(role, Mapping) and role.get("page_id")
+        }
+        pages = self._projection_page_index(browser.get("pages", ()), page_ids=page_ids)
+        endpoints = browser.get("endpoint_connected") if use_endpoints else None
+        endpoint_values = None
+        if endpoints is not None:
+            lookup_ids = {endpoint for task in tasks for endpoint in task_lookup_endpoints(task)}
+            if lookup_ids:
+                endpoint_values = {
+                    endpoint: (endpoint in endpoints, bool(endpoints.get(endpoint)))
+                    for endpoint in lookup_ids
+                }
+        return browser.get("connected"), pages, endpoint_values
 
     @staticmethod
     def _changed_page_ids(old: Mapping[str, Any], new: Mapping[str, Any]) -> set[str]:
@@ -19448,7 +19478,6 @@ class CDPAWorker:
             now = time.monotonic()
             for task_id in refreshed:
                 self._projection_projected_at[task_id] = now
-            self._publish_dashboard_actions()
         return refreshed
 
     def _publish_browser_disconnected(self) -> None:
@@ -19584,11 +19613,10 @@ class CDPAWorker:
         self._last_browser_page_count = page_count
         self._publish_browser_projection(projection, defer_rows=defer_rows)
 
-    def _publish_affected(self, task_ids: set[str]) -> None:
+    def _publish_affected(self, task_ids: set[str], *, recheck_browser: bool = False) -> None:
         if self.registry is None or not task_ids:
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
-        browser = self._browser_projection or {}
         queue_ids = browser_queue_task_ids(tasks)
         projection_ids = self._projection_ids(
             tasks, task_ids, queue_ids=queue_ids, include_waiting=False
@@ -19598,14 +19626,29 @@ class CDPAWorker:
             task_id for task_id in waiting_order
             if waiting_order[task_id] != previous_waiting_order.get(task_id)
         )
-        self._upsert_task_projections(
-            tasks, waiting_order, maintenance_evidence, projection_ids,
-            browser_pages=browser.get("pages", ()),
-            browser_connected=browser.get("connected"),
-            endpoint_connected=browser.get("endpoint_connected"),
+        row_tasks = (
+            [task for task in tasks if task["task_id"] in projection_ids] if recheck_browser else []
         )
+        published = False
+        for _ in range(2 if recheck_browser else 1):
+            browser = self._browser_projection or {}
+            refreshed = self._upsert_task_projections(
+                tasks, waiting_order, maintenance_evidence, projection_ids,
+                browser_pages=browser.get("pages", ()),
+                browser_connected=browser.get("connected"),
+                endpoint_connected=browser.get("endpoint_connected"),
+            )
+            published = published or bool(refreshed)
+            if not recheck_browser or not refreshed:
+                break
+            if self._projection_browser_key(browser, row_tasks) == self._projection_browser_key(
+                self._browser_projection or {}, row_tasks,
+            ):
+                break
         self._projection_queue_ids = queue_ids
         self._projection_waiting_order = waiting_order
+        if published:
+            self._publish_dashboard_actions()
 
     def _ambient_page_has_active_controller(
         self, binding: Mapping[str, Any], *, endpoint_id: str | None = None

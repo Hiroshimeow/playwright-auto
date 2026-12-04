@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import json
 import math
+import queue
 import sqlite3
 import threading
 import time
@@ -1652,6 +1653,83 @@ def test_failed_disconnect_retries_rows_after_snapshot_commits(harness, monkeypa
     assert db.get_task_detail(task_id)["roles"][0]["online"] is None
     assert not worker._pending_projection_rows
     assert harness.publish(worker._browser_projection) == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_rows"),
+    [("observed-at", 1), ("exact-copy", 1), ("unreferenced-page", 1), ("referenced-page", 2)],
+)
+def test_command_recomputes_only_changed_browser_inputs_once(harness, monkeypatch, change, expected_rows):
+    worker = harness.worker
+    db = worker.runtime_db
+    task_id = "task-proj-a"
+    _calm(harness, task_id)
+    _reference(harness, task_id, "page-1")
+    initial = _inventory("initial", pages=[_page("page-1", online=True)])
+    harness.publish(initial)
+    if change == "exact-copy":
+        # An unrelated live marker makes the browser owner adopt equal snapshots.
+        worker._pending_projection_rows.add(("task-proj-0", object()))
+
+    attempts = queue.Queue()
+    gates = [threading.Event() for _ in range(5)]
+    row_writes = []
+    action_writes = []
+    publisher = threading.current_thread()
+    upsert = db.upsert_task_projections
+    put_snapshot = db.put_snapshot
+
+    def hold_upsert(projections):
+        if threading.current_thread() is not publisher:
+            attempt = len(row_writes)
+            row_writes.append([projection.task_id for projection in projections])
+            if attempt < len(gates):
+                attempts.put(attempt)
+                assert gates[attempt].wait(timeout=10)
+        return upsert(projections)
+
+    def capture_actions(name, payload):
+        if name == "dashboard_actions" and threading.current_thread() is not publisher:
+            action_writes.append(payload)
+        return put_snapshot(name, payload)
+
+    state = {**worker.registry.tasks_by_id[task_id], "updated_at": "2099-01-01T00:00:00+00:00"}
+
+    def command():
+        try:
+            worker._publish_command_state(state)
+        finally:
+            attempts.put(None)
+
+    monkeypatch.setattr(db, "upsert_task_projections", hold_upsert)
+    monkeypatch.setattr(db, "put_snapshot", capture_actions)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(command)
+        try:
+            for _ in gates:
+                attempt = attempts.get(timeout=10)
+                if attempt is None:
+                    break
+                before = worker._browser_projection
+                observation = copy.deepcopy(initial)
+                if change == "observed-at":
+                    observation["observed_at"] = f"observation-{attempt}"
+                elif change == "unreferenced-page":
+                    observation["pages"].append(_page(f"unrelated-{attempt}", online=True))
+                elif change == "referenced-page":
+                    observation["pages"][0]["url"] = f"https://chatgpt.com/c/revision-{attempt}"
+                worker._publish_browser_projection(observation, defer_rows=True)
+                assert worker._browser_projection is not before
+                gates[attempt].set()
+        finally:
+            for gate in gates:
+                gate.set()
+        result.result(timeout=10)
+
+    assert row_writes == [[task_id]] * expected_rows
+    assert len(action_writes) == 1
+    if change == "exact-copy":
+        assert db.get_snapshot("browser")["version"] == 1
 
 
 def test_command_after_browser_commit_preserves_offline_resume_action(harness, monkeypatch):
