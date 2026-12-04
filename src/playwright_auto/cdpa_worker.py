@@ -16741,10 +16741,12 @@ class CDPAWorker:
                     for task in runtime_tasks
                     if task["task_id"] in projection_ids
                 ]
-                self.runtime_db.replace_task_projections(
-                    projections, catalog=catalog,
-                    retained_task_ids=set(runtime_by_id) if previous_registry is not None else None,
-                )
+                if previous_registry is None:
+                    self.runtime_db.replace_task_projections(projections, catalog=catalog)
+                else:
+                    self.runtime_db.replace_task_projections(
+                        projections, catalog=catalog, retained_task_ids=set(runtime_by_id),
+                    )
             except BaseException:
                 if previous_registry is not None:
                     failure = _CatalogProjectionRetry(tuple(history.values()))
