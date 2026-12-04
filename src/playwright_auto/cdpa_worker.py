@@ -18936,16 +18936,25 @@ class CDPAWorker:
             self._command_loop_ready = False
             self._publish_heartbeat(force=True)
 
+    def _live_pending_projection_rows(self) -> set[tuple[str, object]]:
+        registry = self.registry
+        if registry is None:
+            return set()
+        return {
+            row for row in self._pending_projection_rows.copy()
+            if row[0] in registry.tasks_by_id
+        }
+
     def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
         normalized = dict(projection)
         previous = self._browser_projection
-        if normalized == previous and not self._pending_projection_rows:
+        if normalized == previous and not self._live_pending_projection_rows():
             return
         self._browser_projection = normalized
         self.runtime_db.put_snapshot("browser", normalized)
         if self.registry is None:
             return
-        pending = self._pending_projection_rows.copy()
+        pending = self._live_pending_projection_rows()
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()
         pages = normalized.get("pages", ())
         page_index = self._projection_page_index(pages)
@@ -19314,7 +19323,8 @@ class CDPAWorker:
                 writer_maintenance_evidence=maintenance_evidence,
             )
 
-        refreshed = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
+        mandatory = {task_id for task_id in projection_ids if task_id in self.registry.tasks_by_id}
+        refreshed = mandatory.copy()
         try:
             projections = [build(task_id) for task_id in sorted(refreshed)]
             # The budget bounds only the stale pass: it starts after the must-do builds
@@ -19334,7 +19344,8 @@ class CDPAWorker:
                 self.runtime_db.upsert_task_projections(projections)
         except BaseException:
             failure = object()
-            self._pending_projection_rows.update({(task_id, failure) for task_id in refreshed})
+            # Stale-only attempts retain their old ages and retry within the rolling budget.
+            self._pending_projection_rows.update({(task_id, failure) for task_id in mandatory})
             raise
         finally:
             # On rollback the new markers supersede the captured ones. On commit
@@ -19350,7 +19361,7 @@ class CDPAWorker:
         if (
             self._browser_projection is not None
             and self._browser_projection.get("connected") is False
-            and not self._pending_projection_rows
+            and not self._live_pending_projection_rows()
         ):
             return
         self._last_browser_inventory_at = 0.0
@@ -19473,7 +19484,7 @@ class CDPAWorker:
         self._publish_browser_projection(projection)
 
     def _publish_affected(self, task_ids: set[str]) -> None:
-        pending = self._pending_projection_rows.copy()
+        pending = self._live_pending_projection_rows()
         if self.registry is None or not (task_ids or pending):
             return
         tasks, waiting_order, maintenance_evidence = self._projection_inputs()

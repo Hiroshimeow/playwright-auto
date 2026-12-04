@@ -516,6 +516,86 @@ def test_every_stale_task_is_eventually_refreshed_under_a_tight_budget(harness, 
     assert sorted(set(refreshed)) == sorted(harness.worker.registry.tasks_by_id)
 
 
+def test_rejected_rolling_refresh_keeps_retry_work_inside_the_budget(harness, monkeypatch):
+    worker = harness.worker
+    harness.publish(_inventory("initial"))
+    harness.clock["now"] += worker_module.PROJECTION_FULL_REFRESH_SECONDS + 1
+    aged = dict(worker._projection_projected_at)
+    _slow_builds(harness, monkeypatch, worker_module.PROJECTION_REFRESH_BUDGET_SECONDS * 10)
+    upsert = worker.runtime_db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        upsert(connection, projections)
+        raise sqlite3.OperationalError("rolling refresh rejected")
+
+    monkeypatch.setattr(worker.runtime_db, "_upsert_unlocked", reject_after_sql)
+    attempts = []
+    for cycle in range(6):
+        harness.calls.clear()
+        with pytest.raises(sqlite3.OperationalError, match="rolling refresh rejected"):
+            harness.publish(_inventory(f"refresh-{cycle}"))
+        attempts.append(len(harness.calls))
+    assert attempts == [1] * 6
+    assert not worker._pending_projection_rows
+    assert worker._projection_projected_at == aged
+
+
+@pytest.mark.parametrize("path", ["equal", "disconnected", "affected"])
+def test_removed_failed_row_does_not_wake_idle_publishers(harness, monkeypatch, path):
+    worker = harness.worker
+    db = worker.runtime_db
+    victim = "task-proj-0"
+    harness.publish(_inventory("initial"))
+    _replace(harness, victim, updated_at="2099-01-01T00:00:00+00:00")
+    upsert = db._upsert_unlocked
+
+    def reject_after_sql(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("row rejected")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(db, "_upsert_unlocked", reject_after_sql)
+        with pytest.raises(sqlite3.OperationalError, match="row rejected"):
+            harness.publish(_inventory("before-removal"))
+    assert {task_id for task_id, _marker in worker._pending_projection_rows} == {victim}
+
+    visible = [state for state in harness.states if state["task_id"] != victim]
+    monkeypatch.setattr(harness.store, "discover_with_errors", lambda: (visible, []))
+    db.enqueue_command(command_id="reload-without-victim", idempotency_key="reload-without-victim",
+                       kind="reload_catalog", task_id=None, expected_task_version=None, payload={})
+    assert worker.dispatch_command_once()["status"] == "applied"
+    assert victim not in worker.registry.tasks_by_id and db.get_task_detail(victim) is None
+    inventory = _inventory("warm")
+    if path == "disconnected":
+        worker._publish_browser_disconnected()
+    else:
+        harness.publish(inventory)
+    calls = []
+    scan = worker._projection_inputs
+    snapshot = db.put_snapshot
+
+    def count_scan():
+        calls.append("scan")
+        return scan()
+
+    def count_snapshot(*args, **kwargs):
+        calls.append("snapshot")
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_projection_inputs", count_scan)
+    monkeypatch.setattr(db, "put_snapshot", count_snapshot)
+    harness.calls.clear()
+    for _ in range(6):
+        if path == "equal":
+            harness.publish(inventory)
+        elif path == "disconnected":
+            worker._publish_browser_disconnected()
+        else:
+            worker._publish_affected(set())
+    assert calls == []
+    assert harness.calls == []
+
+
 # --- surviving-mutation coverage ---------------------------------------------
 
 def test_page_id_moving_between_endpoints_reprojects_its_referencing_task(paged):
