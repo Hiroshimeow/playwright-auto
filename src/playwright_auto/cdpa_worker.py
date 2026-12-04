@@ -93,7 +93,7 @@ from .cdpa_projection import (
     task_lookup_endpoints,
     writer_maintenance_projections,
 )
-from .cdpa_runtime_db import IdempotencyConflict, RuntimeDB
+from .cdpa_runtime_db import IdempotencyConflict, RuntimeDB, TaskProjectionBatch
 from .cdpa_runtime_registry import (
     ACTIVE_REPORT_CHECK_SECONDS,
     CDPARuntimeRegistry,
@@ -613,7 +613,8 @@ def _remote_report_path(remote_repository: str, expected_report_path: str) -> st
 class _CatalogProjectionRetry:
     """A failed catalog publication's token in the shared row retry set."""
 
-    def __init__(self, history: tuple[Mapping[str, Any], ...]) -> None:
+    def __init__(self, revision: int, history: tuple[Mapping[str, Any], ...]) -> None:
+        self.revision = revision
         self.history = history
 
 
@@ -16661,21 +16662,24 @@ class CDPAWorker:
             ]
             for path, task in runtime_records:
                 self._remember_manifest(path, task)
-            self.registry = CDPARuntimeRegistry.hydrate(
+            registry = CDPARuntimeRegistry.hydrate(
                 runtime_tasks,
                 now=time.time(),
                 cleanup_idle_seconds=self.config.cleanup_terminal_idle_seconds,
             )
+            registry.catalog_revision = (
+                self.registry.catalog_revision if self.registry is not None
+                else self.runtime_db.task_projection_catalog_revision()
+            ) + 1
+            registry.catalog_history = tuple(
+                task for task in tasks if task["task_id"] not in registry.tasks_by_id
+            )
+            self.registry = registry
             self._startup_command_states.clear()
-        # Re-snapshot and publish under the same publication lock. A startup
-        # command may update the registry after hydrate() releases its initial
-        # merge lock; publishing an earlier local snapshot after that command
-        # would overwrite the newer command projection.
-        with self._registry_publication_lock:
-            if self.registry is None:
-                raise RuntimeError("runtime registry disappeared during hydrate")
+            # Keep this installation's revision and catalog context together
+            # through publication. Inventory can still read the installed registry.
             runtime_tasks = [
-                dict(task) for task in self.registry.tasks_by_id.values()
+                dict(task) for task in registry.tasks_by_id.values()
             ]
             runtime_by_id = {
                 str(task.get("task_id") or ""): task for task in runtime_tasks
@@ -16727,7 +16731,7 @@ class CDPAWorker:
                 projection_ids.update(task_id for task_id, _ in catalog_pending)
                 projection_ids.intersection_update(runtime_by_id)
             try:
-                projections = [
+                projections = TaskProjectionBatch([
                     build_task_projection(
                         task,
                         tasks=projection_context,
@@ -16740,7 +16744,7 @@ class CDPAWorker:
                     )
                     for task in runtime_tasks
                     if task["task_id"] in projection_ids
-                ]
+                ], registry.catalog_revision)
                 if previous_registry is None:
                     self.runtime_db.replace_task_projections(projections, catalog=catalog)
                 else:
@@ -16749,7 +16753,7 @@ class CDPAWorker:
                     )
             except BaseException:
                 if previous_registry is not None:
-                    failure = _CatalogProjectionRetry(tuple(history.values()))
+                    failure = _CatalogProjectionRetry(registry.catalog_revision, registry.catalog_history)
                     self._pending_projection_rows.update((task_id, failure) for task_id in projection_ids)
                     self._pending_projection_rows.difference_update(
                         row for row in catalog_pending if row[0] in projection_ids
@@ -17020,7 +17024,7 @@ class CDPAWorker:
                 waiting_order = build_waiting_order([snapshot])
                 maintenance_evidence = self._writer_maintenance_evidence([snapshot])
                 self.runtime_db.upsert_task_projections(
-                    [
+                    TaskProjectionBatch([
                         build_task_projection(
                             snapshot,
                             tasks=[snapshot],
@@ -17031,7 +17035,7 @@ class CDPAWorker:
                             repository_allowed_roots=self.config.repository_allowed_roots,
                             writer_maintenance_evidence=maintenance_evidence,
                         )
-                    ]
+                    ], self.runtime_db.task_projection_catalog_revision())
                 )
                 return
             affected = self.registry.update_task(snapshot, now=time.time())
@@ -19043,13 +19047,14 @@ class CDPAWorker:
     def _publish_browser_projection_rows(
         self, normalized: Mapping[str, Any] | None, *, budgeted: bool = False
     ) -> None:
-        if self.registry is None or normalized is None:
+        registry = self.registry
+        if registry is None or normalized is None:
             return
         has_pending = bool(self._live_pending_projection_rows())
-        deferred = self._projection_deferred_ids.intersection(self.registry.tasks_by_id)
+        deferred = self._projection_deferred_ids.intersection(registry.tasks_by_id)
         if normalized is self._projection_inventory_observation and not (deferred or has_pending):
             return
-        tasks, waiting_order, maintenance_evidence = self._projection_inputs()
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs(registry)
         pages = normalized.get("pages", ())
         page_index = self._projection_page_index(pages)
         endpoints = copy.deepcopy(normalized.get("endpoint_connected"))
@@ -19106,13 +19111,13 @@ class CDPAWorker:
         self._projection_endpoints = endpoints
         self._projection_maintenance = maintenance
         self._projection_maintenance_basis = maintenance_basis
-        self._projection_immutable_ids = set(self.registry.immutable_task_ids)
+        self._projection_immutable_ids = set(registry.immutable_task_ids)
         if not (projection_ids or stale_ids or has_pending):
             return
         if budgeted:
             self._projection_deferred_ids = projection_ids
         refreshed = self._upsert_task_projections(
-            tasks, waiting_order, maintenance_evidence, projection_ids,
+            registry, tasks, waiting_order, maintenance_evidence, projection_ids,
             browser_pages=pages,
             browser_connected=normalized.get("connected"),
             endpoint_connected=normalized.get("endpoint_connected"),
@@ -19298,8 +19303,10 @@ class CDPAWorker:
                 ids.add(str(task.get("task_id") or ""))
         return ids
 
-    def _projection_inputs(self) -> tuple[list[dict[str, Any]], Any, Any]:
-        tasks = list(self.registry.tasks_by_id.values())
+    def _projection_inputs(
+        self, registry: CDPARuntimeRegistry | None = None,
+    ) -> tuple[list[dict[str, Any]], Any, Any]:
+        tasks = list((registry if registry is not None else self.registry).tasks_by_id.values())
         waiting_order = build_waiting_order(tasks)
         return tasks, waiting_order, self._writer_maintenance_evidence(tasks)
 
@@ -19408,6 +19415,7 @@ class CDPAWorker:
 
     def _upsert_task_projections(
         self,
+        registry: CDPARuntimeRegistry,
         tasks: Sequence[Mapping[str, Any]],
         waiting_order: Any,
         maintenance_evidence: Any,
@@ -19420,17 +19428,29 @@ class CDPAWorker:
         budgeted: bool = False,
     ) -> set[str]:
         """Publish one atomic batch and report the rows that reached it."""
-        pending = self._live_pending_projection_rows()
+        by_id = {task["task_id"]: task for task in tasks}
+        pending = {
+            row for row in self._pending_projection_rows.copy()
+            if row[0] in by_id and (
+                not isinstance(row[1], _CatalogProjectionRetry)
+                or row[1].revision <= registry.catalog_revision
+            )
+        }
         catalog_retries = {
             task_id: retry for task_id, retry in pending if isinstance(retry, _CatalogProjectionRetry)
         }
+        pending_ids = {task_id for task_id, _ in pending}
 
         def build(task_id: str) -> Any:
-            # Catalog rows can read generations outside the live registry.
+            task = by_id[task_id]
             retry = catalog_retries.get(task_id)
+            history = (
+                retry.history if retry and retry.revision == registry.catalog_revision
+                else registry.catalog_history
+            )
             return build_task_projection(
-                self.registry.tasks_by_id[task_id],
-                tasks=(*tasks, *retry.history) if retry and retry.history else tasks,
+                task,
+                tasks=(*tasks, *history) if history and task_id in pending_ids and is_independent_task(task) else tasks,
                 waiting_order=waiting_order,
                 browser_pages=browser_pages,
                 browser_connected=browser_connected,
@@ -19439,17 +19459,17 @@ class CDPAWorker:
                 writer_maintenance_evidence=maintenance_evidence,
             )
 
-        mandatory = projection_ids.intersection(self.registry.tasks_by_id)
+        mandatory = projection_ids.intersection(by_id)
         refreshed = set() if budgeted else mandatory.copy()
         # Only an inventory row pass supplies rolling work and selects retry IDs.
         # An immediate caller can acknowledge a captured marker for its own row.
-        pending_ids = {task_id for task_id, _ in pending} if stale_ids is not None else set()
-        budget_ids = pending_ids.union(stale_ids or ())
+        retry_ids = pending_ids if stale_ids is not None else set()
+        budget_ids = retry_ids.union(stale_ids or ())
         if budgeted:
             budget_ids.update(mandatory)
-        mandatory.update(pending_ids)
+        mandatory.update(retry_ids)
         ordered_ids = sorted(budget_ids - refreshed, key=lambda task_id: (
-            task_id not in pending_ids,
+            task_id not in retry_ids,
             self._projection_projected_at.get(task_id, float("-inf")),
             task_id,
         ))[:PROJECTION_REFRESH_BATCH]
@@ -19460,7 +19480,7 @@ class CDPAWorker:
             budget_started = time.monotonic()
             budget_done = 0
             for task_id in ordered_ids:
-                if task_id not in self.registry.tasks_by_id:
+                if task_id not in by_id:
                     continue
                 if budget_done and time.monotonic() - budget_started > PROJECTION_REFRESH_BUDGET_SECONDS:
                     break
@@ -19468,7 +19488,14 @@ class CDPAWorker:
                 projections.append(build(task_id))
                 budget_done += 1
             if projections:
-                self.runtime_db.upsert_task_projections(projections)
+                batch = TaskProjectionBatch(projections, registry.catalog_revision)
+                self.runtime_db.upsert_task_projections(batch)
+                refreshed.difference_update(batch.skipped_ids)
+                if batch.skipped_ids:
+                    unmarked = batch.skipped_ids.intersection(self.registry.tasks_by_id)
+                    unmarked.difference_update(task_id for task_id, _ in self._live_pending_projection_rows())
+                    marker = object()
+                    self._pending_projection_rows.update((task_id, marker) for task_id in unmarked)
         except BaseException:
             failure = object()
             # Stale-only attempts retain their old ages and retry within the rolling budget.
@@ -19622,9 +19649,10 @@ class CDPAWorker:
         self._publish_browser_projection(projection, defer_rows=defer_rows)
 
     def _publish_affected(self, task_ids: set[str], *, recheck_browser: bool = False) -> None:
-        if self.registry is None or not task_ids:
+        registry = self.registry
+        if registry is None or not task_ids:
             return
-        tasks, waiting_order, maintenance_evidence = self._projection_inputs()
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs(registry)
         queue_ids = browser_queue_task_ids(tasks)
         projection_ids = self._projection_ids(
             tasks, task_ids, queue_ids=queue_ids, include_waiting=False
@@ -19641,7 +19669,7 @@ class CDPAWorker:
         for _ in range(2 if recheck_browser else 1):
             browser = self._browser_projection or {}
             refreshed = self._upsert_task_projections(
-                tasks, waiting_order, maintenance_evidence, projection_ids,
+                registry, tasks, waiting_order, maintenance_evidence, projection_ids,
                 browser_pages=browser.get("pages", ()),
                 browser_connected=browser.get("connected"),
                 endpoint_connected=browser.get("endpoint_connected"),

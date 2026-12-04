@@ -159,6 +159,8 @@ class CDPARuntimeRegistry:
     immutable_task_ids: set[str] = field(default_factory=set)
     cleanup_idle_seconds: float = 3600.0
     _due_at: dict[str, float] = field(default_factory=dict)
+    catalog_revision: int = 0
+    catalog_history: tuple[Mapping[str, Any], ...] = ()
 
     @classmethod
     def hydrate(

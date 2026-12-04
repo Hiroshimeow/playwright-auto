@@ -677,7 +677,7 @@ def test_incremental_page_projection_equals_fresh_full_build_for_all_tasks(paged
     assert "moved" in str(incremental["task-proj-a"])
     tasks, waiting_order, evidence = worker._projection_inputs()
     worker._upsert_task_projections(
-        tasks, waiting_order, evidence, set(worker.registry.tasks_by_id),
+        worker.registry, tasks, waiting_order, evidence, set(worker.registry.tasks_by_id),
         browser_pages=changed, browser_connected=True, endpoint_connected={"9222": True},
     )
     assert _all_details(paged) == incremental
@@ -1044,7 +1044,7 @@ def _equals_fresh_full_build(harness):
     tasks, waiting_order, evidence = worker._projection_inputs()
     browser = worker._browser_projection
     worker._upsert_task_projections(
-        tasks, waiting_order, evidence, set(worker.registry.tasks_by_id),
+        worker.registry, tasks, waiting_order, evidence, set(worker.registry.tasks_by_id),
         browser_pages=browser["pages"], browser_connected=browser["connected"],
         endpoint_connected=browser["endpoint_connected"],
     )
@@ -1689,6 +1689,222 @@ def _reload_catalog(worker, command_id):
     return worker.dispatch_command_once()["status"]
 
 
+def _remove_catalog_manifest(store, task):
+    path = Path(task["manifest_path"])
+    catalog = store._load_catalog_unlocked(reconcile=False)
+    del catalog["entries"][store._catalog_key(path)]
+    path.unlink()
+    store._write_catalog_unlocked(catalog)
+
+
+def _fail_after_catalog_rows(worker, monkeypatch):
+    db = worker.runtime_db
+    upsert = db._upsert_unlocked
+
+    def reject(connection, projections):
+        assert upsert(connection, projections)
+        raise sqlite3.OperationalError("catalog rows rolled back")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_upsert_unlocked", reject)
+        assert _reload_catalog(worker, "rejected-catalog") == "failed"
+
+
+def _overtake_inventory_batch(worker, monkeypatch, check_held, apply_newer_catalog):
+    db = worker.runtime_db
+    entered = threading.Event()
+    release = threading.Event()
+    upsert = db.upsert_task_projections
+
+    def hold_batch(projections):
+        check_held(projections)
+        entered.set()
+        assert release.wait(timeout=10)
+        return upsert(projections)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(db, "upsert_task_projections", hold_batch)
+        older = pool.submit(worker._publish_browser_projection_rows, worker._browser_projection, budgeted=True)
+        try:
+            assert entered.wait(timeout=10)
+            apply_newer_catalog()
+        finally:
+            release.set()
+            older.result(timeout=10)
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_late_inventory_cannot_undo_an_applied_catalog(harness, monkeypatch, deleted):
+    worker, store = harness.worker, harness.store
+    db = worker.runtime_db
+    for peer in harness.states[1:]:
+        store.update(peer["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+    assert _reload_catalog(worker, "seed-catalog") == "applied"
+    harness.publish(_inventory("warm"))
+    task = harness.states[0]
+    task_id = task["task_id"]
+    store.update(task["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+    _fail_after_catalog_rows(worker, monkeypatch)
+    assert db.get_task_detail(task_id)["status"] == "INBOX"
+
+    def check_held(projections):
+        assert {row.status for row in projections if row.task_id == task_id} == {"PAUSED"}
+
+    def check_db():
+        detail = db.get_task_detail(task_id)
+        assert (detail and detail["status"]) == (None if deleted else "INBOX")
+
+    def apply_newer_catalog():
+        if deleted:
+            _remove_catalog_manifest(store, task)
+        else:
+            store.update(task["manifest_path"], lambda state: {**state, "status": "INBOX"})
+        assert _reload_catalog(worker, "newer-catalog") == "applied"
+        check_db()
+
+    _overtake_inventory_batch(worker, monkeypatch, check_held, apply_newer_catalog)
+    check_db()
+    if deleted:
+        assert all(row_id != task_id for row_id, _ in worker._pending_projection_rows)
+    else:
+        assert {row_id for row_id, _ in worker._live_pending_projection_rows()} == {task_id}
+        harness.calls.clear()
+        worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+        assert task_id in harness.calls
+        assert not worker._live_pending_projection_rows()
+        check_db()
+    assert _reload_catalog(worker, "confirmed-catalog") == "applied"
+    check_db()
+
+
+def test_late_catalog_retry_cannot_restore_superseded_history(tmp_path, monkeypatch):
+    _, store, prior, worker = setup_agent(tmp_path)
+    store.update(prior["manifest_path"], lambda state: {
+        **state, "status": "DONE", "active_role": None, "active_hop_id": None, "active_action": "done",
+    })
+    current = store.create_independent_agent(
+        "Simple Agent", system_prompt="Second generation.", task_id="agent-simple-g2",
+    )
+    task_id = current["task_id"]
+    worker.hydrate_runtime()
+    worker._publish_browser_projection(_inventory("warm"), defer_rows=True)
+    store.update(current["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+    _fail_after_catalog_rows(worker, monkeypatch)
+
+    def generations(detail):
+        return {row["task_id"] for row in detail["independent_history"]}
+
+    def check_held(projections):
+        row = next(row for row in projections if row.task_id == task_id)
+        assert generations(row.detail) == {prior["task_id"], task_id}
+
+    def check_db():
+        assert generations(worker.runtime_db.get_task_detail(task_id)) == {task_id}
+
+    def apply_newer_catalog():
+        _remove_catalog_manifest(store, prior)
+        assert _reload_catalog(worker, "newer-catalog") == "applied"
+        check_db()
+
+    _overtake_inventory_batch(worker, monkeypatch, check_held, apply_newer_catalog)
+    check_db()
+    assert _reload_catalog(worker, "confirmed-catalog") == "applied"
+    check_db()
+
+
+def test_skipped_inventory_row_leaves_its_captured_marker_pending(harness, monkeypatch):
+    worker, store = harness.worker, harness.store
+    db = worker.runtime_db
+    harness.publish(_inventory("warm"))
+    task = harness.states[0]
+    task_id = task["task_id"]
+    marker = (task_id, object())
+    inputs_held, release_inputs = threading.Event(), threading.Event()
+    write_held, release_write = threading.Event(), threading.Event()
+    inputs = worker._projection_inputs
+    upsert = db.upsert_task_projections
+    build = worker_module.build_task_projection
+    command_thread = threading.current_thread()
+
+    def hold_inventory_inputs(*args):
+        result = inputs(*args)
+        inputs_held.set()
+        assert release_inputs.wait(timeout=10)
+        return result
+
+    def hold_inventory_write(projections):
+        assert task_id in {row.task_id for row in projections}
+        write_held.set()
+        assert release_write.wait(timeout=10)
+        return upsert(projections)
+
+    def mark_during_catalog_build(raw, **kwargs):
+        if threading.current_thread() is command_thread and not release_inputs.is_set():
+            # The catalog has captured its markers. This later marker belongs to
+            # the in-flight inventory batch, which still holds old registry inputs.
+            worker._pending_projection_rows.add(marker)
+            release_inputs.set()
+            assert write_held.wait(timeout=10)
+        return build(raw, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(worker, "_projection_inputs", hold_inventory_inputs)
+        patch.setattr(db, "upsert_task_projections", hold_inventory_write)
+        patch.setattr(worker_module, "build_task_projection", mark_during_catalog_build)
+        old = pool.submit(worker._publish_browser_projection_rows, _inventory("old", connected=False), budgeted=True)
+        try:
+            assert inputs_held.wait(timeout=10)
+            store.update(task["manifest_path"], lambda state: {**state, "status": "PAUSED"})
+            assert _reload_catalog(worker, "newer-catalog") == "applied"
+            assert marker in worker._pending_projection_rows
+        finally:
+            release_inputs.set()
+            release_write.set()
+            old.result(timeout=10)
+
+    assert marker in worker._live_pending_projection_rows()
+    worker._publish_browser_projection_rows(worker._browser_projection, budgeted=True)
+    assert marker not in worker._pending_projection_rows
+    assert db.get_task_detail(task_id)["status"] == "PAUSED"
+
+
+def test_unrelated_catalog_commits_do_not_starve_inventory_rows(harness, monkeypatch):
+    worker, store = harness.worker, harness.store
+    task, peer = harness.states[:2]
+    task_id = task["task_id"]
+    for state in harness.states:
+        store.update(state["manifest_path"], lambda current: {**current, "status": "PAUSED"})
+
+    def bind_page(state):
+        state["roles"]["PLAN"].update(page_id="page-1", browser_endpoint_id="9222")
+        return state
+
+    store.update(task["manifest_path"], bind_page)
+    assert _reload_catalog(worker, "seed-catalog") == "applied"
+    harness.publish(_inventory("online", pages=[_page("page-1", online=True)]))
+    worker._publish_browser_projection(_inventory("offline", pages=[_page("page-1", online=False)]), defer_rows=True)
+
+    def online():
+        return next(role["online"] for role in worker.runtime_db.get_task_detail(task_id)["roles"]
+                    if role["logical_role"] == "PLAN")
+
+    def check_held(projections):
+        row = next(row for row in projections if row.task_id == task_id)
+        assert next(role["online"] for role in row.detail["roles"] if role["logical_role"] == "PLAN") is False
+
+    def apply_unrelated_catalogs():
+        for index in range(5):
+            store.update(peer["manifest_path"], lambda state: {**state, "pause_reason": f"Edit {index}"})
+            assert _reload_catalog(worker, f"unrelated-catalog-{index}") == "applied"
+            assert online() is True
+
+    _overtake_inventory_batch(worker, monkeypatch, check_held, apply_unrelated_catalogs)
+    assert online() is False
+    assert not worker._live_pending_projection_rows()
+    harness.publish(_inventory("current", pages=[_page("page-1", online=True)]))
+    assert online() is True
+
+
 @pytest.mark.parametrize("intervening_failure", [False, True])
 def test_catalog_reload_repairs_a_rolled_back_existing_row(harness, monkeypatch, intervening_failure):
     worker = harness.worker
@@ -2045,7 +2261,7 @@ def _fresh_detail(harness, task_id):
     tasks, waiting_order, evidence = worker._projection_inputs()
     browser = worker._browser_projection
     worker._upsert_task_projections(
-        tasks, waiting_order, evidence, {task_id},
+        worker.registry, tasks, waiting_order, evidence, {task_id},
         browser_pages=browser["pages"], browser_connected=browser["connected"],
         endpoint_connected=browser["endpoint_connected"],
     )

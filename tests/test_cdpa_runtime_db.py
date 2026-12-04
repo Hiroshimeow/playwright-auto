@@ -9,7 +9,7 @@ import pytest
 
 import playwright_auto.cdpa_runtime_db as runtime_db_module
 from playwright_auto.cdpa_projection import TaskProjection
-from playwright_auto.cdpa_runtime_db import IdempotencyConflict, RuntimeDB
+from playwright_auto.cdpa_runtime_db import IdempotencyConflict, RuntimeDB, TaskProjectionBatch
 
 
 def projection(task_id: str, *, status: str = "RUNNING", updated: str = "2026-07-25T00:00:00+00:00") -> TaskProjection:
@@ -88,6 +88,33 @@ def test_projection_replace_and_noop_upsert_preserve_board_generation(tmp_path: 
     assert db.upsert_task_projections([changed]) == 2
     assert db.get_task_version("a") == 2
     assert db.get_task_detail("a")["version"] == 2
+
+
+def test_projection_provenance_is_checked_under_sqlite_write_lock(tmp_path, monkeypatch):
+    db = RuntimeDB(tmp_path / "runtime.sqlite3")
+    db.ensure_schema()
+    catalog = {"complete": True}
+    db.replace_task_projections(TaskProjectionBatch([projection("a")], 1), catalog=catalog)
+    older = TaskProjectionBatch([projection("a", status="PAUSED")], 1)
+    competitor = RuntimeDB(db.path)
+    competitor.replace_task_projections(
+        TaskProjectionBatch([projection("a", status="INBOX")], 2), catalog=catalog,
+    )
+
+    check = db._superseded_projection_ids
+
+    def check_while_writing(connection, projections):
+        skipped = check(connection, projections)
+        with competitor.connection() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                other.execute("BEGIN IMMEDIATE")
+        return skipped
+
+    monkeypatch.setattr(db, "_superseded_projection_ids", check_while_writing)
+    assert db.upsert_task_projections(older) == 2
+    assert older.skipped_ids == {"a"}
+    assert db.get_task_detail("a")["status"] == "INBOX"
 
 
 
