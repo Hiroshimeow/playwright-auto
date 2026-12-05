@@ -4,8 +4,6 @@ import argparse
 import asyncio
 import copy
 import hashlib
-import inspect
-import inspect
 import json
 import os
 import random
@@ -14,11 +12,12 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
@@ -49,6 +48,7 @@ from .cdpa_commands import (
     validate_worker_command,
     workflow_control_eligibility,
 )
+from .cdpa_conversations import is_local_chatgpt_placeholder
 from .cdpa_config import CDPAConfig, load_cdpa_config, remote_repository_from_task
 from .cdpa_dependencies import terminal_event_from_state
 from .cdpa_browser_projection import build_browser_projection
@@ -75,12 +75,26 @@ from .cdpa_independent import (
     refresh_recovery_warmup_on_enable,
     validate_trigger_settings,
 )
+from .cdpa_retrospective import (
+    RETROSPECTIVE_CANDIDATE_STABLE_SECONDS,
+    RETROSPECTIVE_TIMEOUT_SECONDS,
+    build_retrospective_prompt,
+    initial_retrospective_state,
+    is_retrospective_eligible,
+    maybe_schedule_periodic_self_evolution,
+    record_retrospective_feedback,
+    retrospective_in_progress,
+)
 from .cdpa_projection import (
+    browser_queue_task_ids,
     build_dashboard_actions,
     build_task_projection,
     build_waiting_order,
+    projection_browser_key,
+    task_lookup_endpoints,
+    writer_maintenance_projections,
 )
-from .cdpa_runtime_db import RuntimeDB
+from .cdpa_runtime_db import IdempotencyConflict, RuntimeDB, TaskProjectionBatch
 from .cdpa_runtime_registry import (
     ACTIVE_REPORT_CHECK_SECONDS,
     CDPARuntimeRegistry,
@@ -182,8 +196,16 @@ from .chatgpt import (
     unique_new_user_message,
     visible_text_matches,
 )
-from .chatgpt_errors import ModelVerificationError, ProviderChallengeError
-from .chatgpt_models import ChatGPTState, bound_assistant_for_receipt
+from .chatgpt_errors import (
+    FreshPageLoginRequiredError,
+    ModelVerificationError,
+    ProviderChallengeError,
+)
+from .chatgpt_models import (
+    ChatGPTState,
+    bound_assistant_for_receipt,
+)
+from .role_runtime.response import current_assistant
 from .role_runtime.signals import RoleSignals
 from .chatgpt_graph import (
     BackendAuthError,
@@ -206,15 +228,20 @@ from .connection import is_cdp_disconnect, is_local_cdp_endpoint, normalize_cdp_
 from .durable import (
     DurableRecoveryState,
     DurableRequestError,
+    DurableRequestRecord,
     RequestLedger,
     RequestStatus,
     build_idempotency_key,
     classify_recovery_state,
+    normalize_prompt,
 )
 from .durable_blocks import DurableSendBlock
 from .upload import UploadIdentityChangedError, UploadReceipt, collect_file_identities
 from .workflow import WorkflowContext
 from .workspace import ChatGPTWorkspace, FreshPageReadinessTimeout
+
+if TYPE_CHECKING:
+    from .cdpa_conversations import ConversationWriterLease
 
 TERMINAL = frozenset({"DONE", "STOPPED"})
 IN_FLIGHT = frozenset({"sending", "sent", "waiting"})
@@ -222,6 +249,23 @@ _PRE_SEND_FAILURE_BLOCK_CODES = frozenset(
     {"CONVERSATION_IDENTITY_MISMATCH", "CONVERSATION_BINDING_INVALID"}
 )
 _STREAM_STATUS_RECOVERY_SECONDS = 30.0
+# build_task_projection also reads the filesystem (repository materials and
+# report-file evidence), which can change without any manifest or browser
+# change. Every task is therefore re-projected once its last projection is
+# older than PROJECTION_FULL_REFRESH_SECONDS, as a rolling refresh: each
+# browser-inventory publish re-projects at most PROJECTION_REFRESH_BATCH such
+# stale tasks (oldest first) so no single publish blocks the event loop for a
+# full all-task rebuild. Every task is refreshed within about
+# PROJECTION_FULL_REFRESH_SECONDS plus ceil(N / PROJECTION_REFRESH_BATCH)
+# publishes.
+PROJECTION_FULL_REFRESH_SECONDS = 60.0
+# Basis recorded by a failed maintenance recompute: never matches any evidence.
+_MAINTENANCE_FAILED_BASIS: tuple[str, dict[str, Any]] = ("", {})
+PROJECTION_REFRESH_BATCH = 25
+# The stale batch is also bounded by time: it stops once this much build time
+# has elapsed, but always refreshes at least one stale task so the rolling
+# refresh keeps progressing. PROJECTION_REFRESH_BATCH stays the hard cap.
+PROJECTION_REFRESH_BUDGET_SECONDS = 0.25
 _LEGACY_CONSECUTIVE_SELF_ROUTE_BLOCK_CODE = "consecutive_self_route_limit"
 _LEGACY_NO_PROGRESS_ROUTE_CYCLE_BLOCK_CODE = "no_progress_route_cycle"
 _AUTONOMOUS_EXECUTION_BUDGET_BLOCK_CODE = "autonomous_execution_budget_exhausted"
@@ -247,6 +291,7 @@ _MCP_ALLOW_POST_CLICK_SECONDS = 5.0
 _CONTROLLER_STALL_REFRESH_SECONDS = 600.0
 _AUTOMATED_SEND_SPACING_SECONDS = 10.0
 _SENDING_CONTINUATION_STARTED = "bounded continuation started after proven atomic non-acceptance"
+_LOST_PAGE_ATOMIC_ABSENCE = "lost_page_atomic_nonacceptance"
 _PROVEN_ATOMIC_NONACCEPTANCE_ERRORS = (
     "ComposerConflictError: composer changed or became unavailable inside the atomic send boundary",
     "ComposerConflictError: attachment identity changed inside the atomic send boundary",
@@ -457,7 +502,7 @@ def _provisional_conversation_url(value: Any) -> bool:
         return False
     return (parsed.hostname or "").lower() in {"chatgpt.com", "www.chatgpt.com"} and (
         parsed.path.startswith("/c/")
-        and unquote(parsed.path.rsplit("/", 1)[-1]).lower().startswith("local-chatgpt:")
+        and is_local_chatgpt_placeholder(parsed.path.rsplit("/", 1)[-1])
     )
 
 
@@ -469,7 +514,7 @@ def _role_ownership_block_code(error: BaseException) -> str | None:
     if not isinstance(error, RoleOwnershipError):
         return None
     code = str(getattr(error, "code", "") or "")
-    if code == "CONVERSATION_IDENTITY_MISMATCH":
+    if code in {"CONVERSATION_IDENTITY_MISMATCH", "inflight_page_identity_changed"}:
         return code  # Preserve the exact-page hold through blocked cleanup.
     if code == "role_offline" or _looks_like_recorded_role_offline_error(error):
         return "role_offline"
@@ -570,6 +615,13 @@ def _remote_report_path(remote_repository: str, expected_report_path: str) -> st
     return str(candidate)
 
 
+class _CatalogProjectionRetry:
+    """A failed catalog publication's token in the shared row retry set."""
+
+    def __init__(self, revision: int) -> None:
+        self.revision = revision
+
+
 class CDPAWorker:
     def __init__(self, config: CDPAConfig, *, store: TaskStore | None = None) -> None:
         self.config = config
@@ -584,6 +636,11 @@ class CDPAWorker:
         self.prompts = PromptBuilder(config)
         self.role_controller = RoleController(Policy(
             response_stable_seconds=config.response_stable_ms / 1000,
+            report_settle_seconds=(
+                max(config.response_stable_ms / 1000 * 2, 10.0)
+                if config.response_stable_ms > 0
+                else 0.0
+            ),
             timeout_seconds=config.response_refresh_after_seconds,
         ))
         self.provider_jobs = ProviderJobManager(self.store)
@@ -608,6 +665,27 @@ class CDPAWorker:
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
         self._browser_projection: dict[str, Any] | None = None
+        self._projection_inventory_observation: Mapping[str, Any] | None = None
+        self._projection_deferred_ids: set[str] = set()
+        self._projection_global_key: tuple[Any, ...] | None = None
+        self._projection_task_keys: dict[str, tuple[int, Any]] = {}
+        self._projection_pages: dict[str, list[tuple[Any, ...]]] = {}
+        self._projection_waiting_order: Any = None
+        # Ordered INBOX/pool-wait queue ids: the only cross-task input of queue_position.
+        self._projection_queue_ids: tuple[str, ...] | None = None
+        # task_id -> monotonic time of its last projection (rolling refresh).
+        self._projection_projected_at: dict[str, float] = {}
+        # Failure markers let a batch acknowledge only failures it saw before building.
+        self._pending_projection_rows: set[tuple[str, object]] = set()
+        # Held so task-dict ids in the fingerprint cannot be recycled.
+        self._projection_task_refs: list[dict[str, Any]] = []
+        # Baselines of the per-task and per-endpoint diffs of the inventory publish.
+        self._projection_task_ids: frozenset[str] = frozenset()
+        self._projection_endpoints: Any = None
+        self._projection_maintenance: dict[str, dict[str, Any]] = {}
+        # (canonical evidence JSON, STOPPED task keys) the map above was computed from.
+        self._projection_maintenance_basis: tuple[str, dict[str, Any]] | None = None
+        self._projection_immutable_ids: set[str] = set()
         self._browser_inventory_task: asyncio.Task[Any] | None = None
         self._browser_connected = False
         self._browser_error: str | None = None
@@ -908,7 +986,12 @@ class CDPAWorker:
     def _execution_page_observed(self, state: Mapping[str, Any], endpoint_id: str | None) -> bool:
         if endpoint_id is None or not isinstance(self._browser_projection, Mapping):
             return True
-        role = str(state.get("active_role") or "").upper()
+        role = (
+            "PLAN"
+            if str(state.get("status") or "").upper() in TERMINAL
+            and retrospective_in_progress(state)
+            else str(state.get("active_role") or "").upper()
+        )
         record = (state.get("roles") or {}).get(role) if role else None
         page_id = str(record.get("page_id") or "").strip() if isinstance(record, Mapping) else ""
         if not page_id:
@@ -1088,57 +1171,23 @@ class CDPAWorker:
             hop = _active_hop(state)
         except RuntimeError:
             return False
-        if str(hop.get("state") or "") == "pre_send":
-            if not self._execution_is_pristine_pre_send(state):
-                return False
-            if current is None:
-                return True
-            request_id = str(hop.get("request_id") or "").strip()
-            ledger_path = str(hop.get("ledger_path") or "").strip()
-            if not request_id or not ledger_path:
-                return False
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            return (
-                durable is not None
-                and durable.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
-                and int(durable.attempts or 0) == 0
-            )
+        # The pristine sending-record proof excludes independent tasks.
         if (
-            str(hop.get("state") or "") != "sending"
-            or hop.get("receipt") is not None
-            or hop.get("message_identity") is not None
+            str(hop.get("state") or "") != "pre_send"
+            or not self._execution_is_pristine_pre_send(state)
         ):
             return False
-        uploaded_generation = record.get("attachments_uploaded_generation")
-        if uploaded_generation is not None and uploaded_generation == record.get("conversation_generation"):
-            return False
-        request_id = str(hop.get("request_id") or "").strip()
-        ledger_path = str(hop.get("ledger_path") or "").strip()
-        if str(hop.get("state") or "") == "sending":
-            if not request_id or not ledger_path:
-                return False
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            return self._is_pristine_preboundary_sending_record(
-                state, hop, durable
-            )
-        if request_id and ledger_path:
-            try:
-                durable = RequestLedger(ledger_path).peek(request_id)
-            except Exception:
-                return False
-            if durable is not None:
-                return False
-        return True
+        return current is None
 
     def _prepare_execution_endpoint(
         self, state: dict[str, Any], endpoint_id: str
     ) -> bool:
+        if str(state.get("status") or "").upper() in TERMINAL:
+            if retrospective_in_progress(state):
+                expected = self._execution_endpoint_id(state, "PLAN") or self.store.endpoint_id_for(state)
+                return endpoint_id == expected
+            home = str(state.get("browser_endpoint_id") or "").strip() or self.store.endpoint_id_for(state)
+            return endpoint_id == home
         if not is_independent_task(state):
             if state.get("endpoint_pinned", True) is True:
                 home = str(state.get("browser_endpoint_id") or "").strip() or self.store.endpoint_id_for(state)
@@ -1748,18 +1797,17 @@ class CDPAWorker:
         ledger_status = None
         accepted_at = None
         attempts = 0
-        response = None
+        record = None
         ledger_path = str(hop.get("ledger_path") or "").strip()
         if request_id and ledger_path:
             try:
                 record = RequestLedger(ledger_path).peek(request_id)
             except Exception:
-                record = None
-            if record is not None:
-                ledger_status = record.status.value
-                accepted_at = record.accepted_at
-                attempts = int(record.attempts or 0)
-                response = dict(record.response) if isinstance(record.response, Mapping) else None
+                pass
+        if record is not None:
+            ledger_status = record.status.value
+            accepted_at = record.accepted_at
+            attempts = int(record.attempts or 0)
         receipt = hop.get("receipt") if isinstance(hop.get("receipt"), Mapping) else None
         crossed = bool(
             receipt
@@ -1769,97 +1817,23 @@ class CDPAWorker:
         )
         role = str(hop.get("target_role") or state.get("active_role") or "").upper()
         endpoint_id = self._execution_endpoint_id(state, role) or self.store.endpoint_id_for(state)
-        reports = [
-            {
-                key: item.get(key)
-                for key in ("path", "role", "turn", "sha256", "size", "created_at")
-                if key in item
-            }
-            for item in (state.get("reports") or [])[-12:]
-            if isinstance(item, Mapping)
-        ]
         repository = str(state.get("repository") or "")
         compact_receipt = {
             key: copy.deepcopy(receipt[key])
             for key in ("prompt_sha256", "binding", "user_message_id", "user_turn_id", "conversation_id", "accepted_via", "attempts", "session_id_before")
             if receipt is not None and key in receipt
         } if receipt is not None else None
-        manifest_path = str(state.get("manifest_path") or "").strip()
-        if compact_continuation:
-            report_ref = str(hop.get("report_path") or hop.get("expected_report_path") or "").strip()
-            if not report_ref:
-                report_ref = next(
-                    (
-                        str(item.get("path") or "").strip()
-                        for item in reversed(state.get("reports") or [])
-                        if isinstance(item, Mapping) and str(item.get("path") or "").strip()
-                    ),
-                    "",
-                )
-            compact_snapshot = {
-                "schema_version": 1,
-                "reason": sanitize_text(reason, max_chars=600),
-                "task": {
-                    "task_id": str(state.get("task_id") or ""),
-                    "team": str(state.get("team") or ""),
-                },
-                "execution": {
-                    "role": role,
-                    "physical_role": str(hop.get("physical_role") or ""),
-                    "hop_id": hop.get("hop_id"),
-                    "turn": hop.get("turn"),
-                    "request_id": request_id,
-                    "endpoint_id": endpoint_id,
-                    "recovery_of_request_id": request_id,
-                },
-                "send_provenance": {
-                    "classification": "accepted_or_ambiguous" if crossed else "pre_send",
-                    "boundary": "accepted" if receipt or accepted_at else "ambiguous" if crossed else "not_sent",
-                    "ledger_status": ledger_status,
-                    "attempts": attempts,
-                    "accepted_at": accepted_at,
-                    "receipt": compact_receipt,
-                },
-                "durable_paths": {
-                    "workspace": str(Path(repository).expanduser().resolve()) if repository else "",
-                    "manifest": manifest_path,
-                    "ledger": ledger_path,
-                    "report": report_ref or None,
-                },
-                "instruction": (
-                    "Read durable workspace/manifest/ledger/report state, continue only unfinished work, "
-                    "and never replay the accepted original request or completed irreversible actions."
-                ),
-            }
-            encoded = json.dumps(
-                compact_snapshot,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if len(encoded) > _EXECUTION_RECOVERY_SNAPSHOT_MAX_CHARS:
-                raise ValueError(
-                    "compact execution recovery snapshot exceeds the safe continuation bound"
-                )
-            return compact_snapshot
-        compact_response = {
-            key: (str(response[key])[:8000] if key == "text" else response[key])
-            for key in ("role", "text", "message_id", "turn_id") if response is not None and key in response
-        } if response is not None else None
-        goal = task_goal_for_hop(state, int(hop["hop_id"]))
-        task_text_ref = f"{manifest_path}#task_text" if manifest_path else f"task:{state.get('task_id') or ''}#task_text"
-        snapshot = {
-            "schema_version": 1,
-            "source_of_truth": ["workspace_reports_checkpoints_git", "durable_request_ledger", "assistant_progress_advisory"],
-            "reason": sanitize_text(reason, max_chars=1000),
+        manifest_path = str(state.get("manifest_path") or "")
+        snapshot: dict[str, Any] = {"schema_version": 1}
+        if not compact_continuation:
+            snapshot["source_of_truth"] = [
+                "workspace_reports_checkpoints_git", "durable_request_ledger", "assistant_progress_advisory"
+            ]
+        snapshot.update({
+            "reason": sanitize_text(reason, max_chars=600 if compact_continuation else 1000),
             "task": {
                 "task_id": str(state.get("task_id") or ""),
                 "team": str(state.get("team") or ""),
-                "goal": sanitize_text(goal, max_chars=_RECOVERY_GOAL_MAX_CHARS),
-                "goal_truncated": len(goal) > _RECOVERY_GOAL_MAX_CHARS,
-                "task_text_ref": task_text_ref,
-                "context_policy": state.get("context_policy"),
-                "conversation_mode": str(state.get("conversation_mode") or "persistent"),
             },
             "execution": {
                 "role": role,
@@ -1868,9 +1842,6 @@ class CDPAWorker:
                 "turn": hop.get("turn"),
                 "request_id": request_id,
                 "endpoint_id": endpoint_id,
-                "hop_state": str(hop.get("state") or ""),
-                "handoff": str(hop.get("handoff") or "")[:4000],
-                "handoff_truncated": len(str(hop.get("handoff") or "")) > 4000,
             },
             "send_provenance": {
                 "classification": "accepted_or_ambiguous" if crossed else "pre_send",
@@ -1880,13 +1851,73 @@ class CDPAWorker:
                 "accepted_at": accepted_at,
                 "receipt": compact_receipt,
             },
-            "durable_paths": {"manifest": str(state.get("manifest_path") or ""), "ledger": ledger_path,
+        })
+        if compact_continuation:
+            report_ref = str(hop.get("report_path") or hop.get("expected_report_path") or "").strip()
+            if not report_ref:
+                for item in reversed(state.get("reports") or []):
+                    if isinstance(item, Mapping):
+                        report_ref = str(item.get("path") or "").strip()
+                        if report_ref:
+                            break
+            snapshot["execution"]["recovery_of_request_id"] = request_id
+            snapshot["durable_paths"] = {
+                "workspace": str(Path(repository).expanduser().resolve()) if repository else "",
+                "manifest": manifest_path.strip(),
+                "ledger": ledger_path,
+                "report": report_ref or None,
+            }
+            snapshot["instruction"] = (
+                "Read durable workspace/manifest/ledger/report state, continue only unfinished work, "
+                "and never replay the accepted original request or completed irreversible actions."
+            )
+            encoded = json.dumps(
+                snapshot,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if len(encoded) > _EXECUTION_RECOVERY_SNAPSHOT_MAX_CHARS:
+                raise ValueError(
+                    "compact execution recovery snapshot exceeds the safe continuation bound"
+                )
+            return snapshot
+        response = record.response if record is not None else None
+        compact_response = {
+            key: (str(response[key])[:8000] if key == "text" else response[key])
+            for key in ("role", "text", "message_id", "turn_id") if key in response
+        } if isinstance(response, Mapping) else None
+        goal = task_goal_for_hop(state, int(hop["hop_id"]))
+        task_text_source = manifest_path.strip() or f"task:{state.get('task_id') or ''}"
+        snapshot["task"].update({
+            "goal": sanitize_text(goal, max_chars=_RECOVERY_GOAL_MAX_CHARS),
+            "goal_truncated": len(goal) > _RECOVERY_GOAL_MAX_CHARS,
+            "task_text_ref": f"{task_text_source}#task_text",
+            "context_policy": state.get("context_policy"),
+            "conversation_mode": str(state.get("conversation_mode") or "persistent"),
+        })
+        handoff = str(hop.get("handoff") or "")
+        snapshot["execution"].update({
+            "hop_state": str(hop.get("state") or ""),
+            "handoff": handoff[:4000],
+            "handoff_truncated": len(handoff) > 4000,
+        })
+        snapshot.update({
+            "durable_paths": {"manifest": manifest_path, "ledger": ledger_path,
                               "logs": str(self.config.repository_root / ".runtime" / "live-events.jsonl")},
             "workspace": {
                 "repository": str(Path(repository).expanduser().resolve()) if repository else "",
                 **self._bounded_git_evidence(repository),
             },
-            "reports": reports,
+            "reports": [
+                {
+                    key: item.get(key)
+                    for key in ("path", "role", "turn", "sha256", "size", "created_at")
+                    if key in item
+                }
+                for item in (state.get("reports") or [])[-12:]
+                if isinstance(item, Mapping)
+            ],
             "current_report": self._recovery_current_report(state, hop),
             "checkpoints": self._recovery_checkpoints(state),
             "recent_logs": self._recovery_recent_logs(str(state["task_id"])),
@@ -1900,7 +1931,7 @@ class CDPAWorker:
                 "hop_response": str(hop.get("response") or "")[:8000] or None,
                 "errors": [str(item)[:1000] for item in (hop.get("errors") or [])[-5:]],
             },
-        }
+        })
         return self._bound_execution_recovery_snapshot(snapshot)
 
     def _recompact_stale_execution_recovery_handoff(
@@ -2414,8 +2445,15 @@ class CDPAWorker:
         state["block_reason"] = None
 
     def _block_provider_challenge(
-        self, state: dict[str, Any], error: ProviderChallengeError
+        self, state: dict[str, Any], error: ProviderChallengeError | FreshPageLoginRequiredError
     ) -> None:
+        if isinstance(error, FreshPageLoginRequiredError):
+            self._block(
+                state,
+                "Fresh ChatGPT page requires sign-in. Sign in on the assigned browser, then Resume.",
+                code="chatgpt_login_required",
+            )
+            return
         self._block(
             state,
             f"{error}. Restore normal ChatGPT access on the assigned browser, then Resume.",
@@ -2672,6 +2710,13 @@ class CDPAWorker:
     ) -> None:
         record = state["roles"][logical_role]
         acquired.client.model_effort_gate_required = bool(self.config.model_effort_gate_required)
+        acquired.client.model_catalog = self.config.model_catalog
+        acquired.client.target_model = str(
+            state.get("model_preference") or self.config.default_model
+        )
+        acquired.client.target_effort = str(
+            state.get("thinking_effort") or self.config.default_thinking_effort
+        )
         acquired.client.temporary_chat = state.get("conversation_mode") == "temporary"
         changed = (
             acquired.created
@@ -2695,6 +2740,7 @@ class CDPAWorker:
         if record.get("reset_requested"):
             record["reset_applied_generation"] = generation
             record["reset_requested"] = False
+            record.pop("reset_requested_generation", None)
         record.update(
             {
                 "status": "active",
@@ -2746,6 +2792,14 @@ class CDPAWorker:
         require_clean_ready = hop_state not in {"sent", "waiting"}
         return hop, expected_conversation, expected_page_id, require_clean_ready
 
+    @staticmethod
+    def _is_routed_handoff_hop(hop: Mapping[str, Any]) -> bool:
+        """Return True when a hop routes work directly from one role to another."""
+        return (
+            str(hop.get("kind") or "") == "handoff"
+            and bool(str(hop.get("source_role") or "").strip())
+        )
+
     async def _recover_active_role(
         self,
         state: dict[str, Any],
@@ -2754,7 +2808,7 @@ class CDPAWorker:
         *,
         foreground: bool = False,
     ) -> AcquiredRole:
-        _, expected_conversation, expected_page_id, require_clean_ready = (
+        hop, expected_conversation, expected_page_id, require_clean_ready = (
             self._active_recovery_context(state, role)
         )
         if expected_conversation is None:
@@ -2777,9 +2831,12 @@ class CDPAWorker:
                 "automatic role recovery did not restore the recorded page identity"
             )
         if require_clean_ready:
-            await acquired.client.wait_until_clean_ready(
-                timeout_ms=round(self.config.workspace_timeout_seconds * 1000)
-            )
+            timeout_ms = round(self.config.workspace_timeout_seconds * 1000)
+            clean_target = getattr(actions, "_clean_target_composer", None)
+            if self._is_routed_handoff_hop(hop) and callable(clean_target):
+                await clean_target(acquired.client, timeout_ms=timeout_ms)
+            else:
+                await acquired.client.wait_until_clean_ready(timeout_ms=timeout_ms)
         self._record_acquired(state, role, acquired)
         return acquired
 
@@ -2832,6 +2889,7 @@ class CDPAWorker:
                 self._empty_terminal_repair_parent(state, hop)
                 or self._temporary_repair_report_parent(state, hop)
             )
+            reopened_exact = False
             if page_owner and not await self._same_accepted_page(
                 state, role, page_owner, acquired
             ):
@@ -2857,8 +2915,16 @@ class CDPAWorker:
                                 force_new_generation=True,
                             ):
                                 return None
-                self._block_accepted_page_unavailable(state)
-                return None
+                    reopened = await self._reopen_accepted_persistent_page(
+                        state, role, hop, actions, admitted
+                    )
+                    if reopened == "deferred":
+                        return None
+                    if reopened is not None:
+                        acquired, reopened_exact = reopened, True
+                if not reopened_exact:
+                    self._block_accepted_page_unavailable(state)
+                    return None
             receipt_payload = hop.get("receipt")
             accepted_provisional = (
                 not temporary
@@ -3055,6 +3121,28 @@ class CDPAWorker:
             None,
         )
 
+    @staticmethod
+    def _stop_for_cleanup(
+        state: dict[str, Any], *, now: str, abandon_reason: str, stop_reason: str
+    ) -> None:
+        if state.get("active_hop_id") is not None:
+            try:
+                hop = _active_hop(state)
+            except RuntimeError:
+                hop = None
+            if hop is not None and str(hop.get("state") or "") not in {"routed", "abandoned"}:
+                hop["state"] = "abandoned"
+                hop["abandon_reason"] = abandon_reason
+                hop.setdefault("timestamps", {})["abandoned_at"] = now
+        state["status"] = "STOPPED"
+        state["terminal_state"] = "STOPPED"
+        state["kanban_column"] = "DONE_STOPPED"
+        state["stopped_at"] = state.get("stopped_at") or now
+        state["stop_reason"] = stop_reason
+        state["last_role_activity_at"] = now
+        state["active_role"] = None
+        state["active_hop_id"] = None
+
     def _start_cleanup(
         self,
         state: dict[str, Any],
@@ -3099,12 +3187,9 @@ class CDPAWorker:
                 "retry_count": 0,
                 "last_error": None,
                 "last_error_at": None,
-                "failure_fingerprint": None,
-                "same_failure_count": 0,
-                "next_retry_at": None,
-                "retry_suppressed": False,
             }
         )
+        self._reset_cleanup_retry_gate(cleanup)
         if working_control is not None:
             working_control["status"] = "cleanup_pending"
             working_control["result"] = {
@@ -3113,26 +3198,9 @@ class CDPAWorker:
             }
             working_control["applied_at"] = now
         if status_before not in TERMINAL:
-            if active_hop_id is not None:
-                try:
-                    hop = _active_hop(candidate)
-                except RuntimeError:
-                    hop = None
-                if hop is not None and str(hop.get("state") or "") not in {
-                    "routed",
-                    "abandoned",
-                }:
-                    hop["state"] = "abandoned"
-                    hop["abandon_reason"] = "team cleanup started"
-                    hop.setdefault("timestamps", {})["abandoned_at"] = now
-            candidate["status"] = "STOPPED"
-            candidate["terminal_state"] = "STOPPED"
-            candidate["kanban_column"] = "DONE_STOPPED"
-            candidate["stopped_at"] = candidate.get("stopped_at") or now
-            candidate["stop_reason"] = "team cleared"
-            candidate["last_role_activity_at"] = now
-            candidate["active_role"] = None
-            candidate["active_hop_id"] = None
+            self._stop_for_cleanup(
+                candidate, now=now, abandon_reason="team cleanup started", stop_reason="team cleared"
+            )
         candidate["active_action"] = "cleanup_stop_pending"
         candidate["pause_reason"] = None
         candidate["block_code"] = None
@@ -3222,7 +3290,9 @@ class CDPAWorker:
             }
             control["applied_at"] = now
 
-    def _finish_cleanup(self, state: dict[str, Any]) -> dict[str, Any]:
+    def _finish_cleanup(
+        self, state: dict[str, Any], *, preserve_roles: bool = False
+    ) -> dict[str, Any]:
         cleanup = state.setdefault("cleanup", {})
         now = utc_now()
         self._reset_cleanup_retry_gate(cleanup)
@@ -3242,9 +3312,10 @@ class CDPAWorker:
         state["block_code"] = None
         state["block_retryable"] = False
         state["block_reason"] = None
-        for record in state["roles"].values():
-            record["online"] = False
-            record["status"] = "cleared"
+        if not preserve_roles:
+            for record in state["roles"].values():
+                record["online"] = False
+                record["status"] = "cleared"
         control = self._cleanup_control(state, cleanup)
         result = {
             "closed_tabs": int(cleanup.get("closed_tabs") or 0),
@@ -3344,6 +3415,156 @@ class CDPAWorker:
                 return True
         return False
 
+    async def _temporary_writer_target_provably_closed(
+        self,
+        state: Mapping[str, Any],
+        selected_actions: CDPATabActions,
+        endpoint: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """Prove an ephemeral temporary tab is dead on its exact live Chromium process."""
+        if (
+            self._endpoint_pool is None
+            or state.get("conversation_mode") != "temporary"
+            or binding.get("temporary_chat") is not True
+        ):
+            return False
+        target_id = str(binding.get("page_target_identity") or "").strip()
+        cdp_url = str(binding.get("endpoint_cdp_url") or "").strip()
+        expected_physical = str(binding.get("physical_browser_id") or "").strip()
+        if not target_id or not cdp_url or not expected_physical:
+            return False
+        context = self._endpoint_pool.contexts.get(endpoint)
+        browser = getattr(context, "browser", None) if context is not None else None
+        if (
+            context is None
+            or browser is None
+            or not callable(getattr(browser, "is_connected", None))
+            or not browser.is_connected()
+        ):
+            return False
+        version = await self._endpoint_pool.version_probe(cdp_url)
+        if self._endpoint_pool._physical_identity(version, cdp_url) != expected_physical:
+            return False
+        session = await browser.new_browser_cdp_session()
+        try:
+            payload = await session.send("Target.getTargets")
+        finally:
+            try:
+                await asyncio.wait_for(session.detach(), timeout=0.5)
+            except Exception:
+                pass
+        infos = payload.get("targetInfos") if isinstance(payload, Mapping) else None
+        if not isinstance(infos, list):
+            return False
+        if any(
+            isinstance(info, Mapping) and str(info.get("targetId") or "") == target_id
+            for info in infos
+        ):
+            return False
+        if await selected_actions.preflight_team(state):
+            return False
+        doc_id = str(binding.get("temporary_document_id") or "").strip()
+        if doc_id:
+            for page in tuple(getattr(context, "pages", ()) or ()):
+                is_closed = getattr(page, "is_closed", None)
+                if callable(is_closed) and is_closed():
+                    continue
+                if not str(getattr(page, "url", "") or "").startswith("https://chatgpt.com"):
+                    continue
+                try:
+                    token = await asyncio.wait_for(
+                        page.evaluate("() => window.__cdpaTemporaryDocument || null"),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    return False
+                if token == doc_id:
+                    return False
+        return (
+            self._endpoint_pool.contexts.get(endpoint) is context
+            and browser.is_connected()
+        )
+
+    async def _restarted_browser_proves_old_writer_dead(
+        self,
+        state: Mapping[str, Any],
+        selected_actions: CDPATabActions,
+        endpoint: str,
+        live_physical: str,
+        cdp_url: str,
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """Confirm Chromium actually restarted into a new live process with zero owned tabs."""
+        if (
+            self._endpoint_pool is None
+            or not live_physical
+            or live_physical.startswith("unknown:")
+            or live_physical == binding.get("physical_browser_id")
+        ):
+            return False
+        context = self._endpoint_pool.contexts.get(endpoint)
+        browser = getattr(context, "browser", None) if context is not None else None
+        if (
+            context is None
+            or browser is None
+            or not callable(getattr(browser, "is_connected", None))
+            or not browser.is_connected()
+        ):
+            return False
+        version = await self._endpoint_pool.version_probe(cdp_url)
+        if self._endpoint_pool._physical_identity(version, cdp_url) != live_physical:
+            return False
+        return not await selected_actions.preflight_team(state)
+
+    @staticmethod
+    def _can_abandon_dead_provisional_binding(
+        writer: Any,
+        state: Mapping[str, Any],
+        binding: Mapping[str, Any],
+    ) -> bool:
+        """Prove a dead-browser provisional binding never crossed Send dispatch."""
+        if binding.get("canonical_conversation_id"):
+            return False
+        records = writer.list_binding_attempt_records(str(binding["binding_id"]))
+        if not records:
+            return False
+        hops = state.get("hops") or ()
+        for item in records:
+            attempt_state = str(item["attempt"].get("state") or "")
+            if attempt_state in {"accepted", "reconciled_accepted", "reconciled_absent"}:
+                continue
+            if attempt_state != "intent_recorded":
+                return False
+            matched_hop = next(
+                (
+                    hop for hop in hops
+                    if isinstance(hop, Mapping) and (
+                        hop.get("send_attempt_id") == item["command_id"]
+                        or f"browser-send:{hop.get('request_id') or ''}" == item["idempotency_key"]
+                    )
+                ),
+                None,
+            )
+            if matched_hop is None:
+                continue
+            if matched_hop.get("receipt") is not None:
+                return False
+            ledger_path = str(matched_hop.get("ledger_path") or "").strip()
+            request_id = str(matched_hop.get("request_id") or "").strip()
+            if ledger_path and request_id:
+                try:
+                    durable = RequestLedger(ledger_path).peek(request_id)
+                except Exception:
+                    return False
+                if durable is not None and (
+                    durable.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
+                    or int(durable.attempts or 0) != 0
+                    or durable.receipt is not None
+                ):
+                    return False
+        return True
+
     async def _continue_stop_writer_cleanup(
         self,
         state: dict[str, Any],
@@ -3369,21 +3590,7 @@ class CDPAWorker:
         stopped_response = False
         try:
             writer = ConversationWriterLease(self.runtime_db)
-            # RuntimeDB task ownership survives loss of active role/hop and task-save gaps.
-            bindings = [
-                binding for binding in writer.list_bindings(include_sealed=True)
-                if binding.get("task_id") == state.get("task_id")
-            ]
-            targets = [
-                (str(binding["role_key"]).upper(), binding)
-                for binding in bindings if binding.get("binding_status") != "sealed"
-            ]
-            # Partial Gate C coverage must not hide legacy role execution.
-            # All bindings, including sealed save-gap proof, remain authoritative.
-            covered_roles = {str(binding["role_key"]).upper() for binding in bindings}
-            for role in state.get("roles", {}):
-                if role not in covered_roles and self._stop_role_needs_owned_page(state, role):
-                    targets.append((role, None))
+            targets = list(self._stop_writer_targets(state, writer))
             if release_only and targets:
                 # Maintenance may finalize an already released owner only. A
                 # concurrent/uncovered binding must never trigger browser actions.
@@ -3400,14 +3607,44 @@ class CDPAWorker:
                             raise RoleOwnershipError(f"Stop cannot verify unavailable browser {endpoint}")
                         selected_actions = CDPATabActions(context, self.config)
                     exact_state = copy.deepcopy(state)
+                    cdp = ""
+                    physical = ""
                     if binding is not None:
                         record = exact_state["roles"][role]
                         record["page_id"] = binding["page_target_identity"]
                         cdp, physical = self._gate_c_endpoint_evidence(endpoint)
-                        if cdp != binding["endpoint_cdp_url"] or physical != binding["physical_browser_id"]:
+                        if cdp != binding["endpoint_cdp_url"]:
                             raise RoleOwnershipError("Stop endpoint identity changed")
                     acquired = await selected_actions.locate_owned(exact_state, role)
+                    if binding is not None and physical != binding["physical_browser_id"]:
+                        if (
+                            acquired is None
+                            and physical
+                            and await self._restarted_browser_proves_old_writer_dead(
+                                state, selected_actions, endpoint, physical, cdp, binding,
+                            )
+                        ):
+                            abandon_provisional = self._can_abandon_dead_provisional_binding(
+                                writer, state, binding,
+                            )
+                            writer.close_binding(
+                                str(binding["binding_id"]),
+                                abandon=abandon_provisional,
+                                abandon_intent_recorded_only=abandon_provisional,
+                            )
+                            released.append(str(binding["binding_id"]))
+                            continue
+                        raise RoleOwnershipError("Stop endpoint identity changed")
                     if acquired is None:
+                        if (
+                            binding is not None
+                            and await self._temporary_writer_target_provably_closed(
+                                state, selected_actions, endpoint, binding,
+                            )
+                        ):
+                            writer.close_binding(str(binding["binding_id"]))
+                            released.append(str(binding["binding_id"]))
+                            continue
                         raise RoleOwnershipError("Stop has no exact owned page evidence")
 
                     async def verify_page() -> Any:
@@ -3497,7 +3734,7 @@ class CDPAWorker:
                 }
             return current
 
-        saved = self.store.update(manifest_path, record_result)
+        saved = self.store.update(manifest_path, record_result, allow_stopped_cleanup=True)
         state.clear()
         state.update(saved)
         return not errors
@@ -3513,11 +3750,10 @@ class CDPAWorker:
     ) -> bool:
         def persist(
             mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
-        ) -> dict[str, Any]:
-            saved = self.store.update(manifest_path, mutator)
+        ) -> None:
+            saved = self.store.update(manifest_path, mutator, allow_stopped_cleanup=True)
             state.clear()
             state.update(saved)
-            return state
 
         cleanup = state.setdefault("cleanup", {})
         if cleanup.get("phase") == "writer_stop_pending":
@@ -3552,26 +3788,12 @@ class CDPAWorker:
                 current_cleanup["active_hop_id"] = (
                     current_cleanup.get("active_hop_id") or active_hop_id
                 )
-                if active_hop_id is not None:
-                    try:
-                        hop = _active_hop(current)
-                    except RuntimeError:
-                        hop = None
-                    if hop is not None and str(hop.get("state") or "") not in {
-                        "routed",
-                        "abandoned",
-                    }:
-                        hop["state"] = "abandoned"
-                        hop["abandon_reason"] = "team cleanup resumed"
-                        hop.setdefault("timestamps", {})["abandoned_at"] = now
-                current["status"] = "STOPPED"
-                current["terminal_state"] = "STOPPED"
-                current["kanban_column"] = "DONE_STOPPED"
-                current["stopped_at"] = current.get("stopped_at") or now
-                current["stop_reason"] = current.get("stop_reason") or "team cleared"
-                current["last_role_activity_at"] = now
-                current["active_role"] = None
-                current["active_hop_id"] = None
+                self._stop_for_cleanup(
+                    current,
+                    now=now,
+                    abandon_reason="team cleanup resumed",
+                    stop_reason=current.get("stop_reason") or "team cleared",
+                )
                 return current
 
             persist(normalize_stopped)
@@ -3618,43 +3840,32 @@ class CDPAWorker:
                     return current
 
                 persist(persist_closing)
+                close_error: TeamCloseError | None = None
                 try:
-                    closed = await actions.close_team(
-                        state,
-                        preflighted_pages=selected,
-                    )
+                    closed = await actions.close_team(state, preflighted_pages=selected)
                 except TeamCloseError as exc:
-                    def persist_partial_failure(
-                        current: dict[str, Any],
-                    ) -> dict[str, Any]:
-                        current_cleanup = current.setdefault("cleanup", {})
-                        current_cleanup["closed_tabs"] = int(
-                            current_cleanup.get("closed_tabs") or 0
-                        ) + int(exc.closed_tabs)
-                        if exc.closed_tabs > 0:
-                            current_cleanup["last_error"] = None
-                            current_cleanup["last_error_at"] = None
-                            self._reset_cleanup_retry_gate(current_cleanup)
-                        self._record_cleanup_failure(current, exc)
-                        return current
+                    closed = exc.closed_tabs
+                    close_error = exc
 
-                    persist(persist_partial_failure)
-                    return False
-
-                def persist_closed(current: dict[str, Any]) -> dict[str, Any]:
+                def persist_close_outcome(current: dict[str, Any]) -> dict[str, Any]:
                     current_cleanup = current.setdefault("cleanup", {})
                     current_cleanup["closed_tabs"] = int(
                         current_cleanup.get("closed_tabs") or 0
                     ) + int(closed)
-                    current_cleanup["phase"] = "verify_pending"
                     if closed > 0:
                         current_cleanup["last_error"] = None
                         current_cleanup["last_error_at"] = None
                         self._reset_cleanup_retry_gate(current_cleanup)
-                    current["active_action"] = "cleanup_verify_pending"
+                    if close_error is not None:
+                        self._record_cleanup_failure(current, close_error)
+                    else:
+                        current_cleanup["phase"] = "verify_pending"
+                        current["active_action"] = "cleanup_verify_pending"
                     return current
 
-                persist(persist_closed)
+                persist(persist_close_outcome)
+                if close_error is not None:
+                    return False
                 phase = "verify_pending"
             if phase == "verify_pending":
                 remaining = await self._cleanup_preflight(state, actions)
@@ -3673,15 +3884,10 @@ class CDPAWorker:
                     persist(persist_verification_failure)
                     return False
 
-                def persist_finished(current: dict[str, Any]) -> dict[str, Any]:
-                    self._finish_cleanup(current)
-                    return current
+                preserve_roles = self.store.is_replaced_manifest(manifest_path)
 
-                persist(persist_finished)
-                return True
-            if phase == "cleared":
                 def persist_finished(current: dict[str, Any]) -> dict[str, Any]:
-                    self._finish_cleanup(current)
+                    self._finish_cleanup(current, preserve_roles=preserve_roles)
                     return current
 
                 persist(persist_finished)
@@ -3826,6 +4032,7 @@ class CDPAWorker:
         *,
         control_id: int,
         action: str,
+        allow_stopped_cleanup: bool = False,
     ) -> dict[str, Any]:
         before_control = next(
             (
@@ -4047,7 +4254,12 @@ class CDPAWorker:
                     )
             return current
 
-        saved = self.store.update_for_control(manifest_path, action, merge)
+        saved = self.store.update_for_control(
+            manifest_path,
+            action,
+            merge,
+            allow_stopped_cleanup=allow_stopped_cleanup,
+        )
         self._record_controller_live_transition(before, saved)
         self._remember_manifest(manifest_path, saved)
         return saved
@@ -4379,6 +4591,180 @@ class CDPAWorker:
             # and must never replace the original diagnosis.
             return
 
+    def _restart_role_handoff(
+        self,
+        state: Mapping[str, Any],
+        hop: Mapping[str, Any] | None,
+        role: str,
+    ) -> str:
+        """Select the latest arriving handoff or report for Restart Role."""
+        if hop is not None and str(hop.get("target_role") or "").upper() == role:
+            restart_source = hop
+            hops_by_id = {
+                int(item.get("hop_id") or 0): item
+                for item in state.get("hops") or []
+                if isinstance(item, Mapping)
+            }
+            for _ in range(len(hops_by_id)):
+                if str(restart_source.get("kind") or "") not in {
+                    "route_repair",
+                    "report_repair",
+                }:
+                    break
+                parent = hops_by_id.get(int(restart_source.get("parent_hop_id") or 0))
+                if not isinstance(parent, Mapping):
+                    break
+                restart_source = parent
+            candidate = str(restart_source.get("handoff") or hop.get("handoff") or "").strip()
+            if candidate:
+                return candidate
+        for item in reversed(state.get("hops") or []):
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("target_role") or "").upper() != role:
+                continue
+            if str(item.get("kind") or "") in {"route_repair", "report_repair"}:
+                continue
+            candidate = str(item.get("handoff") or "").strip()
+            if candidate:
+                return candidate
+        for report in reversed(state.get("reports") or []):
+            if not isinstance(report, Mapping):
+                continue
+            report_path = str(report.get("path") or "").strip()
+            if report_path:
+                return report_path
+        if hop is not None:
+            candidate = str(hop.get("handoff") or "").strip()
+            if candidate:
+                return candidate
+        return effective_task_goal(state)
+
+    def _close_terminal_role_bindings(
+        self,
+        state: Mapping[str, Any],
+        role: str,
+        *,
+        abandon: bool = False,
+    ) -> None:
+        """Seal prior idle/terminal Gate C bindings on the same role before starting a fresh chat."""
+        from .cdpa_conversations import ConversationWriterLease
+
+        writer = ConversationWriterLease(self.runtime_db)
+        task_id = str(state.get("task_id") or "")
+        for binding in writer.list_bindings(include_sealed=False):
+            if (
+                binding.get("task_id") == task_id
+                and str(binding.get("role_key") or "").upper() == role
+            ):
+                writer.close_binding(str(binding["binding_id"]), abandon=abandon)
+
+    def _close_uncommitted_preboundary_bindings(
+        self,
+        state: Mapping[str, Any],
+        role: str,
+        hop: Mapping[str, Any],
+        *,
+        current_page_id: str | None,
+        allow_hop_binding: bool = False,
+    ) -> bool:
+        """Seal stale pre-Send provisional bindings superseded by another live page."""
+        from .cdpa_conversations import ConversationWriterLease
+
+        if self._gate_c_has_send_intent(hop) or (
+            not allow_hop_binding
+            and str(hop.get("conversation_binding_id") or "").strip()
+        ):
+            return False
+        role_record = state["roles"][role]
+        old_binding_id = str(role_record.get("conversation_binding_id") or "").strip()
+        writer = ConversationWriterLease(self.runtime_db)
+        task_id = str(state.get("task_id") or "")
+        closed_any = False
+        for binding in writer.list_bindings(include_sealed=False):
+            if (
+                binding.get("task_id") != task_id
+                or str(binding.get("role_key") or "").upper() != role
+                or binding.get("canonical_conversation_id")
+                or str(binding.get("page_target_identity") or "") == str(current_page_id or "")
+            ):
+                continue
+            if old_binding_id and str(binding.get("binding_id") or "") != old_binding_id:
+                continue
+            writer.close_binding(str(binding["binding_id"]))
+            closed_any = True
+        return closed_any
+
+    def _release_role_for_restart(
+        self,
+        state: dict[str, Any],
+        role: str,
+        hop: Mapping[str, Any] | None,
+    ) -> None:
+        """Retire any stale Gate C writer lease and pristine pre-Send ledger entry for Restart Role."""
+        from .cdpa_conversations import ConversationLeaseError
+
+        try:
+            self._close_terminal_role_bindings(state, role, abandon=True)
+        except ConversationLeaseError:
+            pass
+        role_record = state["roles"][role]
+        role_record.pop("conversation_binding_id", None)
+        if hop is None:
+            return
+        hop_state = str(hop.get("state") or "")
+        if hop_state not in {"pre_send", "sending"}:
+            return
+        request_id = str(hop.get("request_id") or "").strip()
+        ledger_path = str(hop.get("ledger_path") or "").strip()
+        if not request_id or not ledger_path:
+            return
+        try:
+            ledger = RequestLedger(ledger_path)
+            record = ledger.peek(request_id)
+            if (
+                record is not None
+                and record.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
+                and int(record.attempts or 0) == 0
+                and record.receipt is None
+            ):
+                ledger.update(
+                    request_id,
+                    status=RequestStatus.FAILED_FINAL,
+                    error="abandoned before Send by Restart role",
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clear_stopped_state_for_role_restart(state: dict[str, Any]) -> None:
+        state["status"] = "RUNNING"
+        state["terminal_state"] = None
+        state["stopped_at"] = None
+        state["stop_reason"] = None
+        state["pause_reason"] = None
+        state["block_code"] = None
+        state["block_retryable"] = False
+        state["block_reason"] = None
+        state["cleanup"] = {
+            "state": "ACTIVE",
+            "phase": None,
+            "eligible_at": None,
+            "clear_requested_at": None,
+            "cleared_at": None,
+            "verified_empty_at": None,
+            "closed_tabs": 0,
+            "target_tabs": 0,
+            "retry_count": 0,
+            "last_error": None,
+            "last_error_at": None,
+            "status_before": None,
+            "terminal_state_before": None,
+            "active_role": None,
+            "active_hop_id": None,
+            "control_id": None,
+        }
+
     def _sending_hop_durable_boundary_state(self, hop: Mapping[str, Any]) -> str:
         receipt = hop.get("receipt")
         if isinstance(receipt, Mapping) and receipt:
@@ -4586,7 +4972,6 @@ class CDPAWorker:
         action = str(control.get("action") or "")
         control_id = control.get("control_id")
         baseline = json.loads(json.dumps(state, ensure_ascii=False, default=str))
-        baseline_control_id = control.get("control_id")
         role = str(control.get("role") or state.get("active_role") or "PLAN").upper()
         guard_blocked = (
             str(baseline.get("status") or "").upper() == "BLOCKED"
@@ -4604,6 +4989,11 @@ class CDPAWorker:
         resume_completed = False
         result: Any = None
         command: WorkerCommand | None = None
+        allow_stopped_clear = (
+            action == "clear_team"
+            and str(baseline.get("status") or "").upper() == "STOPPED"
+            and str((baseline.get("cleanup") or {}).get("state") or "").upper() == "CLEARING"
+        )
         try:
             if existing_open_tab_only and (action != "open_tab" or is_independent_task(state)):
                 raise IneffectiveControlError("Existing-page diagnosis is restricted to workflow Open Tab.")
@@ -4975,18 +5365,31 @@ class CDPAWorker:
                             raise IneffectiveControlError(
                                 "Report route recovery requires explicit operator Resume."
                             )
-                        self._recover_verified_report_route(
-                            state, hop, allow_invalid_repair_result=_is_read_only_route_repair(hop),
-                        )
-                        result.update(
-                            outcome="continued",
-                            action="recover_report_route",
-                            reason_code=None,
-                            reason="Resumed from the verified report without replaying an accepted Send.",
-                            postcondition="report_route_recovered",
-                            after=command_snapshot(state, role=role),
-                        )
-                        resume_completed = True
+                        try:
+                            self._recover_verified_report_route(
+                                state, hop, allow_invalid_repair_result=_is_read_only_route_repair(hop),
+                            )
+                        except IneffectiveControlError as exc:
+                            if not (hop.get("report_result") or {}).get("late_route"):
+                                raise
+                            hop["report_result"].pop("late_route")
+                            hop.update(report_path=None, report_sha256=None, report_size=None)
+                            control["result"] = result
+                            self._require_resume_recovery(
+                                state, control, action="recover_report_route",
+                                reason_code="held_report_unverified", reason=sanitize_exception(exc),
+                                next_safe_action="Resume to recheck the exact report and, if needed, the saved conversation.",
+                            )
+                        else:
+                            result.update(
+                                outcome="continued",
+                                action="recover_report_route",
+                                reason_code=None,
+                                reason="Resumed from the verified report without replaying an accepted Send.",
+                                postcondition="report_route_recovered",
+                                after=command_snapshot(state, role=role),
+                            )
+                            resume_completed = True
             elif action == "safe_restore":
                 source_task_id = str(control.get("source_task_id") or "").strip()
                 source_event_key = str(control.get("source_event_key") or "").strip()
@@ -5100,36 +5503,41 @@ class CDPAWorker:
                     raise RuntimeError(
                         "Restart Role cannot bypass consecutive self-route guard; explicit operator Resume is required"
                     )
-                if state.get("status") in TERMINAL:
-                    raise RuntimeError("cannot restart a role for a terminal task")
-                blocked_restart = state.get("status") == "BLOCKED"
-                if (
-                    blocked_restart
-                    and (hop is None or str(hop.get("target_role") or "") != role)
-                ):
+                status = str(state.get("status") or "").upper()
+                if status == "DONE":
+                    raise RuntimeError("cannot restart a role for completed work")
+                cleanup_state = str((state.get("cleanup") or {}).get("state") or "").upper()
+                if status == "STOPPED" and cleanup_state == "CLEARING":
+                    raise RuntimeError("Cannot restart a role while team cleanup is still clearing.")
+                sending_crossed = hop_state == "sending" and (
+                    self._sending_hop_durable_boundary_state(hop or {}) != "preboundary"
+                    or self._gate_c_has_send_intent(hop or {})
+                )
+                needs_confirm = (
+                    status == "STOPPED"
+                    or hop_state in {"sent", "waiting"}
+                    or sending_crossed
+                )
+                if needs_confirm and not bool(control.get("confirmed")):
                     raise RuntimeError(
-                        "blocked role restart requires the active hop to belong to the selected role"
+                        "Restart role across an active Send or STOPPED state requires confirmation"
                     )
-                if hop_state in {"sent", "waiting"}:
-                    raise RuntimeError(
-                        "cannot restart a role across an in-flight send boundary"
+                blocked_restart = status == "BLOCKED"
+                is_solo = str(state.get("workflow_mode") or "team").strip().lower() == "solo"
+                abandon_for_restart = (
+                    not is_solo
+                    and (
+                        blocked_restart
+                        or status == "STOPPED"
+                        or hop is None
+                        or str(hop.get("target_role") or "").upper() != role
+                        or hop_state != "pre_send"
                     )
-                if hop_state == "sending":
-                    boundary_state = self._sending_hop_durable_boundary_state(hop or {})
-                    if boundary_state == "crossed":
-                        raise RuntimeError(
-                            "cannot restart a role across an in-flight send boundary"
-                        )
-                    if boundary_state == "ambiguous":
-                        raise RuntimeError(
-                            "cannot restart a role while durable Send-boundary evidence is ambiguous; use Resume"
-                        )
-                    raise RuntimeError(
-                        "cannot restart a role while a pre-acceptance durable request is pending; use Resume to continue the same request"
-                    )
+                )
+                restart_handoff = self._restart_role_handoff(state, hop, role)
                 old_page_id = state["roles"][role].get("page_id")
                 locator = getattr(actions, "locate_owned", None)
-                existing_role = await locator(state, role) if callable(locator) else True
+                existing_role = await locator(state, role) if callable(locator) else None
                 if existing_role is None and self._rate_limit_gate_active(state=state):
                     state["active_action"] = "rate_limit_cooldown"
                     result = {"deferred": True, "reason": "rate_limit_cooldown"}
@@ -5139,17 +5547,31 @@ class CDPAWorker:
                         or str(state["roles"][role].get("page_url") or "").strip()
                     )
                     restart_exact = getattr(actions, "restart_exact", None)
-                    if (
-                        str(state.get("workflow_mode") or "team").strip().lower() == "solo"
-                        and solo_exact_url
-                        and callable(restart_exact)
-                    ):
+                    if is_solo and solo_exact_url and callable(restart_exact):
                         acquired = await restart_exact(
                             state,
                             role,
                             url=solo_exact_url,
                         )
                     else:
+                        if abandon_for_restart:
+                            self._release_role_for_restart(state, role, hop)
+                            if (
+                                (needs_confirm or hop_state in {"sent", "waiting", "sending"})
+                                and existing_role is not None
+                                and hasattr(existing_role, "client")
+                            ):
+                                stop_fn = getattr(actions, "stop_if_active", None)
+                                if callable(stop_fn):
+                                    with suppress(Exception):
+                                        await stop_fn(existing_role)
+                                old_page = getattr(existing_role.client, "page", None)
+                                if old_page is not None and not getattr(old_page, "is_closed", lambda: True)():
+                                    with suppress(Exception):
+                                        await old_page.close()
+                            state["roles"][role]["page_id"] = None
+                            state["roles"][role]["page_url"] = None
+                            state["roles"][role].pop("temporary_document_id", None)
                         acquired = await actions.restart(
                             state,
                             role,
@@ -5157,44 +5579,75 @@ class CDPAWorker:
                                 str(hop.get("prompt") or "") if hop is not None else None
                             ) or None,
                         )
+                    if status == "STOPPED":
+                        self._clear_stopped_state_for_role_restart(state)
+                    elif status == "BLOCKED":
+                        state["status"] = "RUNNING"
+                        state["kanban_column"] = _column_for(role)
+                        state["active_action"] = "queued"
+                        state["block_code"] = None
+                        state["block_retryable"] = False
+                        state["block_reason"] = None
+                        state["pause_reason"] = None
+                    if not abandon_for_restart and bool(getattr(acquired, "new_chat", False)):
+                        self._close_terminal_role_bindings(
+                            state, role, abandon=bool(needs_confirm or blocked_restart)
+                        )
+                        state["roles"][role].pop("conversation_binding_id", None)
                     self._record_acquired(state, role, acquired)
+                    if state.get("conversation_mode") == "temporary":
+                        state["roles"][role]["temporary_document_id"] = (
+                            await self._temporary_document_token(acquired.client, create=True)
+                        )
                     state["roles"][role]["constructor_sent_generation"] = None
-                    if (
-                        not blocked_restart
-                        and hop is not None
-                        and str(hop.get("target_role") or "") == role
-                        and str(hop.get("state") or "") == "pre_send"
-                    ):
-                        self._mark_control_generation_start(state, role, hop, acquired)
-                    if blocked_restart:
-                        assert hop is not None
-                        old_hop_id = int(hop["hop_id"])
+                    if not abandon_for_restart:
+                        if status == "STOPPED" or state.get("active_hop_id") is None:
+                            abandon_reason = (
+                                str(control.get("reason") or "").strip()
+                                or "manual role restart"
+                            )
+                            new_hop = self._append_hop(
+                                state,
+                                source_role=role,
+                                target_role=role,
+                                handoff=restart_handoff,
+                                kind="role_restart",
+                            )
+                            new_hop["conversation_url"] = solo_exact_url or None
+                            self._mark_control_generation_start(state, role, new_hop, acquired)
+                            state["status"] = "RUNNING"
+                            state["kanban_column"] = _column_for(role)
+                            state["active_role"] = role
+                            state["active_action"] = "queued"
+                            result = {
+                                "old_hop_id": None,
+                                "new_hop_id": new_hop["hop_id"],
+                                "old_page_id": old_page_id,
+                                "page_id": acquired.page_id,
+                                "new_chat": bool(getattr(acquired, "new_chat", False)),
+                            }
+                        else:
+                            if (
+                                hop is not None
+                                and str(hop.get("target_role") or "") == role
+                                and str(hop.get("state") or "") == "pre_send"
+                            ):
+                                self._mark_control_generation_start(state, role, hop, acquired)
+                            result = {
+                                "page_id": acquired.page_id,
+                                "old_page_id": old_page_id,
+                                "new_chat": True,
+                            }
+                    else:
                         abandon_reason = (
                             str(control.get("reason") or "").strip()
                             or "manual role restart"
                         )
-                        hop["state"] = "abandoned"
-                        hop["abandon_reason"] = abandon_reason
-                        hop["timestamps"]["abandoned_at"] = utc_now()
-                        restart_source = hop
-                        hops_by_id = {
-                            int(item.get("hop_id") or 0): item
-                            for item in state.get("hops") or []
-                            if isinstance(item, Mapping)
-                        }
-                        for _ in range(len(hops_by_id)):
-                            if str(restart_source.get("kind") or "") not in {
-                                "route_repair",
-                                "report_repair",
-                            }:
-                                break
-                            parent = hops_by_id.get(int(restart_source.get("parent_hop_id") or 0))
-                            if not isinstance(parent, Mapping):
-                                break
-                            restart_source = parent
-                        restart_handoff = str(
-                            restart_source.get("handoff") or hop["handoff"]
-                        )
+                        old_hop_id = int(hop["hop_id"]) if hop is not None else None
+                        if hop is not None and str(hop.get("state") or "") not in {"routed", "abandoned"}:
+                            hop["state"] = "abandoned"
+                            hop["abandon_reason"] = abandon_reason
+                            hop.setdefault("timestamps", {})["abandoned_at"] = utc_now()
                         new_hop = self._append_hop(
                             state,
                             source_role=role,
@@ -5202,7 +5655,12 @@ class CDPAWorker:
                             handoff=restart_handoff,
                             kind="role_restart",
                         )
+                        new_hop["conversation_url"] = None
                         self._mark_control_generation_start(state, role, new_hop, acquired)
+                        state["status"] = "RUNNING"
+                        state["kanban_column"] = _column_for(role)
+                        state["active_role"] = role
+                        state["active_action"] = "queued"
                         state["block_code"] = None
                         state["block_retryable"] = False
                         state["block_reason"] = None
@@ -5223,12 +5681,6 @@ class CDPAWorker:
                             "new_hop_id": new_hop["hop_id"],
                             "old_page_id": old_page_id,
                             "page_id": acquired.page_id,
-                            "new_chat": True,
-                        }
-                    else:
-                        result = {
-                            "page_id": acquired.page_id,
-                            "old_page_id": old_page_id,
                             "new_chat": True,
                         }
             elif action == "new_chat":
@@ -5255,7 +5707,14 @@ class CDPAWorker:
                 else:
                     acquired = await actions.new_chat(state, role)
                     await self._dismiss_known_rate_limit_on_existing(acquired)
+                    if bool(getattr(acquired, "new_chat", False)):
+                        self._close_terminal_role_bindings(state, role, abandon=False)
+                        state["roles"][role].pop("conversation_binding_id", None)
                     self._record_acquired(state, role, acquired)
+                    if state.get("conversation_mode") == "temporary":
+                        state["roles"][role]["temporary_document_id"] = (
+                            await self._temporary_document_token(acquired.client, create=True)
+                        )
                     state["roles"][role]["constructor_sent_generation"] = None
                     if (
                         hop is not None
@@ -5668,7 +6127,11 @@ class CDPAWorker:
                         current_control["applied_at"] = utc_now()
                         return current
 
-                    saved = self.store.update(manifest_path, reset_for_explicit_retry)
+                    saved = self.store.update(
+                        manifest_path,
+                        reset_for_explicit_retry,
+                        allow_stopped_cleanup=allow_stopped_clear,
+                    )
                     state.clear()
                     state.update(saved)
                     await self._continue_cleanup(
@@ -5755,6 +6218,7 @@ class CDPAWorker:
                     control_id,
                     detail,
                     action=action,
+                    allow_stopped_cleanup=allow_stopped_clear,
                 )
                 state.clear()
                 state.update(saved)
@@ -5777,23 +6241,24 @@ class CDPAWorker:
                 if persisted_result is not None:
                     persisted_result.append(True)
             return True
-        if (
-            action == "resume"
-            and not resume_completed
-            and not is_independent_task(state)
-            and str(state.get("status") or "").upper() != "WAITING"
-        ):
-            control["status"] = "recovering"
-            control["command_state"] = "RUNNING"
-            control["result"] = result
-            control["applied_at"] = None
-        else:
-            if action == "resume" and resume_completed:
-                self._extend_async_wake_budget(state)
-            control["status"] = "applied"
-            control["command_state"] = "APPLIED"
-            control["result"] = result
-            control["applied_at"] = utc_now()
+        if control["status"] != "recovery_required":
+            if (
+                action == "resume"
+                and not resume_completed
+                and not is_independent_task(state)
+                and str(state.get("status") or "").upper() != "WAITING"
+            ):
+                control["status"] = "recovering"
+                control["command_state"] = "RUNNING"
+                control["result"] = result
+                control["applied_at"] = None
+            else:
+                if action == "resume" and resume_completed:
+                    self._extend_async_wake_budget(state)
+                control["status"] = "applied"
+                control["command_state"] = "APPLIED"
+                control["result"] = result
+                control["applied_at"] = utc_now()
         if manifest_path is not None and isinstance(control_id, int):
             saved = self._persist_control_result(
                 manifest_path,
@@ -5801,6 +6266,7 @@ class CDPAWorker:
                 state,
                 control_id=control_id,
                 action=action,
+                allow_stopped_cleanup=allow_stopped_clear,
             )
             state.clear()
             state.update(saved)
@@ -6123,6 +6589,8 @@ class CDPAWorker:
         state: dict[str, Any],
         role: str,
         actions: CDPATabActions,
+        *,
+        clean_for_send: bool = True,
     ) -> AcquiredRole | None:
         existing = await actions.locate_owned(state, role)
         if existing is not None:
@@ -6142,7 +6610,7 @@ class CDPAWorker:
             state["active_action"] = "rate_limit_cooldown"
             return None
         try:
-            acquired = await actions.acquire(state, role, clean_for_send=True)
+            acquired = await actions.acquire(state, role, clean_for_send=clean_for_send)
             await self._dismiss_known_rate_limit_on_existing(acquired)
             return acquired
         except RoleOwnershipError as exc:
@@ -6207,10 +6675,15 @@ class CDPAWorker:
                 remaining = _AUTOMATED_SEND_SPACING_SECONDS - (time.monotonic() - last)
                 if remaining > 0:
                     await asyncio.sleep(remaining)
+            should_record = True
             try:
                 return await operation()
+            except ModelVerificationError:
+                should_record = False
+                raise
             finally:
-                self._last_automated_send_at = time.monotonic()
+                if should_record:
+                    self._last_automated_send_at = time.monotonic()
 
     def _bootstrap_for_state(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
         snapshot = state.get("bootstrap")
@@ -6466,6 +6939,8 @@ class CDPAWorker:
         state: dict[str, Any],
         role: str,
         actions: CDPATabActions,
+        *,
+        clean_for_send: bool = True,
     ) -> AcquiredRole | None:
         """Acquire one workflow role without bootstrap branching.
 
@@ -6480,7 +6955,12 @@ class CDPAWorker:
             or int(role_record.get("conversation_generation") or 0) > 0
         )
         if has_durable_context:
-            return await self._acquire_existing_role(state, role, actions)
+            return await self._acquire_existing_role(
+                state,
+                role,
+                actions,
+                clean_for_send=clean_for_send,
+            )
 
         owned = await actions.locate_owned(state, role)
         if owned is not None:
@@ -6947,7 +7427,12 @@ class CDPAWorker:
             independent["new_chat_deferred_task_id"] = None
         else:
             try:
-                acquired = await self._acquire_workflow_role(state, role, actions)
+                acquired = await self._acquire_workflow_role(
+                    state,
+                    role,
+                    actions,
+                    clean_for_send=not (solo_resume or repair_kind),
+                )
             except Exception as exc:
                 if (
                     not isinstance(exc, (TimeoutError, PlaywrightTimeoutError))
@@ -7253,7 +7738,7 @@ class CDPAWorker:
                 # Legacy persisted fresh fallbacks may still contain executable context.
                 # Keep donor/endpoint audit evidence, never re-inject abandoned instructions.
                 recovery_metadata.pop("prewarm_context", None)
-        if route_contract is not None:
+        if route_contract is not None and hop.get("kind") != "report_repair":
             contract_context = "ROUTE_CONTRACT\n" + "\n".join(
                 route_contract.prompt_route_lines()
             )
@@ -7297,6 +7782,7 @@ class CDPAWorker:
                 allowed_routes=allowed_routes,
                 report_verified=bool(report_excerpt),
                 report_result_key=report_result_key,
+                workspace=str(state["repository"]),
             )
             if report_excerpt:
                 prompt = (
@@ -7315,10 +7801,7 @@ class CDPAWorker:
                     "selecting exactly one allowed route. Otherwise reply exactly REPORT_UNAVAILABLE."
                 )
             else:
-                prompt = (
-                    self.prompts.filesystem_scope(str(state["repository"]), expected)
-                    + "\n\n" + repair_prompt
-                )
+                prompt = repair_prompt
             included = False
         elif hop.get("kind") == "report_repair":
             locked_route = str(hop.get("locked_route") or "").strip().upper()
@@ -7328,12 +7811,6 @@ class CDPAWorker:
                     "report repair handoff no longer matches the expected role report"
                 )
             repair_sections = [
-                self.prompts.filesystem_scope(str(state["repository"]), expected),
-                self.prompts.tool_authority(),
-            ]
-            if bounded_context:
-                repair_sections.append(bounded_context)
-            repair_sections.append(
                 self.prompts.report_repair(
                     task_id=str(state["task_id"]),
                     team=str(state["team"]),
@@ -7343,8 +7820,11 @@ class CDPAWorker:
                     handoff=locked_handoff,
                     validation_error=str(hop["validation_error"]),
                     report_result_key=report_result_key,
+                    workspace=str(state["repository"]),
                 )
-            )
+            ]
+            if bounded_context:
+                repair_sections.append(bounded_context)
             prompt = "\n\n".join(repair_sections)
             included = False
         else:
@@ -7454,14 +7934,17 @@ class CDPAWorker:
         state["kanban_column"] = _column_for(role)
         state["active_action"] = "send"
 
-    def _reconcile_pristine_sent_projection(self, state: dict[str, Any], hop: dict[str, Any]) -> bool:
-        if hop.get("state") != "sent":
-            return False
+    def _has_pristine_preboundary_ledger_record(self, state: Mapping[str, Any], hop: Mapping[str, Any]) -> bool:
         try:
             record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
         except Exception:
             return False
-        if not self._is_pristine_preboundary_sending_record(state, hop, record):
+        return self._is_pristine_preboundary_sending_record(state, hop, record)
+
+    def _reconcile_pristine_sent_projection(self, state: dict[str, Any], hop: dict[str, Any]) -> bool:
+        if hop.get("state") != "sent":
+            return False
+        if not self._has_pristine_preboundary_ledger_record(state, hop):
             return False
         hop["state"] = "sending"
         hop["pristine_sent_projection_reconciled_at"] = utc_now()
@@ -7474,11 +7957,7 @@ class CDPAWorker:
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         if not isinstance(exc, (TimeoutError, PlaywrightTimeoutError)) or is_cdp_disconnect(exc):
             return False
-        try:
-            record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
-        except Exception:
-            return False
-        if not self._is_pristine_preboundary_sending_record(state, hop, record):
+        if not self._has_pristine_preboundary_ledger_record(state, hop):
             return False
         recovery = hop.setdefault("preboundary_recovery", {
             "attempts": 0, "failures": 0, "request_id": hop["request_id"],
@@ -7628,17 +8107,17 @@ class CDPAWorker:
 
     def _gate_c_send_slot(
         self, hop: Mapping[str, Any]
-    ) -> tuple[str, dict[str, Any] | None]:
+    ) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
         base_key = key = f"browser-send:{hop['request_id']}"
-        previous = None
+        predecessors = []
         while (command := self.runtime_db.get_command_by_idempotency_key(key)) is not None:
             attempt = command["payload"].get("send_attempt")
             if not isinstance(attempt, Mapping) or attempt.get("state") != "reconciled_absent":
-                return key, command
+                return key, command, predecessors
             # Keep reconciled attempts immutable; a replacement writer needs its own intent.
-            previous = command
+            predecessors.append(command)
             key = f"{base_key}:after:{command['command_id']}"
-        return key, previous
+        return key, predecessors[-1] if predecessors else None, predecessors
 
     def _gate_c_has_send_intent(self, hop: Mapping[str, Any]) -> bool:
         if hop.get("send_attempt_id") is not None:
@@ -7648,12 +8127,39 @@ class CDPAWorker:
             f"browser-send:{hop['request_id']}"
         ) is not None
 
+    @staticmethod
+    def _gate_c_record_browser_intent(
+        writer: Any,
+        lease: Mapping[str, Any],
+        *,
+        hop: dict[str, Any],
+        send_key: str,
+        before_send: Any,
+    ) -> dict[str, Any]:
+        user_messages = [
+            message for message in before_send.messages if str(message.role) == "user"
+        ]
+        baseline_last_user_message_id = (
+            user_messages[-1].message_id if user_messages else None
+        )
+        attempt, _ = writer.record_send_intent(
+            lease,
+            idempotency_key=send_key,
+            text=str(hop.get("prompt") or ""),
+            baseline_last_user_message_id=baseline_last_user_message_id,
+            baseline_user_turn_count=len(user_messages),
+        )
+        hop["send_attempt_id"] = attempt["attempt_id"]
+        return attempt
+
     async def _gate_c_prepare_browser_send(
         self,
         state: dict[str, Any],
         hop: dict[str, Any],
         role: str,
         acquired: AcquiredRole,
+        *,
+        record_intent: bool = True,
     ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
         from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
 
@@ -7674,7 +8180,7 @@ class CDPAWorker:
                 "CONVERSATION_BINDING_INVALID",
                 "Temporary Chat has no verified document-scoped identity",
             )
-        send_key, command = self._gate_c_send_slot(hop)
+        send_key, command, _ = self._gate_c_send_slot(hop)
         verified_new_chat = bool(acquired.new_chat)
         if not verified_new_chat and hop.get("generation_started_here") is True:
             hop_generation = hop.get("conversation_generation")
@@ -7697,6 +8203,17 @@ class CDPAWorker:
                 binding_id += "-" + _sha(str(acquired.page_id))[:24]
             elif not current_intent and temporary_chat and send_key != f"browser-send:{hop['request_id']}":
                 binding_id += "-" + _sha(str(temporary_document_id))[:24]
+            elif not current_intent and verified_new_chat:
+                try:
+                    existing_binding = writer.get_binding(binding_id)
+                except ConversationLeaseError:
+                    existing_binding = None
+                if (
+                    isinstance(existing_binding, Mapping)
+                    and existing_binding.get("binding_status") == "sealed"
+                ):
+                    suffix = str(temporary_document_id if temporary_chat else acquired.page_id)
+                    binding_id += "-" + _sha(suffix)[:24]
         observed = {
             "endpoint_id": endpoint_id,
             "endpoint_cdp_url": cdp_url,
@@ -7729,26 +8246,21 @@ class CDPAWorker:
             writer.validate_binding(binding_id, observed)
 
         lease = writer.acquire(binding_id)
+        hop["conversation_binding_id"] = binding_id
+        hop["writer_lease_epoch"] = int(lease["lease_epoch"])
+        role_record["conversation_binding_id"] = binding_id
+        if not record_intent:
+            return writer, lease, {"idempotency_key": send_key}
         # Read the baseline through the same ownership-checked path used by Send.
         # A generic snapshot is not required by every supported role adapter.
         snapshot = await acquired.client.assert_ownership()
-        user_messages = [
-            message for message in snapshot.messages if str(message.role) == "user"
-        ]
-        baseline_last_user_message_id = (
-            user_messages[-1].message_id if user_messages else None
-        )
-        attempt, _ = writer.record_send_intent(
+        attempt = self._gate_c_record_browser_intent(
+            writer,
             lease,
-            idempotency_key=send_key,
-            text=str(hop.get("prompt") or ""),
-            baseline_last_user_message_id=baseline_last_user_message_id,
-            baseline_user_turn_count=len(user_messages),
+            hop=hop,
+            send_key=send_key,
+            before_send=snapshot,
         )
-        hop["conversation_binding_id"] = binding_id
-        hop["writer_lease_epoch"] = int(lease["lease_epoch"])
-        hop["send_attempt_id"] = attempt["attempt_id"]
-        role_record["conversation_binding_id"] = binding_id
         return writer, lease, attempt
 
     def _gate_c_mark_send_unconfirmed(self, hop: Mapping[str, Any]) -> None:
@@ -7776,47 +8288,260 @@ class CDPAWorker:
         self,
         state: dict[str, Any],
         hop: dict[str, Any],
-        role: str,
-        conversation_url: str,
-    ) -> None:
-        attempt_id = str(hop.get("send_attempt_id") or "").strip()
-        binding_id = str(hop.get("conversation_binding_id") or "").strip()
-        if not attempt_id or not binding_id:
-            return
+        ledger: RequestLedger,
+        *,
+        resume_receipt: SendReceipt | None = None,
+    ) -> DurableRequestRecord:
         from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
 
-        writer = ConversationWriterLease(self.runtime_db)
-        command = self.runtime_db.get_command(attempt_id)
-        payload = (command or {}).get("payload") if isinstance(command, Mapping) else None
-        attempt = payload.get("send_attempt") if isinstance(payload, Mapping) else None
-        current = str((attempt or {}).get("state") or "")
-        if current in {"intent_recorded", "submitted", "unconfirmed"}:
-            writer.transition_attempt(attempt_id, "accepted")
-        binding = writer.get_binding(binding_id)
-        if binding.get("temporary_chat") is True:
-            expected_document_id = str(
-                state["roles"][role].get("temporary_document_id") or ""
-            ).strip()
-            if (
-                not expected_document_id
-                or expected_document_id != str(binding.get("temporary_document_id") or "")
-            ):
-                raise ConversationLeaseError(
-                    "CONVERSATION_IDENTITY_MISMATCH",
-                    "Temporary Chat document identity changed at the accepted Send boundary",
-                )
-            # Temporary Chat has no canonical conversation ID. Keep its
-            # document-scoped writer identity; never call canonical rekey().
-        elif not binding.get("canonical_conversation_id"):
-            # ChatGPT can accept the first prompt before assigning a saved URL.
-            same_verified_new_chat = (
-                binding.get("verified_new_chat") is True
-                and conversation_url == binding.get("conversation_url")
+        request_id = str(hop["request_id"])
+        record = ledger.peek(request_id)
+        if record is None or record.request_id != request_id or (
+            record.status is not RequestStatus.SENT
+            and (record.status is not RequestStatus.SENDING or resume_receipt is None)
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Exact durable Send record is missing")
+        payload = record.receipt
+        if payload is None and resume_receipt is not None:
+            payload = resume_receipt.to_dict()
+        try:
+            receipt = SendReceipt.from_dict(payload) if payload is not None else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Durable Send receipt is malformed") from exc
+        if (
+            receipt is None
+            or (record.status is RequestStatus.SENT and (record.receipt is None or record.accepted_at is None))
+            or receipt.binding != record.binding or receipt.baseline != record.baseline
+            or receipt.prompt != record.rendered_prompt
+            or receipt.attempts != max(1, record.attempts)
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Receipt does not prove the exact Send")
+
+        writer = None
+        attempt_and_binding = None
+        if (
+            not is_independent_task(state)
+            and str(state.get("workflow_mode") or "team").strip().lower() == "team"
+        ):
+            if self.runtime_db.path.is_file():
+                writer = ConversationWriterLease(self.runtime_db)
+                attempt_and_binding = self._gate_c_acceptance_attempt(writer, state, hop, record, receipt)
+            elif hop.get("send_attempt_id"):
+                raise ConversationLeaseError("SEND_ATTEMPT_NOT_FOUND", "Exact Send attempt store is missing")
+        if record.status is RequestStatus.SENDING:
+            # Validate the writer first. Once SENT is durable, a failed runtime
+            # settlement leaves the receipt available for the next Resume.
+            written = ledger.update(
+                request_id, status=RequestStatus.SENT,
+                accepted_at=record.accepted_at or time.time(),
+                attempts=max(1, record.attempts), receipt=payload, error=None,
             )
-            if not same_verified_new_chat and not _provisional_conversation_url(conversation_url):
+            record = ledger.peek(request_id)
+            if record != written:
+                raise ConversationLeaseError(
+                    "SEND_ATTEMPT_INVALID", "Exact Send receipt was not durable after acceptance",
+                )
+        if writer is None or attempt_and_binding is None:
+            return record
+
+        attempt, binding = attempt_and_binding
+        attempt_id = attempt["attempt_id"]
+        binding_id = binding["binding_id"]
+        already_settled = attempt["state"] in {"accepted", "reconciled_accepted"}
+        if not already_settled:
+            writer.transition_attempt(
+                attempt_id, "reconciled_accepted" if resume_receipt is not None else "accepted",
+                expected_writer_attempt=attempt,
+            )
+        if not binding["temporary_chat"] and not binding.get("canonical_conversation_id"):
+            # ChatGPT can accept the first prompt before assigning a saved URL.
+            conversation_url = ""
+            if receipt.conversation_id:
+                conversation_url = f"https://chatgpt.com/c/{receipt.conversation_id}"
+            elif resume_receipt is None:
+                conversation_url = str(hop.get("conversation_url") or "")
+            if conversation_url and not _provisional_conversation_url(conversation_url) and (
+                conversation_url != binding.get("conversation_url") or not binding.get("verified_new_chat")
+            ):
+                if already_settled:
+                    writer.get_binding(binding_id, send_attempt=attempt)
                 binding = writer.rekey(binding_id, conversation_url)
-        state["roles"][role]["conversation_binding_id"] = binding_id
-        hop["writer_identity_key"] = binding.get("writer_identity_key")
+        state["roles"][hop["target_role"]]["conversation_binding_id"] = binding_id
+        hop.update(
+            send_attempt_id=attempt_id, conversation_binding_id=binding_id,
+            writer_identity_key=binding.get("writer_identity_key"),
+            writer_lease_epoch=attempt["lease_epoch"],
+        )
+        return record
+
+    def _gate_c_acceptance_attempt(
+        self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        record: DurableRequestRecord, receipt: SendReceipt,
+    ) -> tuple[Mapping[str, Any], dict[str, Any]] | None:
+        from .cdpa_conversations import ConversationLeaseError
+
+        hop_attempt_id = hop.get("send_attempt_id")
+        slot, command, _ = self._gate_c_send_slot(hop)
+        if command is None and not hop_attempt_id:
+            return None
+        if command is not None and self.runtime_db.get_command_by_idempotency_key(
+            f"browser-send:{record.request_id}:after:{command['command_id']}"
+        ) is not None:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Send acceptance has competing writer attempts")
+        return self._gate_c_exact_request_attempt(
+            writer, state, hop, record, slot, command,
+            allowed_states={"intent_recorded", "submitted", "unconfirmed", "accepted", "reconciled_accepted"},
+            receipt=receipt,
+        )
+
+    def _gate_c_exact_request_attempt(
+        self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        record: DurableRequestRecord, slot: str, command: Mapping[str, Any] | None,
+        *, allowed_states: set[str], receipt: SendReceipt | None = None,
+        restore_successor: bool = False,
+    ) -> tuple[Mapping[str, Any], dict[str, Any]]:
+        from .cdpa_conversations import ConversationLeaseError
+
+        attempt = (command or {}).get("payload", {}).get("send_attempt")
+        prompt = str(hop.get("prompt") or "")
+        role = str(hop["target_role"])
+        role_record = state["roles"][role]
+        if (
+            command is None or command["idempotency_key"] != slot
+            or command["kind"] != "browser_send" or command["task_id"] != state["task_id"]
+            or not isinstance(attempt, Mapping) or attempt.get("attempt_id") != command["command_id"]
+            or attempt.get("state") not in allowed_states
+            or not prompt or attempt.get("text_hash") != _sha(prompt)
+            or hop.get("prompt_sha256") != attempt["text_hash"]
+            or normalize_prompt(prompt) != record.prompt or record.rendered_prompt != record.prompt
+            or record.source_context != {
+                "task_id": state["task_id"], "team": state.get("team"),
+                "hop_id": hop.get("hop_id"), "manifest": state.get("manifest_path"),
+            }
+            or record.request_id != hop["request_id"]
+            or record.binding is None or record.role != record.binding.role
+            or not restore_successor and (
+                hop.get("send_attempt_id") not in {None, command["command_id"]}
+                or hop.get("writer_lease_epoch") not in {None, attempt.get("lease_epoch")}
+            )
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The request has no exact matching writer attempt")
+        binding_id = str(attempt.get("owner_binding_id") or "")
+        terminal = attempt["state"] in {"accepted", "reconciled_accepted"}
+        if terminal and record.status is not RequestStatus.SENT:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Accepted attempt has no durable SENT record")
+        # Fence the writer before writing SENT or reconstructing its manifest projection.
+        binding = writer.get_binding(
+            binding_id, send_attempt=attempt if not terminal and (receipt or restore_successor) else None,
+        )
+        if (
+            binding.get("task_id") != state["task_id"] or binding.get("role_key") != role
+            or binding.get("page_target_identity") != record.binding.page_id
+            or (receipt and receipt.conversation_id and binding.get("canonical_conversation_id")
+                not in {None, receipt.conversation_id})
+            or binding.get("temporary_chat") is not (state.get("conversation_mode") == "temporary")
+            or not restore_successor and (
+                hop.get("conversation_binding_id") not in {None, binding_id}
+                or role_record.get("conversation_binding_id") not in {None, binding_id}
+                or binding["temporary_chat"] and (
+                    not role_record.get("temporary_document_id")
+                    or role_record["temporary_document_id"] != binding.get("temporary_document_id")
+                )
+            )
+        ):
+            raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "The request does not match the exact writer binding")
+        return attempt, binding
+
+    @staticmethod
+    def _completed_role_turns_in_generation(
+        state: Mapping[str, Any],
+        role: str,
+        generation: int,
+    ) -> int:
+        logical_role = str(role or "").upper()
+        count = 0
+        counted_requests: set[str] = set()
+        for item in state.get("hops") or ():
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("target_role") or "").upper() != logical_role:
+                continue
+            if int(item.get("conversation_generation") or 0) != generation:
+                continue
+            if str(item.get("state") or "") != "routed":
+                continue
+            if str(item.get("kind") or "") in {
+                "execution_recovery", "route_repair", "report_repair", "role_restart"
+            } or item.get("recovery_of_request_id"):
+                continue
+            receipt = item.get("receipt")
+            if not isinstance(receipt, Mapping) or not receipt:
+                continue
+            response_record = item.get("response_record")
+            has_terminal_response = bool(str(item.get("response") or "").strip()) or (
+                isinstance(response_record, Mapping)
+                and str(response_record.get("role") or "") == "assistant"
+                and (
+                    bool(str(response_record.get("text") or "").strip())
+                    or int(response_record.get("image_count") or 0) > 0
+                )
+            )
+            if not has_terminal_response:
+                continue
+            request_id = str(item.get("request_id") or receipt.get("request_id") or "").strip()
+            logical_turn = request_id or f"hop:{item.get('hop_id')}"
+            if logical_turn in counted_requests:
+                continue
+            counted_requests.add(logical_turn)
+            count += 1
+        return count
+
+    @staticmethod
+    def _has_unresolved_role_execution(
+        state: Mapping[str, Any], role: str, generation: int
+    ) -> bool:
+        logical_role = str(role or "").upper()
+        for item in state.get("hops") or ():
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("target_role") or "").upper() != logical_role:
+                continue
+            if int(item.get("conversation_generation") or 0) != generation:
+                continue
+            hop_state = str(item.get("state") or "")
+            if hop_state not in {"sending", "sent", "waiting"}:
+                continue
+            receipt = item.get("receipt")
+            accepted_or_ambiguous = isinstance(receipt, Mapping) and bool(receipt)
+            recovery_active = str(item.get("kind") or "") == "execution_recovery"
+            if accepted_or_ambiguous or recovery_active or hop_state in {"sending", "sent"}:
+                return True
+        return False
+
+    def _maybe_request_turn_reset(
+        self,
+        state: Mapping[str, Any],
+        hop: Mapping[str, Any],
+        role: str,
+    ) -> None:
+        if str(hop.get("kind") or "") in {
+            "execution_recovery", "route_repair", "report_repair", "role_restart"
+        } or hop.get("recovery_of_request_id"):
+            return
+        role_record = state["roles"][role]
+        generation = int(role_record.get("conversation_generation") or 0)
+        threshold = int(getattr(self.config, "reset_after_completed_turns", 7))
+        if not 6 <= threshold <= 8:
+            threshold = 7
+        if role_record.get("reset_requested"):
+            return
+        if self._has_unresolved_role_execution(state, role, generation):
+            return
+        completed = self._completed_role_turns_in_generation(state, role, generation)
+        if completed < threshold:
+            return
+        role_record["reset_requested"] = True
+        role_record["reset_requested_generation"] = generation
 
     def _gate_c_finish_role_turn(
         self,
@@ -7825,19 +8550,19 @@ class CDPAWorker:
         role: str,
     ) -> None:
         binding_id = str(hop.get("conversation_binding_id") or "").strip()
-        if not binding_id:
-            return
-        from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
+        if binding_id:
+            from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
 
-        try:
-            ConversationWriterLease(self.runtime_db).finish_turn(
-                binding_id,
-                assistant_terminal=True,
-                turn_committed=True,
-            )
-        except ConversationLeaseError as exc:
-            if exc.code != "CONVERSATION_BINDING_NOT_FOUND":
-                raise
+            try:
+                ConversationWriterLease(self.runtime_db).finish_turn(
+                    binding_id,
+                    assistant_terminal=True,
+                    turn_committed=True,
+                )
+            except ConversationLeaseError as exc:
+                if exc.code != "CONVERSATION_BINDING_NOT_FOUND":
+                    raise
+        self._maybe_request_turn_reset(state, hop, role)
 
     async def _sending(
         self,
@@ -7855,6 +8580,13 @@ class CDPAWorker:
         )
         if self._use_parent_report_for_repair(state, hop):
             return
+        retry_at = parse_time((hop.get("wait") or {}).get("pre_send_retry_at"))
+        if retry_at is not None:
+            if datetime.now(timezone.utc) < retry_at:
+                state["status"] = "RUNNING"
+                state["active_action"] = "queued"
+                return
+            hop.setdefault("wait", {}).pop("pre_send_retry_at", None)
         if await self._advance_preboundary_recovery(state, hop, actions, record):
             return
         if record is not None and record.status in {
@@ -7931,16 +8663,19 @@ class CDPAWorker:
             for item in state.get("hops") or []
         )
         self._arm_passive_request_observer(state, hop, acquired.client)
+        from .cdpa_conversations import ConversationLeaseError
+
+        gate_c_prepare_send_intent: Callable[[Any], None] | None = None
         gate_c_after_send_click: Callable[[], None] | None = None
         if (
             not is_independent_task(state)
             and str(state.get("workflow_mode") or "team").strip().lower() == "team"
         ):
-            from .cdpa_conversations import ConversationLeaseError
-
             try:
-                gate_c_writer, _, gate_c_attempt = await self._gate_c_prepare_browser_send(
-                    state, hop, role, acquired
+                gate_c_writer, gate_c_lease, gate_c_intent_slot = (
+                    await self._gate_c_prepare_browser_send(
+                        state, hop, role, acquired, record_intent=False
+                    )
                 )
             except ConversationLeaseError as exc:
                 self._block(
@@ -7951,9 +8686,24 @@ class CDPAWorker:
                 )
                 return
 
+            gate_c_attempt_holder: dict[str, dict[str, Any]] = {}
+            gate_c_send_key = str(gate_c_intent_slot.get("idempotency_key") or "")
+
+            def gate_c_prepare_send_intent(before_send: Any) -> None:
+                gate_c_attempt_holder["attempt"] = self._gate_c_record_browser_intent(
+                    gate_c_writer,
+                    gate_c_lease,
+                    hop=hop,
+                    send_key=gate_c_send_key,
+                    before_send=before_send,
+                )
+
             def gate_c_after_send_click() -> None:
+                attempt = gate_c_attempt_holder.get("attempt")
+                if attempt is None:
+                    return
                 gate_c_writer.transition_attempt(
-                    str(gate_c_attempt["attempt_id"]), "submitted"
+                    str(attempt["attempt_id"]), "submitted"
                 )
         block = DurableSendBlock(
             str(hop["prompt"]),
@@ -7976,7 +8726,8 @@ class CDPAWorker:
             # create an ambiguous second send. Reload is never safe for CDPA normal workflow.
             max_attempts=1,
             recovery_reload=False,
-            preserve_manual_input=True,
+            preserve_manual_input=not self._is_routed_handoff_hop(hop),
+            prepare_send_intent=gate_c_prepare_send_intent,
             after_send_click=gate_c_after_send_click,
         )
         try:
@@ -8037,6 +8788,14 @@ class CDPAWorker:
                             code="send_acceptance_ambiguous", retryable=False)
                 return
             raise
+        except ConversationLeaseError as exc:
+            self._block(
+                state,
+                str(exc),
+                code=exc.code,
+                retryable=exc.retryable,
+            )
+            return
         except UploadIdentityChangedError:
             attachment = next(
                 (
@@ -8089,16 +8848,9 @@ class CDPAWorker:
         if isinstance(hop.get("preboundary_recovery"), dict):
             hop["preboundary_recovery"]["phase"] = "complete"
         self._canonicalize_receipt_conversation_url(state, hop)
-        if str(hop.get("send_attempt_id") or "").strip():
-            from .cdpa_conversations import ConversationLeaseError
-
+        if gate_c_prepare_send_intent is not None and self._gate_c_has_send_intent(hop):
             try:
-                self._gate_c_mark_send_accepted(
-                    state,
-                    hop,
-                    role,
-                    str(hop.get("conversation_url") or ""),
-                )
+                self._gate_c_mark_send_accepted(state, hop, ledger)
             except ConversationLeaseError as exc:
                 self._block(
                     state,
@@ -8359,8 +9111,69 @@ class CDPAWorker:
                 turn=int(hop["turn"]),
                 task_id=str(state["task_id"]),
             )
+            observation = hop.get("report_result")
+            prior_sha256 = observation.get("prior_sha256") if isinstance(observation, Mapping) else None
+            if prior_sha256 and evidence.sha256 == prior_sha256:
+                raise RouteContractError("the report is unchanged from before Send")
             return handoff, evidence.sha256, evidence.size
         return self._validated_remote_report_mirror(state, hop, decision_handoff=handoff)
+
+    def _local_report_file_pending(
+        self,
+        state: Mapping[str, Any],
+        hop: Mapping[str, Any],
+        response: Any = None,
+    ) -> bool:
+        """Return True when a completed local turn should wait briefly for MCP report flush."""
+        if (
+            is_independent_task(state)
+            or _report_mode(state) != "file"
+            or hop.get("kind") in {"route_repair", "report_repair"}
+            or remote_repository_from_task(str(state.get("task_text") or "")) is not None
+        ):
+            return False
+        expected = str(hop.get("expected_report_path") or "").strip()
+        if not expected:
+            return False
+        solo = str(state.get("workflow_mode") or "team").strip().lower() == "solo"
+        if response is not None:
+            role = str(hop.get("target_role") or "")
+            try:
+                if solo:
+                    allowed_routes: tuple[str, ...] = ("PAUSE", "DONE")
+                    closing_role: str | None = role
+                else:
+                    route_contract = self._frozen_route_contract(state, role)
+                    allowed_routes = (
+                        route_contract.allowed_routes
+                        if route_contract is not None
+                        else tuple(task_workflow_definitions(state, self.config)) + ("PAUSE", "DONE")
+                    )
+                    closing_role = str(state.get("closing_role") or "") or None
+                parsed = parse_role_response(
+                    str(getattr(response, "text", "") or ""),
+                    source_role=role,
+                    report_mode="file",
+                    allowed_routes=allowed_routes,
+                    closing_role=closing_role,
+                )
+            except (RoutePolicyError, RouteContractError, ValueError):
+                return False
+            if (
+                parsed.inline_report is not None
+                or parsed.decision.route == async_continuation.WAIT_ROUTE
+                or (
+                    parsed.decision.route not in {"PAUSE", "DONE"}
+                    and parsed.decision.route not in state.get("roles", {})
+                )
+                or parsed.decision.handoff != expected
+            ):
+                return False
+        try:
+            self._validated_report_evidence(state, hop, expected)
+        except (RouteContractError, OSError):
+            return True
+        return False
 
     def _terminal_route_evidence(
         self,
@@ -8691,10 +9504,13 @@ class CDPAWorker:
         parent = self._empty_terminal_repair_parent(state, hop)
         return parent if parent and parent["wait"]["controller_reason"] == "idle_accepted_report_repair" else None
 
-    def _check_idle_report_repair(self, state, hop, acquired, snapshot, *, prepared_request=None) -> bool:
+    def _check_idle_report_repair(
+        self, state, hop, acquired, snapshot, *, prepared_request=None, block_on_failure: bool = True,
+    ) -> bool:
         """Require positive, current evidence before a separate report-only request."""
         def refuse(code: str, reason: str) -> bool:
-            self._block(state, reason, code=code)
+            if block_on_failure:
+                self._block(state, reason, code=code)
             return False
 
         if not self._accepted_blank_route_request(state, hop) or hop.get("response") or hop.get("response_record"):
@@ -8730,18 +9546,30 @@ class CDPAWorker:
         )
         if (signals.draft_present or getattr(snapshot, "manual_input_pending", False)) and not owned_draft:
             return refuse("accepted_report_draft_present", "Preserve the draft or attachment on the accepted page before resuming.")
+        # Missing assistant output ends with the exact accepted user message as
+        # the last DOM message, which classifies as SUBMITTING even when Stop is off.
+        unanswered_accepted_user = (
+            snapshot.state == ChatGPTState.SUBMITTING
+            and bool(messages)
+            and messages[-1] is latest_user
+            and not bool(getattr(snapshot, "stop_visible", False))
+        )
         if (
             signals.transport_active
-            or snapshot.state == ChatGPTState.SUBMITTING
+            or (snapshot.state == ChatGPTState.SUBMITTING and not unanswered_accepted_user)
             or any(segment.active for segment in snapshot.response_segments)
-            or signals.network_status in {"IS_STREAMING", "IS_STOP_REQUESTED"}
         ):
             return refuse("accepted_report_generation_active", "The accepted page has active or unsettled generation.")
         wait = hop["wait"]
         if snapshot.retry_visible or wait.get("provider_retry") or wait.get("retry_seen_at"):
             return refuse("accepted_report_retry_present", "The accepted page has a Retry control or a recorded Retry attempt.")
+        allowed_states = {ChatGPTState.WAITING_PROMPT}
+        if owned_draft:
+            allowed_states.add(ChatGPTState.DRAFT)
+        if unanswered_accepted_user:
+            allowed_states.add(ChatGPTState.SUBMITTING)
         if (
-            snapshot.state not in ({ChatGPTState.WAITING_PROMPT, ChatGPTState.DRAFT} if owned_draft else {ChatGPTState.WAITING_PROMPT})
+            snapshot.state not in allowed_states
             or not signals.composer_ready
             or (snapshot.send_enabled and not owned_draft)
             or snapshot.requires_login
@@ -8751,8 +9579,6 @@ class CDPAWorker:
             or snapshot.connection_interrupted_visible
             or snapshot.mcp_provider_risk
             or signals.permission_present
-            or signals.permission
-            or signals.network_status == "FAILURE"
             or wait.get("mcp_allow_pending_at")
         ):
             return refuse("accepted_report_page_not_clean", "The accepted page does not have a clean, idle composer.")
@@ -8773,8 +9599,74 @@ class CDPAWorker:
         conversation = _recoverable_conversation_identity(parent.get("conversation_url"))
         return bool(conversation and _recoverable_conversation_identity(acquired.url) == conversation)
 
+    async def _reopen_accepted_persistent_page(
+        self, state, role, hop, actions, admitted
+    ) -> AcquiredRole | None | str:
+        """Reopen the saved conversation of an accepted persistent Send.
+
+        Returns None when not eligible (caller keeps blocking), "deferred" when
+        the rate-limit gate is active (caller returns None without blocking), or
+        the exact verified AcquiredRole. Reopening never re-Sends.
+        """
+        if state.get("conversation_mode") == "temporary":
+            return None
+        receipt_payload = hop.get("receipt")
+        if not isinstance(receipt_payload, Mapping):
+            return None
+        try:
+            receipt = SendReceipt.from_dict(receipt_payload)
+        except Exception:
+            return None
+        if _provisional_conversation_url(hop.get("conversation_url")):
+            return None
+        expected = _recoverable_conversation_identity(hop.get("conversation_url"))
+        receipt_page_id = str(receipt.binding.page_id or "").strip()
+        role_record = state["roles"][role]
+        if (
+            not expected
+            or not receipt_page_id
+            or receipt_page_id != str(role_record.get("page_id") or "").strip()
+        ):
+            return None
+        if self._rate_limit_gate_active(state=state):
+            state["active_action"] = "rate_limit_cooldown"
+            return "deferred"
+        await self._acquire_endpoint_admission(state, role)
+        if admitted is not None:
+            admitted.append(True)
+        acquired = await actions.reopen(
+            state, role, require_clean_ready=False, foreground=False
+        )
+
+        def mismatch(detail: str) -> RoleOwnershipError:
+            return RoleOwnershipError(
+                f"Reopened accepted conversation failed exact identity proof: {detail}",
+                code="inflight_page_identity_changed",
+            )
+
+        current_url = getattr(getattr(acquired.client, "page", None), "url", acquired.url)
+        if any(_recoverable_conversation_identity(url) != expected for url in (acquired.url, current_url)):
+            raise mismatch("conversation")
+        if str(acquired.page_id) != receipt_page_id:
+            raise mismatch("page")
+        deadline = time.monotonic() + max(0.0, float(self.config.workspace_timeout_seconds))
+        while True:
+            snapshot = await acquired.client.assert_ownership()
+            if (
+                str(snapshot.page_id) != receipt_page_id
+                or snapshot.page_role != role_record.get("physical_role")
+                or str(snapshot.page_task_id) != str(state["task_id"])
+                or str(snapshot.page_team) != str(state["team"])
+            ):
+                raise mismatch("ownership")
+            if receipt_user_message_seen(snapshot.messages, receipt):
+                return acquired
+            if time.monotonic() >= deadline:
+                raise mismatch("accepted user message absent")
+            await asyncio.sleep(0.5)
+
     def _block_accepted_page_unavailable(self, state: dict[str, Any]) -> None:
-        temporary = state.get("conversation_mode") == "temporary"
+        temporary =state.get("conversation_mode") == "temporary"
         self._block(
             state, "The original accepted page is unavailable. Restore the exact tab before continuing the repair.",
             code="temporary_repair_document_unavailable" if temporary else "inflight_page_identity_changed",
@@ -8868,7 +9760,7 @@ class CDPAWorker:
         observation = hop.get("report_result")
         if isinstance(observation, dict):
             observation["checked_at"] = utc_now()
-            result = self._read_completed_report_result(state, hop)
+            result = self._read_completed_report_result(state, hop, allow_recorded_response=True)
             if result is None:
                 raise IneffectiveControlError("The exact request report has no verified terminal result.")
             late_route = observation.get("late_route")
@@ -9176,8 +10068,11 @@ class CDPAWorker:
             return False
         else:
             if evidence.sha256 == hop["report_result"].get("prior_sha256"):
-                return False
-            problem = "is empty" if evidence.size == 0 else "has an invalid or missing final route line"
+                if not allow_missing:
+                    return False
+                problem = "was not updated after Send"
+            else:
+                problem = "is empty" if evidence.size == 0 else "has an invalid or missing final route line"
         self._repair_route(
             state, hop,
             RouteContractError(f"The exact report {problem}. Fix the report before replying."),
@@ -9639,7 +10534,7 @@ class CDPAWorker:
                 retryable=False,
             )
             return
-        repair = self._append_hop(
+        self._append_hop(
             state,
             source_role=role,
             target_role=role,
@@ -10434,6 +11329,16 @@ class CDPAWorker:
             state["active_role"] = None
             state["active_hop_id"] = None
             state["active_action"] = "done"
+            if (
+                self.config.retrospective_enabled
+                and is_retrospective_eligible(state)
+                and not isinstance(state.get("retrospective"), Mapping)
+            ):
+                state["retrospective"] = initial_retrospective_state(
+                    state,
+                    feedback_report_path=self.config.retrospective_feedback_path,
+                    now=state["completed_at"],
+                )
             return
         if decision.route == "PAUSE":
             state["status"] = "PAUSED"
@@ -10550,30 +11455,42 @@ class CDPAWorker:
         self,
         state: dict[str, Any],
         hop: dict[str, Any],
+        control: dict[str, Any],
         ledger: RequestLedger,
-        record: Any,
         receipt: SendReceipt,
-    ) -> None:
-        accepted_at = time.time()
-        ledger.update(
-            record.request_id,
-            status=RequestStatus.SENT,
-            accepted_at=accepted_at,
-            attempts=max(1, int(record.attempts or 0)),
-            receipt=receipt.to_dict(),
-            error=None,
-        )
-        hop["receipt"] = receipt.to_dict()
-        hop["rendered_prompt_sha256"] = receipt.prompt_sha256
+    ) -> bool:
+        from .cdpa_conversations import ConversationLeaseError
+
+        try:
+            record = self._gate_c_mark_send_accepted(
+                state, hop, ledger, resume_receipt=receipt,
+            )
+        except ConversationLeaseError as exc:
+            durable = ledger.peek(hop["request_id"])
+            if (
+                durable is None or durable.request_id != hop["request_id"]
+                or durable.status is not RequestStatus.SENT
+            ):
+                raise
+            self._require_resume_recovery(
+                state,
+                control,
+                action="none",
+                reason_code=exc.code,
+                reason=sanitize_exception(exc),
+                next_safe_action="Resolve the exact Send and writer evidence before Resume.",
+            )
+            return False
+        hop["receipt"] = record.receipt
+        hop["rendered_prompt_sha256"] = record.receipt["prompt_sha256"]
         hop["state"] = "waiting"
         hop.setdefault("timestamps", {})["sent_at"] = datetime.fromtimestamp(
-            accepted_at, timezone.utc
+            record.accepted_at, timezone.utc
         ).isoformat()
         hop["timestamps"]["waiting_at"] = utc_now()
         start_wait_budget(
             hop["wait"],
             timeout_seconds=self.config.response_timeout_seconds,
-            now=datetime.fromtimestamp(accepted_at, timezone.utc),
         )
         state["status"] = "RUNNING"
         state["kanban_column"] = _column_for(str(hop["target_role"]))
@@ -10581,6 +11498,7 @@ class CDPAWorker:
         state["block_code"] = None
         state["block_retryable"] = False
         state["block_reason"] = None
+        return True
 
     async def _resume_exact_owned_role(
         self,
@@ -10669,9 +11587,23 @@ class CDPAWorker:
         )
         if operator_resume and (
             hop.get("kind") == "route_repair"
-            or (isinstance(hop.get("report_result"), Mapping) and (
-                before.get("status") == "PAUSED" or prior_block in REPORT_RECOVERABLE_BLOCK_CODES
-            ))
+            or (
+                (
+                    isinstance(hop.get("report_result"), Mapping)
+                    or bool(str(hop.get("expected_report_path") or "").strip())
+                )
+                and (
+                    before.get("status") == "PAUSED"
+                    or prior_block in REPORT_RECOVERABLE_BLOCK_CODES
+                    or (
+                        prior_block not in {
+                            "accepted_send_provenance_unverified",
+                            "accepted_send_receipt_missing",
+                        }
+                        and self._accepted_blank_route_request(state, hop, allow_recorded_response=True)
+                    )
+                )
+            )
         ):
             try:
                 if not self._use_parent_report_for_repair(state, hop):
@@ -10754,7 +11686,11 @@ class CDPAWorker:
             )
         finally:
             wait.pop("resume_allow_missing_completion_action", None)
-        if missing_terminal_result and decision.reason in {"empty_terminal_observing", "result_stability"}:
+        if missing_terminal_result and decision.reason in {
+            "empty_terminal_observing",
+            "result_stability",
+            "report_file_settling",
+        }:
             return  # Keep Resume pending until the controller verifies stability.
         if state.get("status") == "BLOCKED" or (
             missing_terminal_result and decision.action is Action.WAIT
@@ -10789,6 +11725,14 @@ class CDPAWorker:
         state["kanban_column"] = _column_for(role)
         if hop.get("state") == "responded":
             self._responded(state, hop)
+            if state.get("status") == "BLOCKED":
+                self._require_resume_recovery(
+                    state, control, action="observe_saved_tab",
+                    reason_code=str(state.get("block_code") or "report_validation_exhausted"),
+                    reason=str(state.get("block_reason") or "Report repair cannot continue automatically."),
+                    next_safe_action="Write or restore the exact verified report, then Resume. Do not resend.",
+                )
+                return
         self._finish_resume_control(
             state, control, outcome="continued", action="resume_role_controller",
             reason_code=None, reason="The saved conversation is handled by the shared role controller.",
@@ -10803,27 +11747,17 @@ class CDPAWorker:
         self,
         state: Mapping[str, Any],
         hop: Mapping[str, Any],
-        record: Any,
+        record: DurableRequestRecord | None,
     ) -> bool:
         if is_independent_task(state):
             return False
         if str(hop.get("state") or "") not in {"sending", "sent"}:
             return False
-        if record is None or record.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET}:
-            return False
-        if int(record.attempts or 0) != 0:
+        if record is None or not record.pristine_before_dispatch():
             return False
         if any(
             value is not None
             for value in (
-                record.binding,
-                record.baseline,
-                record.receipt,
-                record.accepted_at,
-                record.upload_receipt,
-                record.response,
-                record.session_id_before,
-                record.error,
                 hop.get("receipt"),
                 hop.get("message_identity"),
                 hop.get("response"),
@@ -11056,6 +11990,16 @@ class CDPAWorker:
                 next_safe_action="Complete provider verification in the same browser, then Resume.",
             )
             return
+        except FreshPageLoginRequiredError as exc:
+            self._require_resume_recovery(
+                state,
+                control,
+                action="restart_role_fallback",
+                reason_code="chatgpt_login_required",
+                reason=sanitize_exception(exc),
+                next_safe_action="Sign in on the same browser, then Resume.",
+            )
+            return
         except Exception as exc:
             new_chat = getattr(actions, "new_chat", None)
             if not callable(new_chat):
@@ -11088,6 +12032,16 @@ class CDPAWorker:
                     reason_code="provider_challenge",
                     reason=sanitize_exception(nested),
                     next_safe_action="Complete provider verification in the same browser, then Resume.",
+                )
+                return
+            except FreshPageLoginRequiredError as nested:
+                self._require_resume_recovery(
+                    state,
+                    control,
+                    action="new_chat_fallback",
+                    reason_code="chatgpt_login_required",
+                    reason=sanitize_exception(nested),
+                    next_safe_action="Sign in on the same browser, then Resume.",
                 )
                 return
             except Exception as nested:
@@ -11165,8 +12119,7 @@ class CDPAWorker:
             return False
         if any(
             hop.get(field) is not None
-            for field in ("receipt", "message_identity", "response", "send_attempt_id",
-                          "conversation_binding_id", "writer_lease_epoch")
+            for field in ("receipt", "message_identity", "response", "send_attempt_id")
         ):
             return False
         prompt = str(hop.get("prompt") or "")
@@ -11312,7 +12265,7 @@ class CDPAWorker:
         from .cdpa_conversations import ConversationLeaseError
 
         self.runtime_db.ensure_schema()
-        _, command = self._gate_c_send_slot(hop)
+        _, command, _ = self._gate_c_send_slot(hop)
         if command is None:
             if hop.get("send_attempt_id") is not None:
                 raise ConversationLeaseError("SEND_ATTEMPT_NOT_FOUND", "Missing exact Send intent")
@@ -11554,16 +12507,6 @@ class CDPAWorker:
             # request, so fall through to the same ownership/fresh recovery
             # used for a pristine NEW record.
             hop["preboundary_recovery_evidence"] = "manifest_pristine_no_ledger"
-        elif durable.status not in {RequestStatus.NEW, RequestStatus.PROMPT_SET} or int(durable.attempts or 0) != 0:
-            self._require_resume_recovery(
-                state,
-                control,
-                action="none",
-                reason_code="durable_send_provenance_missing",
-                reason="Resume cannot classify this request as pristine pre-Send from its durable record.",
-                next_safe_action="Reconcile the exact durable request boundary; do not resend the prompt.",
-            )
-            return
         acquired = await actions.locate_owned(state, role)
         action = "confirm_preboundary_role"
         resume_report_parent = (
@@ -11798,6 +12741,16 @@ class CDPAWorker:
                         next_safe_action="Complete provider verification in the same browser, then Resume.",
                     )
                     return
+                except FreshPageLoginRequiredError as exc:
+                    self._require_resume_recovery(
+                        state,
+                        control,
+                        action="reacquire_preboundary_role",
+                        reason_code="chatgpt_login_required",
+                        reason=sanitize_exception(exc),
+                        next_safe_action="Sign in on the same browser, then Resume.",
+                    )
+                    return
                 except Exception as exc:
                     self._require_resume_recovery(
                         state,
@@ -11882,13 +12835,51 @@ class CDPAWorker:
             # needs its own fresh-acquisition proof at the next owned lookup.
             hop["conversation_generation"] = generation
             hop["generation_started_here"] = True
+        if not stale_temporary_writer and (
+            acquired.new_chat
+            or (
+                not role_record.get("conversation_binding_id")
+                and not hop.get("conversation_binding_id")
+                and not self._gate_c_has_send_intent(hop)
+            )
+        ):
+            from .cdpa_conversations import ConversationLeaseError
+
+            try:
+                closed_uncommitted = self._close_uncommitted_preboundary_bindings(
+                    state,
+                    role,
+                    hop,
+                    current_page_id=acquired.page_id,
+                    allow_hop_binding=bool(acquired.new_chat),
+                )
+            except ConversationLeaseError as exc:
+                self._require_resume_recovery(
+                    state,
+                    control,
+                    action="none",
+                    reason_code=exc.code,
+                    reason=str(exc),
+                    next_safe_action="Reconcile the exact writer and request ledger; do not resend.",
+                )
+                return
+            if closed_uncommitted:
+                role_record.pop("conversation_binding_id", None)
+                hop.pop("conversation_binding_id", None)
+        if acquired.new_chat:
+            hop["conversation_generation"] = generation
+            hop["generation_started_here"] = True
         if stale_temporary_writer:
             # Do not carry the parent's binding onto the child's fresh document.
             role_record.pop("conversation_binding_id", None)
         hop["conversation_url"] = acquired.url
         before = self._resume_before(control) or {}
         if before.get("block_code") == "model_verification_blocked":
-            await acquired.client.verify_model_effort()
+            ensure_model = getattr(acquired.client, "ensure_model_effort", None)
+            if callable(ensure_model):
+                await ensure_model()
+            else:
+                await acquired.client.verify_model_effort()
         state["status"] = "RUNNING"
         state["kanban_column"] = _column_for(role)
         if refresh_stale_recovery_prompt:
@@ -11911,6 +12902,196 @@ class CDPAWorker:
             postcondition=postcondition,
         )
 
+    def _gate_c_close_proven_absent_send(
+        self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        record: DurableRequestRecord, prior_absence: Mapping[str, Any] | None,
+        endpoint_id: str,
+    ) -> None:
+        from .cdpa_conversations import ConversationLeaseError
+
+        if prior_absence is None:
+            slot, command, _ = self._gate_c_send_slot(hop)
+            allowed_states = {"intent_recorded"}
+        else:
+            slot, command = prior_absence["idempotency_key"], prior_absence
+            allowed_states = {"reconciled_absent"}
+        attempt, binding = self._gate_c_exact_request_attempt(
+            writer, state, hop, record, slot, command, allowed_states=allowed_states,
+        )
+        role = state["roles"][hop["target_role"]]
+        user_ids = record.baseline.user_message_ids
+        # DurableSendBlock records the intent and ledger baselines from the same pre-Send snapshot.
+        baseline = attempt.get("baseline")
+        last_user = baseline.get("last_user_message_id") if isinstance(baseline, Mapping) else None
+        valid_last_user = (
+            isinstance(last_user, str) and last_user in user_ids if user_ids else last_user is None
+        )
+        if (
+            record.attempts != 1 or record.accepted_at is not None
+            or record.role != hop["physical_role"] or role.get("page_id") != record.binding.page_id
+            or binding.get("endpoint_id") != endpoint_id
+            or not isinstance(baseline, Mapping)
+            or baseline.get("user_turn_count") != len(user_ids)
+            or not valid_last_user
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The atomic non-acceptance does not match the lost writer baseline")
+        if prior_absence is None:
+            # The caller requires the exact ledger's atomic pre-click error.
+            writer.transition_attempt(
+                attempt["attempt_id"], "reconciled_absent",
+                metadata={"reconciliation_reason": _LOST_PAGE_ATOMIC_ABSENCE},
+                expected_writer_attempt=attempt,
+            )
+        if binding["binding_status"] != "sealed":
+            writer.close_binding(binding["binding_id"])
+
+    def _gate_c_discard_unstarted_replacement(
+        self, writer: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        record: DurableRequestRecord, endpoint_id: str,
+    ) -> None:
+        from .cdpa_conversations import ConversationLeaseError
+
+        slot, command, _ = self._gate_c_send_slot(hop)
+        current_intent = command is not None and command["idempotency_key"] == slot
+        binding = writer.binding_for_task_role(state["task_id"], hop["target_role"])
+        if binding is None and not current_intent:
+            return
+        if (
+            binding is None or not binding["verified_new_chat"]
+            or binding["page_target_identity"] == record.binding.page_id
+            or binding["endpoint_id"] != endpoint_id
+        ):
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The replacement writer does not match the lost Send")
+        binding_id = binding["binding_id"]
+        attempts = writer.list_binding_attempt_records(binding_id)
+        matching_attempt = (
+            len(attempts) == 1 and command is not None
+            and attempts[0]["command_id"] == command["command_id"]
+            and command["task_id"] == state["task_id"]
+            and attempts[0]["attempt"].get("text_hash") == hop["prompt_sha256"]
+        )
+        if current_intent:
+            if not matching_attempt or attempts[0]["attempt"].get("state") != "intent_recorded":
+                raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The replacement has no exact unstarted intent")
+            # A replacement cannot click before the ledger marker. This
+            # request still carries the original atomic pre-click error.
+            attempt = attempts[0]["attempt"]
+            writer.transition_attempt(
+                command["command_id"], "reconciled_absent", expected_writer_attempt=attempt,
+            )
+        elif attempts and not matching_attempt:
+            raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The replacement binding has unrelated Send evidence")
+        writer.close_binding(binding_id)
+
+    async def _gate_c_prepare_lost_page_send(
+        self, state: dict[str, Any], hop: dict[str, Any], acquired: AcquiredRole, snapshot: Any,
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        from .cdpa_conversations import ConversationLeaseError
+
+        role = hop["target_role"]
+        # Keep the old manifest projection until the marker names the new page.
+        send_role = {**state["roles"][role], "conversation_binding_id": None}
+        send_hop = {**hop}
+        send_state = {**state, "roles": {**state["roles"], role: send_role}}
+        if state.get("conversation_mode") == "temporary":
+            token = await self._temporary_document_token(acquired.client, create=True)
+            if not token or token == send_role.get("temporary_document_id"):
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "Fresh continuation has no exact new Temporary document")
+            send_role["temporary_document_id"] = token
+        writer, lease, slot = await self._gate_c_prepare_browser_send(
+            send_state, send_hop, role, acquired, record_intent=False,
+        )
+        attempt = self._gate_c_record_browser_intent(
+            writer, lease, hop=send_hop, send_key=slot["idempotency_key"], before_send=snapshot,
+        )
+        return writer, lease, attempt
+
+    @staticmethod
+    def _project_lost_sending_writer(
+        role_record: dict[str, Any], hop: dict[str, Any],
+        binding: Mapping[str, Any], attempt: Mapping[str, Any],
+    ) -> None:
+        role_record["conversation_binding_id"] = binding["binding_id"]
+        if binding["temporary_chat"]:
+            role_record["temporary_document_id"] = binding["temporary_document_id"]
+        hop.update(
+            conversation_binding_id=binding["binding_id"],
+            send_attempt_id=attempt["attempt_id"],
+            writer_lease_epoch=attempt["lease_epoch"],
+            writer_identity_key=attempt["writer_identity_key"],
+        )
+
+    def _restore_lost_sending_projection(
+        self, state: dict[str, Any], hop: dict[str, Any], control: dict[str, Any],
+        record: DurableRequestRecord, slot: str, command: Mapping[str, Any] | None,
+        prior_absence: Mapping[str, Any] | None,
+    ) -> None:
+        from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
+
+        role = hop["target_role"]
+        role_record = state["roles"][role]
+        writer = ConversationWriterLease(self.runtime_db)
+        try:
+            predecessor = (prior_absence or {}).get("payload", {}).get("send_attempt", {})
+            old_binding_id = predecessor.get("owner_binding_id")
+            if (
+                record.error != _SENDING_CONTINUATION_STARTED or record.attempts != 1
+                or record.files or record.accepted_at is not None
+                or record.role != hop["physical_role"] or record.role != role_record["physical_role"]
+                or not old_binding_id or hop.get("send_attempt_id") != predecessor.get("attempt_id")
+                or hop.get("writer_lease_epoch") != predecessor.get("lease_epoch")
+                or hop.get("writer_identity_key") not in {None, predecessor.get("writer_identity_key")}
+                or hop.get("conversation_binding_id") != old_binding_id
+                or role_record.get("conversation_binding_id") != old_binding_id
+            ):
+                raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The lost-page Send has no exact retired projection")
+            attempt, binding = self._gate_c_exact_request_attempt(
+                writer, state, hop, record, slot, command,
+                allowed_states={"intent_recorded"}, restore_successor=True,
+            )
+            original = writer.get_binding(old_binding_id)
+            endpoint_id = self._execution_endpoint_id(state, role)
+            if (
+                predecessor.get("text_hash") != attempt["text_hash"]
+                or original["binding_status"] != "sealed"
+                or original["task_id"] != state["task_id"] or original["role_key"] != role
+                or original["page_target_identity"] != role_record.get("page_id")
+                or binding["page_target_identity"] == original["page_target_identity"]
+                or not binding["verified_new_chat"]
+                or binding["endpoint_id"] != endpoint_id or original["endpoint_id"] != endpoint_id
+                or hop.get("browser_endpoint_id") not in {None, endpoint_id}
+                or binding["temporary_chat"] and (
+                    original["temporary_document_id"] != role_record.get("temporary_document_id")
+                    or not binding["temporary_document_id"]
+                    or binding["temporary_document_id"] == original["temporary_document_id"]
+                )
+            ):
+                raise ConversationLeaseError("CONVERSATION_IDENTITY_MISMATCH", "The retired and successor bindings do not match the lost-page Send")
+        except ConversationLeaseError as exc:
+            self._require_resume_recovery(
+                state, control, action="none", reason_code=exc.code, reason=sanitize_exception(exc),
+                next_safe_action="Preserve the exact pages and request. Do not Send again.",
+            )
+            return
+
+        # The marker precedes the manifest save, which precedes the click.
+        # Restore ownership only. Ordinary Resume still requires positive acceptance.
+        role_record.update(
+            page_id=binding["page_target_identity"], page_url=binding["conversation_url"], context_source="fresh",
+        )
+        role_record.pop("bootstrap_source_donor", None)
+        hop["conversation_url"] = binding["conversation_url"]
+        self._project_lost_sending_writer(role_record, hop, binding, attempt)
+        self._require_resume_recovery(
+            state, control, action="none", reason_code="sending_provenance_ambiguous",
+            reason="The exact successor was restored after interruption before its Send.",
+            next_safe_action=(
+                f"HOLD. Verify positive acceptance evidence for the exact request on successor tab "
+                f"{binding['page_target_identity']!r} before resuming. "
+                "Stop retains the writer while the successor intent is unresolved."
+            ),
+        )
+
     async def _recover_lost_sending_nonacceptance(
         self,
         state: dict[str, Any],
@@ -11918,10 +13099,13 @@ class CDPAWorker:
         control: dict[str, Any],
         actions: CDPATabActions,
         ledger: RequestLedger,
-        record: Any,
+        record: DurableRequestRecord,
         *,
+        prior_absence: Mapping[str, Any] | None,
         persist_admission: Callable[[], None] | None = None,
     ) -> None:
+        from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease
+
         if record.files:
             self._require_resume_recovery(
                 state,
@@ -11934,18 +13118,77 @@ class CDPAWorker:
             return
         role = str(hop["target_role"])
         role_record = state["roles"][role]
-        if state.get("context_policy") != "fresh":
-            self._require_resume_recovery(
-                state,
-                control,
-                action="none",
-                reason_code="bootstrap_disabled",
-                reason="Bootstrap recovery is disabled; lost SENDING work cannot branch from a donor.",
-                next_safe_action="Restore the exact page or restart the task in Fresh context; do not branch from bootstrap.",
-            )
+        writer = None
+        if not is_independent_task(state) and str(state.get("workflow_mode") or "team").strip().lower() == "team":
+            writer = ConversationWriterLease(self.runtime_db)
+        acquired = await self._open_lost_sending_replacement(
+            state, hop, control, actions, record, writer, prior_absence,
+        )
+        if acquired is None:
             return
+        snapshot = await acquired.client.assert_ownership()
+        binding = acquired.client.binding
+        if binding is None:
+            raise RuntimeError("bounded SENDING replacement has no page binding")
+        baseline = capture_message_baseline(snapshot.messages, snapshot.logical_turn_ids)
+        click_callback = {}
+        if writer is not None:
+            try:
+                if persist_admission is None:
+                    raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "Gate C replacement Send requires manifest persistence")
+                if (
+                    binding.page_id != acquired.page_id or binding.page_id == record.binding.page_id
+                    or baseline.message_ids or baseline.logical_turn_ids
+                ):
+                    raise ConversationLeaseError("SEND_ATTEMPT_INVALID", "The replacement is not a distinct Fresh page")
+                writer, lease, attempt = await self._gate_c_prepare_lost_page_send(state, hop, acquired, snapshot)
+            except (ConversationLeaseError, IdempotencyConflict) as exc:
+                self._require_resume_recovery(
+                    state, control, action="none", reason_code=getattr(exc, "code", "SEND_ATTEMPT_INVALID"),
+                    reason=sanitize_exception(exc),
+                    next_safe_action="Resolve the replacement writer evidence before Resume.",
+                )
+                return
+
+            def after_send_click() -> None:
+                writer.transition_attempt(
+                    attempt["attempt_id"], "submitted", expected_writer_attempt=attempt,
+                )
+
+            click_callback["after_send_click"] = after_send_click
+        projection = replace(acquired, created=False, new_chat=False, conversation_id=None)
+        if writer is None:
+            self._record_acquired(state, role, projection)
+        record = ledger.update(
+            record.request_id,
+            binding=binding,
+            baseline=baseline,
+            session_id_before=getattr(snapshot, "session_id", None),
+            error=_SENDING_CONTINUATION_STARTED,
+        )
+        if writer is not None:
+            self._record_acquired(state, role, projection)
+            self._project_lost_sending_writer(role_record, hop, lease, attempt)
+        role_record["context_source"] = "fresh"
+        role_record.pop("bootstrap_source_donor", None)
+        hop["conversation_url"] = getattr(snapshot, "conversation_url", None) or acquired.url
+        if persist_admission is not None:
+            persist_admission()
+        else:
+            self._release_endpoint_admission()
+        await self._send_lost_sending_replacement(
+            state, hop, control, actions, ledger, record, acquired, click_callback,
+        )
+
+    async def _open_lost_sending_replacement(
+        self, state: dict[str, Any], hop: dict[str, Any], control: dict[str, Any],
+        actions: CDPATabActions, record: DurableRequestRecord,
+        writer: Any, prior_absence: Mapping[str, Any] | None,
+    ) -> AcquiredRole | None:
+        from .cdpa_conversations import ConversationLeaseError
+
+        role = str(hop["target_role"])
         await self._admission_preflight(state, actions)
-        generation = int(role_record.get("conversation_generation") or 0)
         if self._rate_limit_gate_active(state=state):
             state["active_action"] = "rate_limit_cooldown"
             self._finish_resume_control(
@@ -11957,21 +13200,32 @@ class CDPAWorker:
                 reason="New tab creation is paused for the request-rate-limit cooldown.",
                 postcondition="tab_open_deferred",
             )
-            return
+            return None
         await self._acquire_endpoint_admission(state, role)
         try:
-            acquired = await actions.fresh_chat(
+            fresh_options = {}
+            if writer is not None:
+                endpoint_id = (
+                    hop.get("browser_endpoint_id") or self._execution_endpoint_id(state, role)
+                    or self.store.endpoint_id_for(state)
+                )
+                self._gate_c_close_proven_absent_send(writer, state, hop, record, prior_absence, endpoint_id)
+                self._gate_c_discard_unstarted_replacement(writer, state, hop, record, endpoint_id)
+                fresh_options["preserve_previous_context"] = True
+            return await actions.fresh_chat(
                 state,
                 role,
-                url=(
-                    "https://chatgpt.com/?temporary-chat=true"
-                    if state.get("conversation_mode") == "temporary"
-                    else "https://chatgpt.com/"
-                ),
+                url="https://chatgpt.com/?temporary-chat=true"
+                if state.get("conversation_mode") == "temporary" else "https://chatgpt.com/",
                 clean_for_send=True,
+                **fresh_options,
             )
-            role_record["context_source"] = "fresh"
-            role_record.pop("bootstrap_source_donor", None)
+        except ConversationLeaseError as exc:
+            self._require_resume_recovery(
+                state, control, action="none", reason_code=exc.code, reason=sanitize_exception(exc),
+                next_safe_action="Resolve the exact lost-page Send evidence before Resume.",
+            )
+            return None
         except RateLimitBlockedError as exc:
             await self._enter_rate_limit_cooldown(state, actions, exc)
             state["active_action"] = "rate_limit_cooldown"
@@ -11984,7 +13238,7 @@ class CDPAWorker:
                 reason="New tab creation is paused for the request-rate-limit cooldown.",
                 postcondition="tab_open_deferred",
             )
-            return
+            return None
         except (ComposerConflictError, ManualInputPendingError) as exc:
             self._require_resume_recovery(
                 state,
@@ -11992,9 +13246,12 @@ class CDPAWorker:
                 action="reacquire_sending_role",
                 reason_code="manual_composer_conflict",
                 reason=sanitize_exception(exc),
-                next_safe_action="Preserve the composer; do not open another replacement tab.",
+                next_safe_action=(
+                    "HOLD. Preserve any composer input. Before resuming Fresh continuation, verify that "
+                    "any existing role tab identified in the reason is absent and any composer conflict is resolved."
+                ),
             )
-            return
+            return None
         except ProviderChallengeError as exc:
             self._require_resume_recovery(
                 state,
@@ -12004,7 +13261,17 @@ class CDPAWorker:
                 reason=sanitize_exception(exc),
                 next_safe_action="Complete provider verification in the same browser, then Resume.",
             )
-            return
+            return None
+        except FreshPageLoginRequiredError as exc:
+            self._require_resume_recovery(
+                state,
+                control,
+                action="reacquire_sending_role",
+                reason_code="chatgpt_login_required",
+                reason=sanitize_exception(exc),
+                next_safe_action="Sign in on the same browser, then Resume.",
+            )
+            return None
         except Exception as exc:
             self._require_resume_recovery(
                 state,
@@ -12014,33 +13281,13 @@ class CDPAWorker:
                 reason=sanitize_exception(exc),
                 next_safe_action="Restore or reacquire a Fresh replacement on the same endpoint.",
             )
-            return
-        snapshot = await acquired.client.assert_ownership()
-        binding = acquired.client.binding
-        if binding is None:
-            raise RuntimeError("bounded SENDING replacement has no page binding")
-        baseline = capture_message_baseline(
-            snapshot.messages, snapshot.logical_turn_ids
-        )
-        self._record_acquired(
-            state,
-            role,
-            AcquiredRole(acquired.client, acquired.page_id, acquired.url, False, False),
-        )
-        if int(role_record.get("conversation_generation") or 0) != generation:
-            raise RuntimeError("bounded SENDING replacement changed conversation generation")
-        hop["conversation_url"] = getattr(snapshot, "conversation_url", None) or acquired.url
-        record = ledger.update(
-            record.request_id,
-            binding=binding,
-            baseline=baseline,
-            session_id_before=getattr(snapshot, "session_id", None),
-            error=_SENDING_CONTINUATION_STARTED,
-        )
-        if persist_admission is not None:
-            persist_admission()
-        else:
-            self._release_endpoint_admission()
+            return None
+
+    async def _send_lost_sending_replacement(
+        self, state: dict[str, Any], hop: dict[str, Any], control: dict[str, Any],
+        actions: CDPATabActions, ledger: RequestLedger, record: DurableRequestRecord,
+        acquired: AcquiredRole, click_callback: Mapping[str, Callable[[], None]],
+    ) -> None:
         self._arm_passive_request_observer(state, hop, acquired.client)
         try:
             receipt = await self._run_automated_send(
@@ -12053,6 +13300,7 @@ class CDPAWorker:
                     expected_team=str(state["team"]),
                     expected_attachment_count=0,
                     expected_attachment_names=(),
+                    **click_callback,
                 )
             )
         except Exception as exc:
@@ -12071,7 +13319,7 @@ class CDPAWorker:
                 next_safe_action="Inspect durable/backend provenance; do not send again.",
             )
             return
-        if receipt.binding != binding or receipt.baseline != baseline or not (
+        if receipt.binding != record.binding or receipt.baseline != record.baseline or not (
             receipt.user_message_id or receipt.user_turn_id
         ):
             ledger.update(
@@ -12088,7 +13336,10 @@ class CDPAWorker:
             )
             return
         self._arm_passive_request_observer(state, hop, acquired.client, receipt)
-        self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+        if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+            return
+        if click_callback:
+            self._canonicalize_receipt_conversation_url(state, hop)
         self._finish_resume_control(
             state,
             control,
@@ -12804,7 +14055,7 @@ class CDPAWorker:
                 expected_context=owner_context,
             )
             remaining()  # Synchronous provenance/owner reads also consume the budget.
-        except ProviderChallengeError:
+        except (ProviderChallengeError, FreshPageLoginRequiredError):
             raise
         except Exception as exc:
             if is_cdp_disconnect(exc):
@@ -12840,8 +14091,18 @@ class CDPAWorker:
         persist_admission: Callable[[], None] | None = None,
     ) -> None:
         ledger = RequestLedger(str(hop.get("ledger_path") or ""))
-        ledger_exists = ledger.path.exists()
-        record = ledger.get(str(hop.get("request_id") or "")) if ledger_exists else None
+        try:
+            record = ledger.peek(str(hop.get("request_id") or ""))
+        except (DurableRequestError, OSError, ValueError, KeyError, TypeError):
+            self._require_resume_recovery(
+                state,
+                control,
+                action="none",
+                reason_code="request_ledger_unreadable",
+                reason="Resume could not read the exact durable Send request record.",
+                next_safe_action="Restore access to the durable request record; do not relocate or resend the prompt.",
+            )
+            return
         if record is None:
             if await self._recover_preintent_writer_mismatch(state, hop, control, actions, ledger):
                 return
@@ -12904,7 +14165,8 @@ class CDPAWorker:
             )
             return
         def accept_proven(receipt: SendReceipt, reason: str) -> None:
-            self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+            if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+                return
             self._canonicalize_receipt_conversation_url(state, hop)
             self._finish_resume_control(
                 state,
@@ -12943,6 +14205,9 @@ class CDPAWorker:
             )
             return
 
+        send_error = str(record.error or "")
+        continuation_started = send_error.startswith(_SENDING_CONTINUATION_STARTED)
+        proven_nonacceptance = any(send_error.startswith(prefix) for prefix in _PROVEN_ATOMIC_NONACCEPTANCE_ERRORS)
         session_id = str(record.session_id_before or "").strip()
         provisional_session = session_id.startswith("WEB:")
         role = str(hop["target_role"])
@@ -12950,22 +14215,72 @@ class CDPAWorker:
         # SENDING boundary crossed. The exact owned page/durable record below is
         # the only admissible acceptance evidence; ambiguity remains fail-closed.
 
-        acquired: AcquiredRole | None = None
-        owned_lookup_performed = False
+        prior_absence = None
+        slot, command = "", None
+        team_writer = (
+            not is_independent_task(state)
+            and str(state.get("workflow_mode") or "team").strip().lower() == "team"
+        )
+        if team_writer and self.runtime_db.path.is_file():
+            slot, command, predecessors = self._gate_c_send_slot(hop)
+            prior_absence = next((
+                item for item in reversed(predecessors)
+                if item["payload"]["send_attempt"].get("reconciliation_reason") == _LOST_PAGE_ATOMIC_ABSENCE
+            ), None)
+        if continuation_started and team_writer and (
+            state["roles"][role].get("page_id") != record.binding.page_id
+            or prior_absence is not None and hop.get("send_attempt_id") != (command or {}).get("command_id")
+        ):
+            self._restore_lost_sending_projection(state, hop, control, record, slot, command, prior_absence)
+            return
+        try:
+            acquired = await actions.locate_owned(state, role)
+        except (RoleOwnershipError, PageOwnershipError) as exc:
+            self._require_resume_recovery(
+                state, control, action="none", reason_code="sending_provenance_ambiguous",
+                reason=sanitize_exception(exc),
+                next_safe_action=(
+                    "Restore the exact provisional page binding; do not recreate or resend."
+                    if provisional_session
+                    else "Restore positive accepted/non-accepted provenance; do not recreate or resend."
+                ),
+            )
+            return
+        if prior_absence is not None and not continuation_started and (
+            acquired is not None or not proven_nonacceptance
+        ):
+            # The predecessor's writer has been retired. A visible original
+            # page may still carry operator input, so preserve it and hold.
+            self._require_resume_recovery(
+                state, control, action="none", reason_code="sending_provenance_ambiguous",
+                reason=(
+                    "The original Send attempt was retired. Resume holds while the original page is present "
+                    "because a Fresh Send could duplicate a turn submitted there. "
+                    "Fresh continuation also requires exact non-acceptance evidence."
+                    if acquired is not None else
+                    "The original Send attempt was retired and its page was not found. "
+                    "Resume lacks exact durable non-acceptance evidence."
+                ),
+                next_safe_action=(
+                    "HOLD. Preserve any draft. Fresh continuation requires the original tab to be absent "
+                    "and exact durable evidence that the original Send was not accepted."
+                    if acquired is not None else
+                    "HOLD. Verify exact durable evidence that the original Send was not accepted before resuming."
+                ),
+            )
+            return
+        if (
+            prior_absence is not None and continuation_started and acquired is not None
+            and state.get("conversation_mode") == "temporary"
+            and await self._temporary_document_token(acquired.client) != state["roles"][role].get("temporary_document_id")
+        ):
+            self._require_resume_recovery(
+                state, control, action="none", reason_code="temporary_document_changed",
+                reason="The successor page no longer carries the recorded Temporary Chat document.",
+                next_safe_action="Preserve the exact page and request. Do not Send again.",
+            )
+            return
         if provisional_session:
-            owned_lookup_performed = True
-            try:
-                acquired = await actions.locate_owned(state, role)
-            except (RoleOwnershipError, PageOwnershipError) as exc:
-                self._require_resume_recovery(
-                    state,
-                    control,
-                    action="none",
-                    reason_code="sending_provenance_ambiguous",
-                    reason=sanitize_exception(exc),
-                    next_safe_action="Restore the exact provisional page binding; do not recreate or resend.",
-                )
-                return
             if acquired is not None:
                 if (
                     getattr(acquired.client, "binding", None) != record.binding
@@ -13066,24 +14381,8 @@ class CDPAWorker:
                 )
                 return
 
-        if not owned_lookup_performed:
-            try:
-                acquired = await actions.locate_owned(state, role)
-            except (RoleOwnershipError, PageOwnershipError) as exc:
-                self._require_resume_recovery(
-                    state,
-                    control,
-                    action="none",
-                    reason_code="sending_provenance_ambiguous",
-                    reason=sanitize_exception(exc),
-                    next_safe_action="Restore positive accepted/non-accepted provenance; do not recreate or resend.",
-                )
-                return
         if acquired is None:
-            if any(
-                str(record.error or "").startswith(prefix)
-                for prefix in _PROVEN_ATOMIC_NONACCEPTANCE_ERRORS
-            ):
+            if proven_nonacceptance:
                 await self._recover_lost_sending_nonacceptance(
                     state,
                     hop,
@@ -13091,10 +14390,13 @@ class CDPAWorker:
                     actions,
                     ledger,
                     record,
+                    prior_absence=prior_absence,
                     persist_admission=persist_admission,
                 )
                 return
-            if self._endpoint_pool is not None:
+            # A started replacement can be settled only from its own
+            # endpoint and writer; another generation cannot reconcile it.
+            if self._endpoint_pool is not None and prior_absence is None:
                 endpoint_id = self._execution_endpoint_id(state, role) or self.store.endpoint_id_for(state)
                 if self._prepare_cross_endpoint_recovery(
                     state,
@@ -13161,7 +14463,8 @@ class CDPAWorker:
                 user_message_id=accepted_user.message_id,
                 user_turn_id=accepted_user.turn_id,
             )
-            self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+            if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+                return
             try:
                 await acquired.client.clear_exact_owned_composer(record.rendered_prompt)
             except Exception:
@@ -13177,7 +14480,7 @@ class CDPAWorker:
             )
             return
 
-        if str(record.error or "").startswith(_SENDING_CONTINUATION_STARTED):
+        if continuation_started:
             self._require_resume_recovery(
                 state,
                 control,
@@ -13194,10 +14497,6 @@ class CDPAWorker:
             )
             return
 
-        proven_nonacceptance = any(
-            str(record.error or "").startswith(prefix)
-            for prefix in _PROVEN_ATOMIC_NONACCEPTANCE_ERRORS
-        )
         if not proven_nonacceptance:
             self._require_resume_recovery(
                 state,
@@ -13341,7 +14640,8 @@ class CDPAWorker:
                 next_safe_action="Inspect the transcript; do not click Send again.",
             )
             return
-        self._record_resume_send_acceptance(state, hop, ledger, record, receipt)
+        if not self._record_resume_send_acceptance(state, hop, control, ledger, receipt):
+            return
         self._finish_resume_control(
             state,
             control,
@@ -13417,7 +14717,9 @@ class CDPAWorker:
                 return
             if hop_state == "sent":
                 if self._reconcile_pristine_sent_projection(state, hop):
-                    await self._recover_resume_sending(state, hop, control, actions)
+                    await self._recover_resume_sending(
+                        state, hop, control, actions, persist_admission=persist_admission,
+                    )
                     return
                 self._start_wait_budget_from_sent(hop)
                 hop["state"] = "waiting"
@@ -13603,7 +14905,7 @@ class CDPAWorker:
                 reason=f"Resume cannot safely continue hop state {hop_state!r}.",
                 next_safe_action="Inspect the active hop and restore a supported durable state.",
             )
-        except ProviderChallengeError as exc:
+        except (ProviderChallengeError, FreshPageLoginRequiredError) as exc:
             if is_cdp_disconnect(exc):
                 raise
             self._block_provider_challenge(state, exc)
@@ -13612,7 +14914,11 @@ class CDPAWorker:
                 control,
                 outcome="recovery_required",
                 action="prepare_hop",
-                reason_code="provider_challenge",
+                reason_code=(
+                    "chatgpt_login_required"
+                    if isinstance(exc, FreshPageLoginRequiredError)
+                    else "provider_challenge"
+                ),
                 reason=state["block_reason"],
                 postcondition=None,
             )
@@ -13625,7 +14931,7 @@ class CDPAWorker:
                 action="verify_model_effort",
                 reason_code="model_verification_blocked",
                 reason=sanitize_exception(exc),
-                next_safe_action="Select High, Extra High, or Pro on the exact role tab, then Resume.",
+                next_safe_action="Verify model/thinking effort (or Think on Free) on the exact role tab, then Resume.",
             )
         except (UnsafePageStateError, TimeoutError, PlaywrightTimeoutError) as exc:
             if not self._should_observe_existing_response(exc):
@@ -13715,7 +15021,7 @@ class CDPAWorker:
             })
         ):
             return refusal
-        _, command = self._gate_c_send_slot(hop)
+        _, command, _ = self._gate_c_send_slot(hop)
         attempt = ((command or {}).get("payload") or {}).get("send_attempt") or {}
         accepted = attempt.get("state") in {"accepted", "reconciled_accepted"}
         if (command is not None or hop.get("send_attempt_id")) and not (
@@ -13808,79 +15114,212 @@ class CDPAWorker:
             }
             prior["applied_at"] = utc_now()
 
-    def _finish_team_restart(self, state: Mapping[str, Any], command_id: str) -> None:
-        try:
-            if (state.get("cleanup") or {}).get("phase") == "writer_stop_pending":
-                command = self.runtime_db.get_command(command_id)
-                payload = (command or {}).get("payload") or {}
-                if (
-                    not command or command.get("kind") != "task_control"
-                    or command.get("task_id") != state.get("task_id")
-                    or payload.get("action") != "restart_team"
-                    or payload.get("confirmed") is not True
-                ):
-                    raise ValueError("Restart waiting for Stop requires its exact admitted command")
+    def _stop_writer_targets(
+        self, state: Mapping[str, Any], writer: ConversationWriterLease,
+    ) -> Iterator[tuple[str, dict[str, Any] | None]]:
+        # RuntimeDB bindings outlive active hops and manifest save gaps.
+        bindings = [
+            binding
+            for binding in writer.list_bindings(include_sealed=True)
+            if binding.get("task_id") == state.get("task_id")
+        ]
+        for binding in bindings:
+            if binding.get("binding_status") != "sealed":
+                yield str(binding["role_key"]).upper(), binding
+        # Sealed bindings cover save gaps, but partial coverage cannot hide legacy roles.
+        covered_roles = {str(binding["role_key"]).upper() for binding in bindings}
+        for role in state.get("roles", {}):
+            if role not in covered_roles and self._stop_role_needs_owned_page(state, role):
+                yield role, None
 
-                def link_restart(current: dict[str, Any]) -> dict[str, Any]:
-                    cleanup = current.get("cleanup") or {}
-                    if cleanup.get("phase") != "writer_stop_pending":
-                        return current
-                    stop = next((
-                        item for item in current.get("controls") or []
-                        if item.get("control_id") == cleanup.get("stop_control_id")
-                        and item.get("action") in {"stop", "stop_at_boundary"}
-                        and item.get("status") == "applied"
-                    ), None)
-                    if current.get("status") != "STOPPED" or stop is None:
-                        raise ValueError("Pending writer cleanup lacks its exact applied Stop")
-                    if stop.get("external_command_id") == command_id:
-                        return current
-                    entry = {
-                        "command_id": command_id,
-                        "action": "restart_team",
-                        "task_id": current["task_id"],
-                        "stop_control_id": stop["control_id"],
-                        "reason": payload.get("reason") or "Restart team requested by operator",
-                        "confirmed": True,
-                        "role": str(payload.get("role") or "").strip().upper() or None,
-                        "expected_task_version": command.get("expected_task_version"),
-                    }
-                    linked = stop.setdefault("external_commands", [])
-                    existing = next((
-                        item for item in linked if item.get("command_id") == command_id
-                    ), None)
-                    if existing is not None and existing != entry:
-                        raise ValueError("Restart command provenance differs from its Stop waiter")
-                    if existing is None:
-                        linked.append(entry)
-                    self.store._record_external_command(current, command_id)
-                    return current
+    def _has_pending_stop_writer(self, state: Mapping[str, Any]) -> bool:
+        from .cdpa_conversations import ConversationWriterLease
 
-                waiting = self.store.update(state["manifest_path"], link_restart)
-                if waiting != state:
-                    self._publish_command_state(waiting)
-                state = waiting
-                if (state.get("cleanup") or {}).get("phase") == "writer_stop_pending":
-                    return
-            bundle = self.store.replace_task_and_rewire(
-                str(state["task_id"]),
-                "Operator restarted this team. Check the predecessor's reports and request evidence before "
-                "repeating any work. Never replay an accepted or ambiguous Send or repeat completed external actions.",
-                reuse_team=False,
-                rewire_children=True,
-                incident_id=f"restart-team:{state['task_id']}",
-                restart_team=True,
+        cleanup = state.get("cleanup") if isinstance(state.get("cleanup"), Mapping) else {}
+        if (
+            str(state.get("status") or "").upper() == "STOPPED"
+            and str(cleanup.get("state") or "").upper() in {"STOP_RELEASED", "CLEARED"}
+        ):
+            return False
+        # A known target answers the presence check before reading legacy role ledgers.
+        targets = self._stop_writer_targets(state, ConversationWriterLease(self.runtime_db))
+        return bool(next(targets, None))
+
+    async def _release_predecessor_stop_wait(
+        self,
+        path: Path,
+        state: Mapping[str, Any],
+        actions: CDPATabActions,
+        scheduling_tasks: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        if (
+            str(state.get("status") or "").upper() != "WAITING"
+            or str(state.get("waiting_code") or "") != "predecessor_stop"
+        ):
+            return None
+        pred_id = str(state.get("replaces_task_id") or "").strip()
+        pred = self.store.load_task_id(pred_id) if pred_id else None
+        if pred is not None:
+            pred_cleanup = pred.get("cleanup") if isinstance(pred.get("cleanup"), Mapping) else {}
+            pred_cleanup_state = str(pred_cleanup.get("state") or "ACTIVE").upper()
+            if pred_cleanup_state == "CLEARING":
+                pred_path = Path(str(pred["manifest_path"])).resolve()
+                pred_actions = actions
+                if self._endpoint_pool is not None:
+                    pred_ep = (
+                        str(pred_cleanup.get("active_role") or "").upper()
+                        and self._execution_endpoint_id(
+                            pred, str(pred_cleanup.get("active_role") or "").upper()
+                        )
+                    ) or self._execution_endpoint_id(pred)
+                    ctx = self._endpoint_pool.contexts.get(pred_ep) if pred_ep else None
+                    if ctx is not None:
+                        pred_actions = CDPATabActions(ctx, self.config)
+                await self._continue_cleanup(pred, pred_actions, pred_path)
+                pred = self.store.load_task_id(pred_id)
+                if pred is not None:
+                    self._publish_command_state(pred)
+                pred_cleanup = (
+                    (pred or {}).get("cleanup")
+                    if isinstance((pred or {}).get("cleanup"), Mapping)
+                    else {}
+                )
+                pred_cleanup_state = str(pred_cleanup.get("state") or "ACTIVE").upper()
+            if pred is not None and pred_cleanup_state not in {"STOP_RELEASED", "CLEARED"}:
+                return dict(state)
+
+        def release_wait(current: dict[str, Any]) -> dict[str, Any]:
+            if current.get("status") != "WAITING" or current.get("waiting_code") != "predecessor_stop":
+                return current
+            current["status"] = "INBOX"
+            current["kanban_column"] = "INBOX"
+            current["active_action"] = "queued"
+            current["waiting_code"] = None
+            current["waiting_reason"] = None
+            current["waiting"] = {
+                "reason": None,
+                "waiting_on": [],
+                "stopped": [],
+                "missing": [],
+                "since": None,
+            }
+            current.setdefault("dependency_events", []).append(
+                {
+                    "at": utc_now(),
+                    "status": "RELEASED",
+                    "message": (
+                        f"Predecessor {pred_id} Stop cleanup released; replacement ready."
+                        if pred_id
+                        else "Predecessor Stop cleanup released; replacement ready."
+                    ),
+                    "predecessor_task_id": pred_id or None,
+                }
             )
-            replacement = bundle["replacement"]
-            for updated_task in (replacement, *bundle["rewired_children"]):
-                self._publish_command_state(updated_task)
-        except Exception as exc:
-            self.runtime_db.finish_command(command_id, error=sanitize_text(str(exc), max_chars=1000))
-            return
-        self.runtime_db.finish_command(
-            command_id,
-            result={"task_id": replacement["task_id"], "team": replacement["team"], "replaces_task_id": state["task_id"]},
+            return current
+
+        saved = self.store.update(path, release_wait)
+        saved, _ = self.store.refresh_scheduling(
+            path,
+            tasks=scheduling_tasks,
+            state=saved,
         )
+        self._remember_manifest(path, saved)
+        if self.registry is not None:
+            self._publish_affected(self.registry.update_task(saved, now=time.time()))
+        return saved
+
+    def _finish_team_restart(
+        self,
+        state: Mapping[str, Any],
+        command_id: str,
+        *,
+        restart_mode: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        try:
+            command = self.runtime_db.get_command(command_id)
+            payload = (command or {}).get("payload") or {}
+            if command is not None and (
+                command.get("kind") != "task_control"
+                or command.get("task_id") != state.get("task_id")
+                or payload.get("action") != "restart_team"
+                or payload.get("confirmed") is not True
+            ):
+                raise ValueError("Restart team requires a confirmed exact task_control command")
+            effective_mode = (
+                restart_mode
+                if restart_mode is not None
+                else (payload.get("restart_team_mode") or None)
+            )
+            if effective_mode is not None:
+                effective_mode = str(effective_mode).strip().lower()
+            effective_reason = str(
+                reason
+                or payload.get("reason")
+                or "Restart team requested by operator"
+            )
+            existing_replacement = next(
+                (
+                    item
+                    for item in self.store.discover()
+                    if item.get("replaces_task_id") == state.get("task_id")
+                ),
+                None,
+            )
+            if existing_replacement is not None:
+                replacement = existing_replacement
+                children = [
+                    item
+                    for item in self.store.discover()
+                    if replacement["task_id"] in (item.get("depends_on_task_ids") or [])
+                ]
+                has_active_writer = (
+                    str(replacement.get("status") or "").upper() == "WAITING"
+                    and str(replacement.get("waiting_code") or "") == "predecessor_stop"
+                )
+            else:
+                try:
+                    with self.store.task_run_lock(state["manifest_path"], blocking=False):
+                        latest = self.store.load(state["manifest_path"])
+                        has_active_writer = self._has_pending_stop_writer(latest)
+                        bundle = self.store.replace_task_and_rewire(
+                            str(latest["task_id"]),
+                            "Operator restarted this team. Never replay an accepted or ambiguous Send or repeat completed external actions.",
+                            reuse_team=False,
+                            rewire_children=True,
+                            incident_id=f"restart-team:{latest['task_id']}",
+                            restart_team=True,
+                            restart_mode=effective_mode,
+                            stop_target_for_restart=True,
+                            has_active_writer_for_restart=has_active_writer,
+                            restart_stop_reason=effective_reason,
+                            restart_command_id=command_id,
+                        )
+                except BlockingIOError:
+                    self.runtime_db.requeue_command(command_id)
+                    return
+                replacement = bundle["replacement"]
+                children = bundle["rewired_children"]
+            for updated_task in (replacement, *children):
+                self._publish_command_state(updated_task)
+            self.runtime_db.finish_command(
+                command_id,
+                result={
+                    "task_id": replacement["task_id"],
+                    "team": replacement["team"],
+                    "replaces_task_id": state["task_id"],
+                    "waiting_for_predecessor_stop": has_active_writer,
+                },
+            )
+            updated_parent = self.store.load_task_id(str(state["task_id"]))
+            if updated_parent is not None:
+                self._publish_command_state(updated_parent)
+                self._sync_control_commands(updated_parent)
+        except Exception as exc:
+            self.runtime_db.finish_command(
+                command_id, error=sanitize_text(str(exc), max_chars=1000)
+            )
+            return
 
     def _sync_control_commands(self, state: Mapping[str, Any]) -> None:
         if not self.runtime_db.path.exists():
@@ -13918,18 +15357,6 @@ class CDPAWorker:
                 if command is None or command.get("status") not in {"queued", "running"}:
                     continue
                 if status == "applied":
-                    if command["payload"].get("action") == "restart_team" and control.get("action") in {"stop", "stop_at_boundary"}:
-                        try:
-                            restart_state = self._command_replay_state(command)
-                            if restart_state is None or restart_state.get("task_id") != state.get("task_id"):
-                                raise RuntimeError("Restart command provenance does not own this Stop")
-                        except Exception as exc:
-                            self.runtime_db.require_command_recovery(
-                                command_id, error=sanitize_text(str(exc), max_chars=1000),
-                            )
-                            continue
-                        self._finish_team_restart(restart_state, command_id)
-                        continue
                     self.runtime_db.finish_command(
                         command_id,
                         result=result,
@@ -14150,6 +15577,13 @@ class CDPAWorker:
                 if scheduling_changed and not control_in_flight:
                     return state
                 if state.get("status") == "WAITING" and not control_in_flight:
+                    if str(state.get("waiting_code") or "") == "predecessor_stop":
+                        return await self._release_predecessor_stop_wait(
+                            path,
+                            state,
+                            CDPATabActions(browser_context, self.config),
+                            scheduling_tasks,
+                        )
                     resumed = self._resume_provider_continuation(path, state)
                     if resumed is None:
                         resumed = self._resume_teamtask_continuation(
@@ -14159,6 +15593,7 @@ class CDPAWorker:
                 if (
                     endpoint_id is not None
                     and not is_independent_task(state)
+                    and state.get("status") not in TERMINAL
                     and state.get("endpoint_pinned") is False
                 ):
                     # The scheduler's lease is not durable. Persist first
@@ -14200,6 +15635,8 @@ class CDPAWorker:
                         json.dumps(state, ensure_ascii=False, default=str)
                     )
                 if endpoint_id is not None and not self._prepare_execution_endpoint(state, endpoint_id):
+                    if state.get("status") in TERMINAL:
+                        return state
                     if not self._prepare_cross_endpoint_recovery(
                         state,
                         endpoint_id,
@@ -14333,6 +15770,13 @@ class CDPAWorker:
                         str(state.get("team") or ""),
                         exclude_task_id=str(state.get("task_id") or ""),
                     )
+                    if retrospective_in_progress(state):
+                        return await self._advance_post_done_retrospective(
+                            state,
+                            path,
+                            actions,
+                            queued_team_work=queued_team_work,
+                        )
                     if (
                         not state.get("cleanup", {}).get("cleared_at")
                         and self._cleanup_retry_due(state.get("cleanup", {}))
@@ -14476,7 +15920,7 @@ class CDPAWorker:
                             code="hop_state_unknown",
                             retryable=False,
                         )
-                except ProviderChallengeError as exc:
+                except (ProviderChallengeError, FreshPageLoginRequiredError) as exc:
                     if is_cdp_disconnect(exc):
                         raise
                     self._block_provider_challenge(state, exc)
@@ -14549,6 +15993,22 @@ class CDPAWorker:
                 block_code = _role_ownership_block_code(exc)
                 if isinstance(exc, ModelVerificationError):
                     block_code = "model_verification_blocked"
+                    if getattr(exc, "retryable", True):
+                        hop = _active_hop(state)
+                        gate_retries = int(hop.get("model_gate_retries") or 0)
+                        if gate_retries < 2:
+                            hop["model_gate_retries"] = gate_retries + 1
+                            hop.setdefault("wait", {})["pre_send_retry_at"] = (
+                                datetime.now(timezone.utc) + timedelta(seconds=4)
+                            ).isoformat()
+                            state["status"] = "RUNNING"
+                            state["active_action"] = "queued"
+                            saved = self._persist_transport_result(
+                                path, failure_baseline, state
+                            )
+                            state.clear()
+                            state.update(saved)
+                            return saved
                 self._block(
                     state,
                     f"{type(exc).__name__}: {exc}",
@@ -14932,7 +16392,215 @@ class CDPAWorker:
             seeded = True
         return seeded
 
+    def _update_retrospective_state(
+        self,
+        path: Path,
+        mutate: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        def apply(current: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(current.get("retrospective"), dict):
+                mutate(current)
+            return current
+
+        saved = self.store.update(path, apply)
+        self._remember_manifest(path, saved)
+        return saved
+
+    async def _advance_post_done_retrospective(
+        self,
+        state: dict[str, Any],
+        path: Path,
+        actions: CDPATabActions,
+        *,
+        queued_team_work: bool,
+    ) -> dict[str, Any]:
+        """Run one bounded PLAN retrospective turn after DONE and save centralized feedback."""
+        def finish_retro(
+            final_status: str,
+            *,
+            outcome: str | None = None,
+            report_path: Path | None = None,
+            error: str | None = None,
+        ) -> dict[str, Any]:
+            now = utc_now()
+
+            def apply(current: dict[str, Any]) -> None:
+                retro = current["retrospective"]
+                retro["status"] = final_status
+                retro["completed_at"] = now
+                if outcome is not None:
+                    retro["outcome"] = outcome
+                if report_path is not None:
+                    retro["report_path"] = str(report_path)
+                retro["error"] = error
+                current["last_role_activity_at"] = now
+
+            return self._update_retrospective_state(path, apply)
+
+        if queued_team_work:
+            return finish_retro("skipped", error="skipped due to queued same-team work")
+
+        retro = dict(state.get("retrospective") or {})
+        retro_status = str(retro.get("status") or "").lower()
+        if retro_status not in {"pending", "waiting"}:
+            return state
+
+        started_anchor = parse_time(retro.get("sent_at") or retro.get("created_at"))
+        if (
+            started_anchor is not None
+            and (datetime.now(timezone.utc) - started_anchor).total_seconds() >= RETROSPECTIVE_TIMEOUT_SECONDS
+        ):
+            return finish_retro("failed", error="retrospective timeout exceeded")
+
+        try:
+            acquired = await actions.locate_owned(state, "PLAN")
+            if (
+                acquired is None
+                and state.get("conversation_mode") != "temporary"
+                and (state.get("roles") or {}).get("PLAN", {}).get("page_url")
+            ):
+                try:
+                    acquired = await actions.reopen(state, "PLAN", foreground=False)
+                except Exception:
+                    acquired = None
+            if acquired is None:
+                return finish_retro("skipped", error="PLAN tab unavailable after DONE")
+
+            acquired.client.model_effort_gate_required = bool(self.config.model_effort_gate_required)
+            acquired.client.model_catalog = self.config.model_catalog
+            acquired.client.target_model = str(state.get("model_preference") or self.config.default_model)
+            acquired.client.target_effort = str(state.get("thinking_effort") or self.config.default_thinking_effort)
+            acquired.client.temporary_chat = state.get("conversation_mode") == "temporary"
+
+            snapshot = await acquired.client.assert_ownership()
+            if retro_status == "pending":
+                if snapshot.stop_visible:
+                    return state
+                if snapshot.manual_input_pending or snapshot.composer_text.strip() or snapshot.attachment_markers:
+                    return finish_retro("skipped", error="manual composer input preserved")
+
+                prompt = build_retrospective_prompt(state)
+                block = DurableSendBlock(
+                    prompt,
+                    ledger_path=str(retro["ledger_path"]),
+                    source_context={
+                        "task_id": state["task_id"],
+                        "team": state["team"],
+                        "kind": "post_done_retrospective",
+                        "manifest": state["manifest_path"],
+                    },
+                    request_id=str(retro["request_id"]),
+                    render_request_marker=False,
+                    wait_for_response=False,
+                    require_existing_conversation_baseline=True,
+                    response_timeout_ms=None,
+                    max_attempts=1,
+                    recovery_reload=False,
+                    preserve_manual_input=True,
+                )
+                output = await self._run_automated_send(
+                    lambda: block.run(WorkflowContext(acquired.client))
+                )
+                if isinstance(output.get("response"), Mapping) and str(output["response"].get("text") or "").strip():
+                    response_text = str(output["response"]["text"])
+                    now = utc_now()
+                    report_path, outcome = record_retrospective_feedback(
+                        state,
+                        response_text=response_text,
+                        plans_root=self.config.plans_root,
+                        central_report_path=self.config.retrospective_feedback_path,
+                        now=now,
+                    )
+                    return finish_retro("completed", outcome=outcome, report_path=report_path)
+
+                sent_now = utc_now()
+
+                def mark_waiting(current: dict[str, Any]) -> None:
+                    r = current["retrospective"]
+                    r["status"] = "waiting"
+                    r["sent_at"] = sent_now
+                    r["receipt"] = output.get("receipt")
+                    current["last_role_activity_at"] = sent_now
+
+                return self._update_retrospective_state(path, mark_waiting)
+
+            raw_receipt = retro.get("receipt")
+            if not isinstance(raw_receipt, Mapping):
+                return finish_retro("failed", error="missing retrospective receipt")
+            receipt = SendReceipt.from_dict(raw_receipt)
+            if not receipt.user_message_id and not receipt.user_turn_id:
+                assistant = current_assistant(snapshot.messages, receipt.baseline)
+            else:
+                assistant, _err = bound_assistant_for_receipt(snapshot.messages, receipt)
+            reply_text = str(getattr(assistant, "text", "") or "").strip() if assistant is not None else ""
+            if snapshot.stop_visible or not reply_text:
+                if retro.get("candidate_since"):
+                    def clear_candidate(current: dict[str, Any]) -> None:
+                        current["retrospective"]["candidate_fingerprint"] = ""
+                        current["retrospective"]["candidate_since"] = None
+
+                    return self._update_retrospective_state(path, clear_candidate)
+                return state
+
+            fingerprint = hashlib.sha256(reply_text.encode("utf-8")).hexdigest()
+            candidate_since = parse_time(retro.get("candidate_since"))
+            if retro.get("candidate_fingerprint") != fingerprint or candidate_since is None:
+                now = utc_now()
+
+                def record_candidate(current: dict[str, Any]) -> None:
+                    current["retrospective"]["candidate_fingerprint"] = fingerprint
+                    current["retrospective"]["candidate_since"] = now
+
+                return self._update_retrospective_state(path, record_candidate)
+
+            if (datetime.now(timezone.utc) - candidate_since).total_seconds() < RETROSPECTIVE_CANDIDATE_STABLE_SECONDS:
+                return state
+
+            now = utc_now()
+            report_path, outcome = record_retrospective_feedback(
+                state,
+                response_text=reply_text,
+                plans_root=self.config.plans_root,
+                central_report_path=self.config.retrospective_feedback_path,
+                now=now,
+            )
+            try:
+                ledger = RequestLedger(str(retro["ledger_path"]))
+                ledger.update(
+                    str(retro["request_id"]),
+                    status=RequestStatus.COMPLETED,
+                    response=assistant.to_dict(),
+                    error=None,
+                )
+            except Exception:
+                pass
+            return finish_retro("completed", outcome=outcome, report_path=report_path)
+        except Exception as exc:
+            if is_cdp_disconnect(exc):
+                raise
+            return finish_retro("failed", error=sanitize_exception(exc))
+
+    def _maybe_activate_periodic_evolution(self, *, has_connected_browser: bool) -> set[str]:
+        if not has_connected_browser or not self.config.evolution_enabled or self.registry is None:
+            return set()
+        created = maybe_schedule_periodic_self_evolution(
+            config=self.config,
+            store=self.store,
+            existing_tasks=self.registry.tasks_by_id.values(),
+        )
+        if created is None:
+            return set()
+        self._remember_manifest(Path(str(created["manifest_path"])), created)
+        affected = set(self.registry.update_task(created, now=time.time()))
+        self._publish_affected(affected)
+        return affected
+
     def _activate_independent_agents(self) -> set[str]:
+        changed = self._claim_independent_events()
+        self._publish_affected(changed)
+        return changed
+
+    def _claim_independent_events(self) -> set[str]:
         if not self.config.independent_activation_enabled:
             return set()
         if self.registry is None:
@@ -14966,7 +16634,6 @@ class CDPAWorker:
                 continue
             changed.update(self.registry.update_task(saved, now=time.time()))
             tasks = list(self.registry.tasks_by_id.values())
-        self._publish_affected(changed)
         return changed
 
     async def _close_idle_independent_tabs(
@@ -15050,7 +16717,6 @@ class CDPAWorker:
             saved = self.store.update(path, record_closed)
             if saved != snapshot:
                 changed.update(self.registry.update_task(saved, now=current_epoch))
-        self._publish_affected(changed)
         return changed
 
     def hydrate_runtime(
@@ -15192,6 +16858,7 @@ class CDPAWorker:
                 latest_independent[agent_key] = task
         runtime_tasks.extend(latest_independent.values())
         with self._registry_publication_lock:
+            previous_registry = self.registry if not startup and not self.runtime_degraded else None
             if self._startup_command_states:
                 startup_states = dict(self._startup_command_states)
                 task_positions = {
@@ -15218,21 +16885,20 @@ class CDPAWorker:
             ]
             for path, task in runtime_records:
                 self._remember_manifest(path, task)
-            self.registry = CDPARuntimeRegistry.hydrate(
+            registry = CDPARuntimeRegistry.hydrate(
                 runtime_tasks,
                 now=time.time(),
                 cleanup_idle_seconds=self.config.cleanup_terminal_idle_seconds,
             )
-            self._startup_command_states.clear()
-        # Re-snapshot and publish under the same publication lock. A startup
-        # command may update the registry after hydrate() releases its initial
-        # merge lock; publishing an earlier local snapshot after that command
-        # would overwrite the newer command projection.
-        with self._registry_publication_lock:
-            if self.registry is None:
-                raise RuntimeError("runtime registry disappeared during hydrate")
+            registry.catalog_revision = (
+                self.registry.catalog_revision if self.registry is not None
+                else self.runtime_db.task_projection_catalog_revision()
+            ) + 1
+            registry.catalog_history = tuple(
+                task for task in tasks if task["task_id"] not in registry.tasks_by_id
+            )
             runtime_tasks = [
-                dict(task) for task in self.registry.tasks_by_id.values()
+                dict(task) for task in registry.tasks_by_id.values()
             ]
             runtime_by_id = {
                 str(task.get("task_id") or ""): task for task in runtime_tasks
@@ -15249,19 +16915,86 @@ class CDPAWorker:
                     projection_context.append(task)
             waiting_order = build_waiting_order(runtime_tasks)
             maintenance_evidence = self._writer_maintenance_evidence(runtime_tasks)
-            projections = [
-                build_task_projection(
-                    task,
-                    tasks=projection_context,
-                    waiting_order=waiting_order,
-                    repository_allowed_roots=self.config.repository_allowed_roots,
-                    writer_maintenance_evidence=maintenance_evidence,
+            history = {
+                str(task["task_id"]): task for task in projection_context
+                if task["task_id"] not in runtime_by_id
+            }
+            projection_ids = set(runtime_by_id)
+            browser = self._browser_projection or {}
+            pending = self._pending_projection_rows.copy()
+            catalog_pending = {row for row in pending if isinstance(row[1], _CatalogProjectionRetry)}
+            if previous_registry is not None:
+                previous = {
+                    **previous_registry.tasks_by_id,
+                    **{task["task_id"]: task for task in previous_registry.catalog_history},
+                }
+                current = {**runtime_by_id, **history}
+                changed = {
+                    task_id for task_id in previous.keys() | current.keys()
+                    if previous.get(task_id) != current.get(task_id)
+                }
+                changed.update(previous_registry.tasks_by_id.keys() ^ runtime_by_id.keys())
+                projection_ids = self._projection_readers(
+                    changed, changed, runtime_tasks, previous=previous, current=current,
+                    previous_immutable=previous_registry.immutable_task_ids, registry=registry,
                 )
-                for task in runtime_tasks
-            ]
-            self.runtime_db.replace_task_projections(
-                projections, catalog=catalog
-            )
+                for task_id in changed:
+                    projection_ids.update(previous_registry.affected_by(task_id))
+                previous_tasks = list(previous_registry.tasks_by_id.values())
+                queue_ids = browser_queue_task_ids(runtime_tasks)
+                if queue_ids != browser_queue_task_ids(previous_tasks):
+                    projection_ids.update(queue_ids)
+                previous_waiting = build_waiting_order(previous_tasks)
+                projection_ids.update(
+                    task_id for task_id in waiting_order
+                    if waiting_order[task_id] != previous_waiting.get(task_id)
+                )
+                # Retrying an earlier change does not make it a new input revision.
+                registry.projection_input_revisions = {
+                    task_id: previous_registry.projection_input_revisions.get(
+                        task_id, previous_registry.catalog_revision,
+                    )
+                    for task_id in runtime_by_id.keys() - projection_ids
+                }
+                # The registry already reflects changes from rejected catalog writes.
+                projection_ids.update(task_id for task_id, _ in catalog_pending)
+                projection_ids.intersection_update(runtime_by_id)
+            # Inventory can read this installation while catalog SQL is in flight.
+            self.registry = registry
+            self._startup_command_states.clear()
+            try:
+                projections = TaskProjectionBatch([
+                    build_task_projection(
+                        task,
+                        tasks=projection_context,
+                        waiting_order=waiting_order,
+                        browser_pages=browser.get("pages", ()),
+                        browser_connected=browser.get("connected"),
+                        endpoint_connected=browser.get("endpoint_connected"),
+                        repository_allowed_roots=self.config.repository_allowed_roots,
+                        writer_maintenance_evidence=maintenance_evidence,
+                    )
+                    for task in runtime_tasks
+                    if task["task_id"] in projection_ids
+                ], registry.catalog_revision, registry.projection_input_revisions)
+                if previous_registry is None:
+                    self.runtime_db.replace_task_projections(projections, catalog=catalog)
+                else:
+                    self.runtime_db.replace_task_projections(
+                        projections, catalog=catalog, retained_task_ids=set(runtime_by_id),
+                    )
+            except BaseException:
+                if previous_registry is not None:
+                    failure = _CatalogProjectionRetry(registry.catalog_revision)
+                    self._pending_projection_rows.update((task_id, failure) for task_id in projection_ids)
+                    # The replacement token covers all captured retries still
+                    # live in this registry. Removed IDs have no work to retry.
+                    self._pending_projection_rows.difference_update(catalog_pending)
+                raise
+            self._pending_projection_rows.difference_update({
+                row for row in pending
+                if (row in catalog_pending or row[0] in projection_ids) and row[0] not in projections.skipped_ids
+            })
         self.runtime_degraded = False
         self._runtime_ready = True
         self._publish_agents(runtime_tasks)
@@ -15336,16 +17069,29 @@ class CDPAWorker:
     def _publish_dashboard_actions(self) -> None:
         if self.registry is None:
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        browser = self._browser_projection or {}
-        self.runtime_db.put_snapshot(
-            "dashboard_actions",
-            build_dashboard_actions(
-                tasks,
-                browser_pages=browser.get("pages", ()),
-                browser_connected=browser.get("connected"),
-            ),
-        )
+        for _ in range(2):
+            tasks = list(self.registry.tasks_by_id.values())
+            browser = self._browser_projection or {}
+            resume_candidates = [
+                task for task in tasks
+                if not is_independent_task(task)
+                and str(task.get("status") or "INBOX").upper() in {"INBOX", "RUNNING"}
+            ]
+            self.runtime_db.put_snapshot(
+                "dashboard_actions",
+                build_dashboard_actions(
+                    tasks,
+                    browser_pages=browser.get("pages", ()),
+                    browser_connected=browser.get("connected"),
+                ),
+            )
+            # A command can reach SQLite last with actions built before browser adoption.
+            if projection_browser_key(browser, resume_candidates, availability_only=True) == (
+                projection_browser_key(
+                    self._browser_projection or {}, resume_candidates, availability_only=True,
+                )
+            ):
+                return
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -15510,7 +17256,7 @@ class CDPAWorker:
                 waiting_order = build_waiting_order([snapshot])
                 maintenance_evidence = self._writer_maintenance_evidence([snapshot])
                 self.runtime_db.upsert_task_projections(
-                    [
+                    TaskProjectionBatch([
                         build_task_projection(
                             snapshot,
                             tasks=[snapshot],
@@ -15521,11 +17267,11 @@ class CDPAWorker:
                             repository_allowed_roots=self.config.repository_allowed_roots,
                             writer_maintenance_evidence=maintenance_evidence,
                         )
-                    ]
+                    ], self.runtime_db.task_projection_catalog_revision())
                 )
                 return
             affected = self.registry.update_task(snapshot, now=time.time())
-        self._publish_affected(affected)
+        self._publish_affected(affected, recheck_browser=True)
         self._publish_agents()
 
     def _command_replay_state(
@@ -15559,6 +17305,14 @@ class CDPAWorker:
             for state in candidates
             if command_id in state.get("applied_command_ids", [])
         ]
+        if kind == "task_control" and payload.get("action") == "restart_team" and task_id and candidates:
+            if any(command_id in state.get("applied_command_ids", []) for state in candidates):
+                replacement = next((
+                    item for item in self.store.discover()
+                    if item.get("replaces_task_id") == task_id and item.get("replacement_incident_id") == f"restart-team:{task_id}"
+                ), None)
+                if replacement is not None:
+                    return replacement
         if not proven and kind == "task_control" and payload.get("action") == "restart_team" and task_id:
             replacement = next((
                 item for item in self.store.discover()
@@ -15903,7 +17657,6 @@ class CDPAWorker:
         try:
             self._check_stopped_writer_runtime()
             command = self.runtime_db.get_command(command_id)
-            payload = command["payload"]
             task_id = str(command.get("task_id") or "")
             current = self._command_task_state(task_id)
             if current is None:
@@ -15915,34 +17668,9 @@ class CDPAWorker:
                 observation_deadline = time.monotonic() + 45.0
                 async with asyncio.timeout(45.0):
                     with self.store.stopped_writer_evidence_guard(path) as (state, immutable, records):
-                        binding = owner.get_binding(str(payload.get("binding_id") or ""))
-                        cleanup = state.get("cleanup") or {}
-                        stops = [item for item in state.get("controls") or []
-                                 if item.get("control_id") == payload.get("stop_control_id")]
-                        stop = stops[0] if len(stops) == 1 else {}
-                        if (
-                            command.get("kind") != "reconcile_stopped_writer"
-                            or command.get("status") != "running"
-                            or type(command.get("expected_task_version")) is not int
-                            or command["expected_task_version"] != self.runtime_db.get_task_version(task_id)
-                            or state.get("task_id") != task_id
-                            or state.get("conversation_mode") != "persistent"
-                            or cleanup.get("state") != "CLEARING"
-                            or cleanup.get("phase") != "writer_stop_pending"
-                            or cleanup.get("stop_control_id") != payload.get("stop_control_id")
-                            or stop.get("action") != "stop" or stop.get("status") != "applied"
-                            or stop.get("command_state") != "APPLIED"
-                            or stop.get("confirmed") is not True or stop.get("origin") != "operator"
-                            or not stop.get("external_command_id")
-                            or (stop.get("command") or {}).get("task_id") != task_id
-                            or (stop.get("result") or {}).get("writer_cleanup_pending") is not True
-                            or binding.get("task_id") != task_id
-                            or binding.get("binding_status") not in {"active", "blocked", "idle"}
-                            or binding.get("provider_id") != "chatgpt_web"
-                            or binding.get("temporary_chat") is not False
-                            or any(binding.get(key) != payload.get(key) for key in ("endpoint_id", "endpoint_cdp_url"))
-                        ):
-                            raise ConversationLeaseError("STOPPED_WRITER_PROOF_REQUIRED", "the original stopped writer admission no longer matches")
+                        payload, binding = owner.check_stopped_writer_admission(
+                            command_id, task=state, immutable_task=immutable, request_records=records,
+                        )
                         initial_task = owner._stopped_writer_digest(state)
                         initial_ledger = owner._stopped_writer_digest(records)
                     await self._acquire_endpoint_admission(
@@ -16987,6 +18715,8 @@ class CDPAWorker:
                         conversation_url=payload.get("conversation_url") or None,
                         start_role=payload.get("start_role") or None,
                         external_command_id=command_id,
+                        model_preference=payload.get("model_preference"),
+                        thinking_effort=payload.get("thinking_effort"),
                     )
                 self._publish_command_state(state)
                 result = {"task_id": task_id, "status": state.get("status")}
@@ -17358,10 +19088,13 @@ class CDPAWorker:
                     eligibility = workflow_control_eligibility(current, action)
                     if payload.get("confirmed") is not True or not eligibility["eligible"]:
                         raise ValueError(eligibility.get("reason") or "Restart team requires confirmation")
-                    if current.get("status") == "STOPPED":
-                        self._finish_team_restart(current, command_id)
-                        return self.runtime_db.get_command(command_id)
-                    action = "stop"
+                    self._finish_team_restart(
+                        current,
+                        command_id,
+                        restart_mode=payload.get("restart_team_mode"),
+                        reason=payload.get("reason"),
+                    )
+                    return self.runtime_db.get_command(command_id)
                 if action == "stop_at_boundary":
                     latest = self.store.load(current["manifest_path"])
                     eligibility = workflow_control_eligibility(latest, action)
@@ -17521,37 +19254,498 @@ class CDPAWorker:
             self._command_loop_ready = False
             self._publish_heartbeat(force=True)
 
-    def _publish_browser_projection(self, projection: Mapping[str, Any]) -> None:
+    def _live_pending_projection_rows(self) -> set[tuple[str, object]]:
+        registry = self.registry
+        if registry is None:
+            return set()
+        return {
+            row for row in self._pending_projection_rows.copy()
+            if row[0] in registry.tasks_by_id
+        }
+
+    def _publish_browser_projection(
+        self, projection: Mapping[str, Any], *, defer_rows: bool = False
+    ) -> None:
         normalized = dict(projection)
         previous = self._browser_projection
-        if normalized == previous:
+        if normalized != previous or self._live_pending_projection_rows():
+            self.runtime_db.put_snapshot("browser", normalized)
+            self._browser_projection = normalized
+        else:
+            normalized = previous
+        if not defer_rows:
+            self._publish_browser_projection_rows(normalized)
+
+    def _publish_browser_projection_rows(
+        self, normalized: Mapping[str, Any] | None, *, budgeted: bool = False
+    ) -> None:
+        registry = self.registry
+        if registry is None or normalized is None:
             return
-        self._browser_projection = normalized
-        self.runtime_db.put_snapshot("browser", normalized)
-        if self.registry is None:
+        has_pending = bool(self._live_pending_projection_rows())
+        deferred = self._projection_deferred_ids.intersection(registry.tasks_by_id)
+        if normalized is self._projection_inventory_observation and not (deferred or has_pending):
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        waiting_order = build_waiting_order(tasks)
-        maintenance_evidence = self._writer_maintenance_evidence(tasks)
-        self.runtime_db.upsert_task_projections(
-            [
-                build_task_projection(
-                    task,
-                    tasks=tasks,
-                    waiting_order=waiting_order,
-                    browser_pages=normalized.get("pages", ()),
-                    browser_connected=normalized.get("connected"),
-                    endpoint_connected=normalized.get("endpoint_connected"),
-                    repository_allowed_roots=self.config.repository_allowed_roots,
-                    writer_maintenance_evidence=maintenance_evidence,
-                )
-                for task in tasks
-            ]
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs(registry)
+        pages = normalized.get("pages", ())
+        page_index = self._projection_page_index(pages)
+        endpoints = copy.deepcopy(normalized.get("endpoint_connected"))
+        task_ids = frozenset(str(task.get("task_id") or "") for task in tasks)
+        # Inputs that every task reads and that cannot be narrowed: a change forces
+        # an all-task rebuild. Everything else is diffed per task, per endpoint,
+        # per page or per queue in _incremental_projection_ids. The snapshot's own
+        # observed_at/page_count are deliberately excluded.
+        global_key = (
+            normalized.get("connected"),
+            tuple(str(root) for root in self.config.repository_allowed_roots),
         )
-        self._publish_dashboard_actions()
+        # Registry updates replace task dicts, so (id, updated_at) with the
+        # retained references identifies a changed manifest cheaply.
+        task_keys = {
+            str(task.get("task_id") or ""): (id(task), task.get("updated_at"))
+            for task in tasks
+        }
+        maintenance, maintenance_basis = self._maintenance_projection_results(
+            tasks, maintenance_evidence, task_keys
+        )
+        maintenance_failed = maintenance is None
+        if maintenance is None:
+            maintenance = self._projection_maintenance
+        now = time.monotonic()
+        queue_ids = browser_queue_task_ids(tasks)
+        stale_ids: list[str] = []
+        projection_ids = (
+            self._incremental_projection_ids(
+                tasks, waiting_order, task_ids, task_keys, endpoints, maintenance,
+                page_index, queue_ids, maintenance_failed=maintenance_failed,
+            )
+            if global_key == self._projection_global_key
+            else None
+        )
+        if projection_ids is None:
+            projection_ids = set(task_ids)
+            self._projection_projected_at = {
+                task_id: at
+                for task_id, at in self._projection_projected_at.items()
+                if task_id in projection_ids
+            }
+        else:
+            projection_ids.update(deferred)
+            stale_ids = self._stale_projection_ids(tasks, now, exclude=projection_ids)
+        self._projection_inventory_observation = normalized
+        self._projection_global_key = global_key
+        self._projection_task_keys = task_keys
+        self._projection_task_refs = tasks
+        self._projection_task_ids = task_ids
+        self._projection_pages = page_index
+        self._projection_waiting_order = waiting_order
+        self._projection_queue_ids = queue_ids
+        self._projection_endpoints = endpoints
+        self._projection_maintenance = maintenance
+        self._projection_maintenance_basis = maintenance_basis
+        self._projection_immutable_ids = set(registry.immutable_task_ids)
+        if not (projection_ids or stale_ids or has_pending):
+            return
+        if budgeted:
+            self._projection_deferred_ids = projection_ids
+        refreshed = self._upsert_task_projections(
+            registry, tasks, waiting_order, maintenance_evidence, projection_ids,
+            browser_pages=pages,
+            browser_connected=normalized.get("connected"),
+            endpoint_connected=normalized.get("endpoint_connected"),
+            stale_ids=stale_ids,
+            budgeted=budgeted,
+        )
+        if refreshed:
+            self._publish_dashboard_actions()
+        self._projection_deferred_ids.difference_update(refreshed)
+
+    def _maintenance_projection_results(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        evidence: Any,
+        task_keys: Mapping[str, tuple[int, Any]],
+    ) -> tuple[
+        dict[str, dict[str, Any]] | None, tuple[str, dict[str, Any]] | None
+    ]:
+        """Per-task maintenance results and the cache basis they were computed for.
+
+        The basis is returned, not stored: the caller commits it together with the
+        adopted map, so an exception before adoption cannot leave a basis that
+        claims an evidence the held map was not computed for.
+
+        Results are reused while their inputs are unchanged. The result of each
+        STOPPED task depends only on its own task dict (the identity key) and on the
+        evidence, so an identical evidence and an unchanged STOPPED key set reproduce
+        the previous map. Evidence identity is its type-preserving JSON text: Python equality would alias True, 1 and 1.0,
+        which the proof projection tells apart. Evidence that does not serialize
+        is never cached. None means the computation failed: the caller keeps the
+        old map, marks the basis failed and rebuilds every STOPPED task now and on
+        the next publish.
+        """
+        stopped = {
+            task_id: task_keys[task_id]
+            for task_id in (
+                str(task.get("task_id") or "") for task in tasks if task.get("status") == "STOPPED"
+            )
+        }
+        try:
+            canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError):
+            canonical = None
+        basis = self._projection_maintenance_basis
+        if canonical is not None and basis is not None and basis[1] == stopped and basis[0] == canonical:
+            return self._projection_maintenance, basis
+        try:
+            result = writer_maintenance_projections(tasks, evidence)
+        except Exception as exc:
+            print(
+                f"cdpa-worker: writer maintenance projection failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return None, _MAINTENANCE_FAILED_BASIS
+        return result, None if canonical is None else (canonical, stopped)
+
+    def _incremental_projection_ids(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        waiting_order: Any,
+        task_ids: frozenset[str],
+        task_keys: Mapping[str, tuple[int, Any]],
+        endpoints: Any,
+        maintenance: Mapping[str, Any],
+        page_index: Mapping[str, Any],
+        queue_ids: tuple[str, ...],
+        *,
+        maintenance_failed: bool = False,
+    ) -> set[str] | None:
+        """Tasks whose projection can differ from the last publish, or None for all.
+
+        None (an all-task rebuild) is kept where narrowing is not provable:
+        a removed task, and endpoint_connected switching between None and a
+        mapping (every task's page fallback and online state changes).
+        """
+        if self._projection_task_ids - task_ids:
+            return None
+        changed_endpoints = self._changed_endpoints(self._projection_endpoints, endpoints)
+        if changed_endpoints is None:
+            return None
+        changed = {
+            task_id
+            for task_id, key in task_keys.items()
+            if self._projection_task_keys.get(task_id) != key
+        }
+        explicit = self._projection_readers(
+            changed, task_ids - self._projection_task_ids, tasks
+        )
+        # build_task_projection reads the global maintenance evidence only through
+        # the per-task writer_maintenance result, so that result is the key.
+        explicit |= {
+            task_id
+            for task_id in maintenance.keys() | self._projection_maintenance.keys()
+            if maintenance.get(task_id) != self._projection_maintenance.get(task_id)
+        }
+        if changed_endpoints:
+            explicit |= {
+                str(task.get("task_id") or "")
+                for task in tasks
+                if task_lookup_endpoints(task) & changed_endpoints
+            }
+        # A failed recompute rebuilt the STOPPED rows from the evidence while the
+        # held map stayed old, so the next publish must rebuild them again even if
+        # its own map equals the held one.
+        if maintenance_failed or self._projection_maintenance_basis is _MAINTENANCE_FAILED_BASIS:
+            explicit |= {
+                str(task.get("task_id") or "") for task in tasks if task.get("status") == "STOPPED"
+            }
+        explicit |= self._tasks_referencing_pages(
+            self._changed_page_ids(self._projection_pages, page_index), tasks
+        )
+        # build_task_projection reads waiting_order only for WAITING tasks. Page,
+        # endpoint and maintenance rebuilds leave a WAITING task's order alone, so
+        # only the order diff and identity-changed WAITING tasks matter here.
+        include_waiting = waiting_order != self._projection_waiting_order or any(
+            self._is_waiting(self.registry.tasks_by_id.get(task_id)) for task_id in changed
+        )
+        return self._projection_ids(
+            tasks, explicit, queue_ids=queue_ids, include_waiting=include_waiting
+        )
+
+    @staticmethod
+    def _changed_endpoints(old: Any, new: Any) -> set[str] | None:
+        """Endpoint ids added, removed or flipped; None when the kind changed."""
+        if old == new:
+            return set()
+        if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+            return None
+        return {
+            endpoint for endpoint in old.keys() | new.keys()
+            if (endpoint in old, bool(old.get(endpoint))) != (endpoint in new, bool(new.get(endpoint)))
+        }
+
+    def _projection_readers(
+        self,
+        changed: set[str],
+        added: set[str],
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        previous: Mapping[str, Mapping[str, Any]] | None = None,
+        current: Mapping[str, Mapping[str, Any]] | None = None,
+        previous_immutable: set[str] | None = None,
+        registry: CDPARuntimeRegistry | None = None,
+    ) -> set[str]:
+        """changed ids plus every task whose projection reads one of them.
+
+        Cross-task reads of build_task_projection (task X reads task Y):
+        - dependency parents (child reads parent) and the team, continuation and
+          replacement-child relations: registry.affected_by, the set update_task
+          returns to _publish_affected;
+        - the replacement child (replaced reads replacer), the reverse of
+          affected_by: the immutable-set change plus replaces_task_id;
+        - the same independent agent_key (every generation's history);
+        - a task id named in waiting_reason text (only a new id can appear late).
+        Queue order and waiting order are diffed separately.
+        """
+        registry = self.registry if registry is None else registry
+        if previous is None:
+            previous = {str(task.get("task_id") or ""): task for task in self._projection_task_refs}
+        if current is None:
+            current = registry.tasks_by_id
+        if previous_immutable is None:
+            previous_immutable = self._projection_immutable_ids
+        ids = set(changed)
+        agent_keys: set[str] = set()
+        for task_id in changed:
+            ids |= registry.affected_by(task_id)
+            for task in (current.get(task_id), previous.get(task_id)):
+                if task is None:
+                    continue
+                replaced = str(task.get("replaces_task_id") or "").strip()
+                if replaced:
+                    ids.add(replaced)
+                independent = task.get("independent")
+                if isinstance(independent, Mapping) and independent.get("agent_key"):
+                    agent_keys.add(str(independent["agent_key"]))
+        ids |= registry.immutable_task_ids ^ previous_immutable
+        for task in tasks:
+            independent = task.get("independent")
+            if isinstance(independent, Mapping) and str(independent.get("agent_key") or "") in agent_keys:
+                ids.add(str(task.get("task_id") or ""))
+            reason = str(task.get("waiting_reason") or "")
+            if added and reason and any(task_id in reason for task_id in added):
+                ids.add(str(task.get("task_id") or ""))
+        return ids
+
+    def _projection_inputs(
+        self, registry: CDPARuntimeRegistry | None = None,
+    ) -> tuple[list[dict[str, Any]], Any, Any]:
+        tasks = list((registry if registry is not None else self.registry).tasks_by_id.values())
+        waiting_order = build_waiting_order(tasks)
+        return tasks, waiting_order, self._writer_maintenance_evidence(tasks)
+
+    @staticmethod
+    def _projection_page_index(
+        pages: Sequence[Mapping[str, Any]],
+    ) -> dict[str, list[tuple[Any, ...]]]:
+        """page_id -> entries, keeping only the fields cdpa_projection._roles reads.
+
+        build_task_projection reads browser pages solely through _roles():
+        page_id and endpoint_id select a task's page, url feeds chat_url and
+        online feeds availability. Other fields (title, supported, ...) never
+        reach a projection, so changing them must not re-project anything.
+
+        _roles() finds a task's page only by a page_id named in that task's
+        roles: exact (endpoint, page_id), the endpoint-less fallback and the
+        unique-candidate fallback all key on that page_id, so a per-page_id
+        entry-list diff (which also catches the candidate count changing)
+        covers every match path.
+        """
+        index: dict[str, list[tuple[Any, ...]]] = {}
+        for page in pages:
+            page_id = str(page.get("page_id") or "").strip()
+            if not page_id:
+                continue
+            index.setdefault(page_id, []).append((
+                str(page.get("endpoint_id") or "").strip() or None,
+                page.get("url"),
+                # _roles distinguishes an absent "online" key from None.
+                ("online" in page, page.get("online")),
+            ))
+        return index
+
+    @staticmethod
+    def _changed_page_ids(old: Mapping[str, Any], new: Mapping[str, Any]) -> set[str]:
+        """Page ids added, removed or whose entry list differs."""
+        return {
+            page_id for page_id in old.keys() | new.keys()
+            if old.get(page_id) != new.get(page_id)
+        }
+
+    @staticmethod
+    def _tasks_referencing_pages(
+        page_ids: set[str], tasks: Sequence[Mapping[str, Any]]
+    ) -> set[str]:
+        """Tasks whose roles name any of page_ids (old or new task dicts)."""
+        referencing: set[str] = set()
+        if not page_ids:
+            return referencing
+        for task in tasks:
+            roles = task.get("roles")
+            if not isinstance(roles, Mapping):
+                continue
+            for role in roles.values():
+                if isinstance(role, Mapping) and str(role.get("page_id") or "") in page_ids:
+                    referencing.add(str(task.get("task_id") or ""))
+                    break
+        return referencing
+
+    def _stale_projection_ids(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        now: float,
+        *,
+        exclude: set[str],
+    ) -> list[str]:
+        """Oldest-first batch of tasks whose last projection passed the refresh bound."""
+        never = float("-inf")
+        projected_at = self._projection_projected_at
+        stale = sorted(
+            (projected_at.get(task_id, never), task_id)
+            for task_id in (str(task.get("task_id") or "") for task in tasks)
+            if task_id not in exclude
+            and not 0 <= now - projected_at.get(task_id, never) < PROJECTION_FULL_REFRESH_SECONDS
+        )
+        return [task_id for _at, task_id in stale[:PROJECTION_REFRESH_BATCH]]
+
+    @staticmethod
+    def _is_waiting(task: Mapping[str, Any] | None) -> bool:
+        return task is not None and str(task.get("status") or "").upper() == "WAITING"
+
+    def _projection_ids(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        task_ids: set[str],
+        *,
+        queue_ids: tuple[str, ...],
+        include_waiting: bool,
+    ) -> set[str]:
+        """Changed tasks, the queue when its order changed, and WAITING tasks if asked.
+
+        Shared by the inventory and the affected publish paths. queue_position
+        and queue_length of every queued task read the whole queue order, so a
+        changed order re-projects all of its members.
+        """
+        ids = set(task_ids)
+        if queue_ids != self._projection_queue_ids:
+            ids.update(queue_ids)
+        if include_waiting:
+            ids.update(
+                str(task.get("task_id") or "")
+                for task in tasks
+                if self._is_waiting(task)
+            )
+        return ids
+
+    def _upsert_task_projections(
+        self,
+        registry: CDPARuntimeRegistry,
+        tasks: Sequence[Mapping[str, Any]],
+        waiting_order: Any,
+        maintenance_evidence: Any,
+        projection_ids: set[str],
+        *,
+        browser_pages: Any,
+        browser_connected: Any,
+        endpoint_connected: Any,
+        stale_ids: Sequence[str] | None = None,
+        budgeted: bool = False,
+    ) -> set[str]:
+        """Publish one atomic batch and report the rows that reached it."""
+        by_id = {task["task_id"]: task for task in tasks}
+        pending = {
+            row for row in self._pending_projection_rows.copy()
+            if row[0] in by_id and (
+                not isinstance(row[1], _CatalogProjectionRetry)
+                or row[1].revision <= registry.catalog_revision
+            )
+        }
+        pending_ids = {task_id for task_id, _ in pending}
+
+        def build(task_id: str) -> Any:
+            task = by_id[task_id]
+            history = registry.catalog_history if task_id in pending_ids and is_independent_task(task) else ()
+            return build_task_projection(
+                task,
+                tasks=(*tasks, *history) if history else tasks,
+                waiting_order=waiting_order,
+                browser_pages=browser_pages,
+                browser_connected=browser_connected,
+                endpoint_connected=endpoint_connected,
+                repository_allowed_roots=self.config.repository_allowed_roots,
+                writer_maintenance_evidence=maintenance_evidence,
+            )
+
+        mandatory = projection_ids.intersection(by_id)
+        refreshed = set() if budgeted else mandatory.copy()
+        # Only an inventory row pass supplies rolling work and selects retry IDs.
+        # An immediate caller can acknowledge a captured marker for its own row.
+        retry_ids = pending_ids if stale_ids is not None else set()
+        budget_ids = retry_ids.union(stale_ids or ())
+        if budgeted:
+            budget_ids.update(mandatory)
+        mandatory.update(retry_ids)
+        ordered_ids = sorted(budget_ids - refreshed, key=lambda task_id: (
+            task_id not in retry_ids,
+            self._projection_projected_at.get(task_id, float("-inf")),
+            task_id,
+        ))[:PROJECTION_REFRESH_BATCH]
+        try:
+            projections = [build(task_id) for task_id in sorted(refreshed)]
+            # Browser cycles budget invalidations and age refresh together.
+            # The inventory pass always attempts at least one budgeted row.
+            budget_started = time.monotonic()
+            budget_done = 0
+            for task_id in ordered_ids:
+                if task_id not in by_id:
+                    continue
+                if budget_done and time.monotonic() - budget_started > PROJECTION_REFRESH_BUDGET_SECONDS:
+                    break
+                refreshed.add(task_id)
+                projections.append(build(task_id))
+                budget_done += 1
+            if projections:
+                batch = TaskProjectionBatch(projections, registry.catalog_revision, registry.projection_input_revisions)
+                self.runtime_db.upsert_task_projections(batch)
+                refreshed.difference_update(batch.skipped_ids)
+                if batch.skipped_ids:
+                    unmarked = batch.skipped_ids.intersection(self.registry.tasks_by_id)
+                    unmarked.difference_update(task_id for task_id, _ in self._live_pending_projection_rows())
+                    marker = object()
+                    self._pending_projection_rows.update((task_id, marker) for task_id in unmarked)
+        except BaseException:
+            failure = object()
+            # Stale-only attempts retain their old ages and retry within the rolling budget.
+            self._pending_projection_rows.update({
+                (task_id, failure) for task_id in mandatory & refreshed
+            })
+            # Only a successful write can settle a catalog reload's retry ownership.
+            pending = {row for row in pending if not isinstance(row[1], _CatalogProjectionRetry)}
+            raise
+        finally:
+            # On rollback the new markers supersede the captured ones. On commit
+            # only the captured markers are settled, preserving concurrent failures.
+            self._pending_projection_rows.difference_update({row for row in pending if row[0] in refreshed})
+        if projections:
+            now = time.monotonic()
+            for task_id in refreshed:
+                self._projection_projected_at[task_id] = now
+        return refreshed
 
     def _publish_browser_disconnected(self) -> None:
-        if self._browser_projection is not None and self._browser_projection.get("connected") is False:
+        if (
+            self._browser_projection is not None
+            and self._browser_projection.get("connected") is False
+        ):
             return
         self._last_browser_inventory_at = 0.0
         self._last_browser_page_count = -1
@@ -17561,13 +19755,19 @@ class CDPAWorker:
                 "observed_at": utc_now(),
                 "page_count": None,
                 "pages": [],
-            }
+            },
+            defer_rows=True,
         )
+        if self.registry is not None:
+            # Losing browser connectivity invalidates availability for the board.
+            self._publish_affected(set(self.registry.tasks_by_id))
 
     async def _publish_browser_pool_inventory(
         self,
         contexts: Mapping[str, Any],
         runtime_snapshot: Mapping[str, Any],
+        *,
+        defer_rows: bool = False,
     ) -> None:
         inventories = await asyncio.gather(
             *(
@@ -17638,9 +19838,11 @@ class CDPAWorker:
         }
         self._last_browser_inventory_at = time.time()
         self._last_browser_page_count = len(pages)
-        self._publish_browser_projection(projection)
+        self._publish_browser_projection(projection, defer_rows=defer_rows)
 
-    async def _publish_browser_inventory(self, browser_context: Any) -> None:
+    async def _publish_browser_inventory(
+        self, browser_context: Any, *, defer_rows: bool = False
+    ) -> None:
         now = time.time()
         page_count = len(list(getattr(browser_context, "pages", ())))
         if (
@@ -17670,36 +19872,44 @@ class CDPAWorker:
         projection = task.result()
         self._last_browser_inventory_at = now
         self._last_browser_page_count = page_count
-        self._publish_browser_projection(projection)
+        self._publish_browser_projection(projection, defer_rows=defer_rows)
 
-    def _publish_affected(self, task_ids: set[str]) -> None:
-        if self.registry is None or not task_ids:
+    def _publish_affected(self, task_ids: set[str], *, recheck_browser: bool = False) -> None:
+        registry = self.registry
+        if registry is None or not task_ids:
             return
-        tasks = list(self.registry.tasks_by_id.values())
-        waiting_order = build_waiting_order(tasks)
-        maintenance_evidence = self._writer_maintenance_evidence(tasks)
-        projection_ids = set(task_ids)
-        projection_ids.update(
-            str(task.get("task_id") or "")
-            for task in tasks
-            if str(task.get("status") or "").upper() == "WAITING"
+        tasks, waiting_order, maintenance_evidence = self._projection_inputs(registry)
+        queue_ids = browser_queue_task_ids(tasks)
+        projection_ids = self._projection_ids(
+            tasks, task_ids, queue_ids=queue_ids, include_waiting=False
         )
-        projections = [
-            build_task_projection(
-                self.registry.tasks_by_id[task_id],
-                tasks=tasks,
-                waiting_order=waiting_order,
-                browser_pages=(self._browser_projection or {}).get("pages", ()),
-                browser_connected=(self._browser_projection or {}).get("connected"),
-                endpoint_connected=(self._browser_projection or {}).get("endpoint_connected"),
-                repository_allowed_roots=self.config.repository_allowed_roots,
-                writer_maintenance_evidence=maintenance_evidence,
+        previous_waiting_order = self._projection_waiting_order or {}
+        projection_ids.update(
+            task_id for task_id in waiting_order
+            if waiting_order[task_id] != previous_waiting_order.get(task_id)
+        )
+        row_tasks = (
+            [task for task in tasks if task["task_id"] in projection_ids] if recheck_browser else []
+        )
+        published = False
+        for _ in range(2 if recheck_browser else 1):
+            browser = self._browser_projection or {}
+            refreshed = self._upsert_task_projections(
+                registry, tasks, waiting_order, maintenance_evidence, projection_ids,
+                browser_pages=browser.get("pages", ()),
+                browser_connected=browser.get("connected"),
+                endpoint_connected=browser.get("endpoint_connected"),
             )
-            for task_id in sorted(projection_ids)
-            if task_id in self.registry.tasks_by_id
-        ]
-        if projections:
-            self.runtime_db.upsert_task_projections(projections)
+            published = published or bool(refreshed)
+            if not recheck_browser or not refreshed:
+                break
+            if projection_browser_key(browser, row_tasks) == projection_browser_key(
+                self._browser_projection or {}, row_tasks,
+            ):
+                break
+        self._projection_queue_ids = queue_ids
+        self._projection_waiting_order = waiting_order
+        if published:
             self._publish_dashboard_actions()
 
     def _ambient_page_has_active_controller(
@@ -17884,8 +20094,14 @@ class CDPAWorker:
             for key in set(mapping) - live:
                 mapping.pop(key, None)
 
-    def _set_pool_wait(self, state: Mapping[str, Any], *, waiting: bool) -> dict[str, Any]:
-        """Resource waiting is a durable pause of the same hop, never a task replacement."""
+    def _set_pool_wait(
+        self, state: Mapping[str, Any], *, waiting: bool, affected: set[str]
+    ) -> dict[str, Any]:
+        """Resource waiting is a durable pause of the same hop, never a task replacement.
+
+        The registry's affected ids are merged into the caller's cycle set so one
+        cycle-end _publish_affected projects them once, not once per task.
+        """
         def mutate(current: dict[str, Any]) -> None:
             prior = current.get("waiting") or {}
             is_pool_wait = current.get("status") == "WAITING" and prior.get("reason") == "browser_pool"
@@ -17906,7 +20122,7 @@ class CDPAWorker:
         saved = self.store.update(str(state["manifest_path"]), mutate)
         self._remember_manifest(Path(str(saved["manifest_path"])), saved)
         if self.registry is not None:
-            self.registry.update_task(saved, now=time.time())
+            affected.update(self.registry.update_task(saved, now=time.time()))
         return saved
 
     async def run_once(
@@ -17955,6 +20171,7 @@ class CDPAWorker:
                             running_executions=self._running_executions(),
                             cooldown_scopes=self._active_rate_limit_scopes(),
                         ),
+                        defer_rows=True,
                     )
                 if contexts:
                     await self._refresh_rate_limit_cooldown(
@@ -17964,15 +20181,17 @@ class CDPAWorker:
                 assert browser_context is not None
                 await self._maintain_ambient_page_automation(browser_context)
                 if publish_browser:
-                    await self._publish_browser_inventory(browser_context)
+                    await self._publish_browser_inventory(browser_context, defer_rows=True)
                 await self._refresh_rate_limit_cooldown(browser_context)
-            self._activate_independent_agents()
+            affected = self._claim_independent_events()
+            self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 for current_endpoint_id, context in list(contexts.items()):
                     try:
-                        await self._close_idle_independent_tabs(
+                        closed = await self._close_idle_independent_tabs(
                             CDPATabActions(context, self.config), endpoint_id=current_endpoint_id,
                         )
+                        affected.update(closed or ())
                     except Exception as exc:
                         if not is_cdp_disconnect(exc):
                             raise
@@ -17981,14 +20200,14 @@ class CDPAWorker:
                         await endpoint_pool.mark_unavailable(current_endpoint_id, exc)
             else:
                 assert browser_context is not None
-                await self._close_idle_independent_tabs(
+                closed = await self._close_idle_independent_tabs(
                     CDPATabActions(browser_context, self.config)
                 )
+                affected.update(closed or ())
             now = time.time()
             due_at = now + MINIMUM_DEADLINE_SECONDS if hydrated_now else now
             results: list[dict[str, Any] | None] = []
             disconnect: BaseException | None = None
-            affected: set[str] = set()
             running: dict[
                 asyncio.Task[Any], tuple[str, Path, str | None]
             ] = {}
@@ -18018,13 +20237,21 @@ class CDPAWorker:
                     version = str(state.get("updated_at") or "")
                     if task_id in active_ids or scheduled_versions.get(task_id) == version:
                         continue
-                    check = held_report_check(state, at) or active_report_check(state)
-                    if not control_in_flight and check is not None and check[1] <= at:
+                    held_check = held_report_check(state, at)
+                    check = held_check or active_report_check(state)
+                    report_due = not control_in_flight and check is not None and check[1] <= at
+
+                    def observe_report_only() -> None:
                         path = self.registry.paths_by_id[task_id]
                         task = asyncio.create_task(self._observe_due_report(path))
                         running[task] = (task_id, path, None)
                         active_ids.add(task_id)
                         scheduled_versions[task_id] = version
+
+                    # Held states poll here. Active checks go through endpoint and
+                    # context selection so _waiting can poll before the DOM tick.
+                    if report_due and held_check is not None:
+                        observe_report_only()
                         continue
                     selected_endpoint = endpoint_id
                     selected_context = browser_context
@@ -18054,8 +20281,20 @@ class CDPAWorker:
                             else None
                         )
                         workflow_required_endpoint = (
-                            (str(state.get("browser_endpoint_id") or "").strip() or None)
-                            if independent is None and state.get("endpoint_pinned", True) is True
+                            (
+                                self._execution_endpoint_id(state, "PLAN")
+                                if str(state.get("status") or "").upper() in TERMINAL
+                                and retrospective_in_progress(state)
+                                else str(state.get("browser_endpoint_id") or "").strip() or None
+                            )
+                            if independent is None
+                            and (
+                                state.get("endpoint_pinned", True) is True
+                                or (
+                                    str(state.get("status") or "").upper() in TERMINAL
+                                    and retrospective_in_progress(state)
+                                )
+                            )
                             else None
                         )
                         required_endpoint = (
@@ -18063,7 +20302,12 @@ class CDPAWorker:
                             or pinned_endpoint
                             or workflow_required_endpoint
                         )
-                        previous_endpoint = self._execution_endpoint_id(state)
+                        previous_endpoint = (
+                            self._execution_endpoint_id(state, "PLAN")
+                            if str(state.get("status") or "").upper() in TERMINAL
+                            and retrospective_in_progress(state)
+                            else self._execution_endpoint_id(state)
+                        )
                         current_hop = next((item for item in state.get("hops", []) if item.get("hop_id") == state.get("active_hop_id")), {})
                         crossed = current_hop.get("state") in {"sent", "waiting", "responded"} or (
                             current_hop.get("state") == "sending"
@@ -18128,7 +20372,14 @@ class CDPAWorker:
                                 ),
                                 cooldown_scopes=self._active_rate_limit_scopes(),
                                 reservations=reservations,
-                                excluded_endpoint_ids=(previous_endpoint,) if crossed and not previous_page_usable and previous_endpoint else (),
+                                excluded_endpoint_ids=(
+                                    (previous_endpoint,)
+                                    if crossed
+                                    and not previous_page_usable
+                                    and previous_endpoint
+                                    and str((pending_control or {}).get("action") or "").strip().lower() != "restart_role"
+                                    else ()
+                                ),
                             )
                         )
                         if required_endpoint is not None and selected_endpoint != required_endpoint:
@@ -18200,22 +20451,33 @@ class CDPAWorker:
                                 selected_endpoint = None
                         if selected_endpoint is None and endpointless_control is None:
                             if not draining_repair and state.get("status") in {"INBOX", "RUNNING"}:
-                                state = self._set_pool_wait(state, waiting=True)
+                                state = self._set_pool_wait(state, waiting=True, affected=affected)
                                 affected.add(task_id)
+                            if report_due:
+                                observe_report_only()
                             continue
-                        if (
-                            selected_endpoint is not None
-                            and state.get("status") == "WAITING"
-                            and (state.get("waiting") or {}).get("reason") == "browser_pool"
-                        ):
-                            state = self._set_pool_wait(state, waiting=False)
-                            affected.add(task_id)
-                            scheduling_tasks = list(self.registry.tasks_by_id.values())
                         selected_context = contexts.get(selected_endpoint) if selected_endpoint else SimpleNamespace(pages=[])
                         if selected_context is None:
+                            if report_due:
+                                observe_report_only()
                             continue
                     if selected_context is None:
+                        if report_due:
+                            observe_report_only()
                         continue
+                    if task_id in self._execution_leases:
+                        if report_due:
+                            observe_report_only()
+                        continue
+                    if (
+                        endpoint_pool is not None
+                        and selected_endpoint is not None
+                        and state.get("status") == "WAITING"
+                        and (state.get("waiting") or {}).get("reason") == "browser_pool"
+                    ):
+                        state = self._set_pool_wait(state, waiting=False, affected=affected)
+                        affected.add(task_id)
+                        scheduling_tasks = list(self.registry.tasks_by_id.values())
                     path = self.registry.paths_by_id[task_id]
                     kwargs: dict[str, Any] = {
                         "scheduling_tasks": scheduling_tasks
@@ -18228,7 +20490,10 @@ class CDPAWorker:
                         kwargs["repair_resume_dispatch"] = repair_resume_dispatch
                     if existing_open_tab_control is not None:
                         kwargs["expected_existing_open_tab_control"] = existing_open_tab_control
-                    if task_id in self._execution_leases:
+                    # A pool wait can persist in single-context mode, where advance
+                    # would return at the WAITING continuation before polling.
+                    if report_due and state.get("status") != "RUNNING":
+                        observe_report_only()
                         continue
                     canonical_status = str(state.get("status") or "").upper()
                     if selected_endpoint is not None and canonical_status not in TERMINAL:
@@ -18260,18 +20525,40 @@ class CDPAWorker:
 
             lease_endpoints_before = execution_lease_endpoints()
             schedule_due(due_at)
-            if (
-                endpoint_pool is not None
-                and publish_browser
-                and execution_lease_endpoints() != lease_endpoints_before
-            ):
-                await self._publish_browser_pool_inventory(
-                    contexts,
-                    endpoint_pool.snapshot(
-                        running_executions=self._running_executions(),
-                        cooldown_scopes=self._active_rate_limit_scopes(),
-                    ),
-                )
+            projection_error: Exception | None = None
+
+            async def refresh_lease_snapshot(before: dict[str, str]) -> None:
+                nonlocal projection_error
+                if (
+                    endpoint_pool is None or not publish_browser
+                    or execution_lease_endpoints() == before
+                ):
+                    return
+                try:
+                    await self._publish_browser_pool_inventory(
+                        contexts,
+                        endpoint_pool.snapshot(
+                            running_executions=self._running_executions(),
+                            cooldown_scopes=self._active_rate_limit_scopes(),
+                        ),
+                        defer_rows=True,
+                    )
+                except Exception as exc:
+                    if is_cdp_disconnect(exc):
+                        raise
+                    # The execution drain still owns every admitted lease.
+                    if projection_error is None:
+                        projection_error = exc
+
+            if publish_browser:
+                # Selection has used the current observation and taken its leases.
+                # Give command polling and scheduled advances a turn before row builds.
+                await asyncio.sleep(0)
+                try:
+                    self._publish_browser_projection_rows(self._browser_projection, budgeted=True)
+                except Exception as exc:
+                    projection_error = exc
+            await refresh_lease_snapshot(lease_endpoints_before)
             while running:
                 lease_endpoints_before = execution_lease_endpoints()
                 done, _pending = await asyncio.wait(
@@ -18324,8 +20611,11 @@ class CDPAWorker:
                                 affected.update(
                                     self.registry.update_task(merged, now=time.time())
                                 )
-                            elif next_recovering_resume_control(merged) is not None:
-                                # A read-only Resume observation can leave the manifest unchanged.
+                            elif (
+                                next_recovering_resume_control(merged) is not None
+                                or retrospective_in_progress(merged)
+                            ):
+                                # A read-only Resume or waiting retrospective observation can leave the manifest unchanged.
                                 self.registry.reschedule_task(task_id, now=time.time())
                         else:
                             affected.add(task_id)
@@ -18334,22 +20624,18 @@ class CDPAWorker:
                 # unrelated running tasks drain; active/version guards prevent
                 # duplicate scheduling.
                 schedule_due(time.time())
-                if (
-                    endpoint_pool is not None
-                    and publish_browser
-                    and execution_lease_endpoints() != lease_endpoints_before
-                ):
-                    await self._publish_browser_pool_inventory(
-                        contexts,
-                        endpoint_pool.snapshot(
-                            running_executions=self._running_executions(),
-                            cooldown_scopes=self._active_rate_limit_scopes(),
-                        ),
-                    )
+                await refresh_lease_snapshot(lease_endpoints_before)
+            if projection_error is not None:
+                print(
+                    f"cdpa-worker: dashboard projection failed: {type(projection_error).__name__}: {projection_error}",
+                    file=sys.stderr,
+                )
             if disconnect is not None:
                 raise disconnect
-            self._publish_affected(affected)
-            self._activate_independent_agents()
+            affected.update(self._claim_independent_events())
+            if projection_error is None:
+                self._publish_affected(affected)
+            self._maybe_activate_periodic_evolution(has_connected_browser=bool(contexts) if endpoint_pool is not None else browser_context is not None)
             if endpoint_pool is not None:
                 if publish_browser:
                     await self._publish_browser_pool_inventory(
@@ -18358,6 +20644,7 @@ class CDPAWorker:
                             running_executions=self._running_executions(),
                             cooldown_scopes=self._active_rate_limit_scopes(),
                         ),
+                        defer_rows=True,
                     )
                 self._publish_heartbeat(
                     browser_connected=bool(contexts),

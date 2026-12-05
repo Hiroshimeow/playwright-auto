@@ -13,6 +13,7 @@ import pytest
 import playwright_auto.cdpa_actions as actions_module
 from playwright_auto.cdpa_actions import AcquiredRole, BranchBootstrapError, CDPATabActions
 from playwright_auto.cdpa_bootstraps import BootstrapCatalog
+from playwright_auto.cdpa_commands import workflow_control_eligibility
 from playwright_auto.chatgpt import (
     ChatGPTPage,
     ChatGPTSnapshot,
@@ -32,6 +33,7 @@ from playwright_auto.chatgpt import (
     capture_message_baseline,
 )
 from playwright_auto.cdpa_runtime_db import RuntimeDB
+from playwright_auto.cdpa_conversations import ConversationLeaseError, ConversationWriterLease
 from playwright_auto.chatgpt_errors import ModelVerificationError
 from playwright_auto.cdpa_store import utc_now
 from playwright_auto.durable import RequestLedger, RequestStatus
@@ -41,6 +43,7 @@ import playwright_auto.cdpa_worker as worker_module
 from playwright_auto.cdpa_worker import _active_hop
 
 from test_dashboard_api import request, start_api
+from test_cdpa_stop_writer_cleanup import StopActions, stop
 from test_cdpa_worker import (
     FakeActions,
     RecordingCDPASendActions,
@@ -297,7 +300,7 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
             snapshot = replace(snapshot, messages=(user, replace(user, message_id="other", turn_id="other")))
         elif recovery == "idle_duplicate":
             snapshot = replace(snapshot, messages=(user, user))
-    if mode == "persistent" and recovery in {"repair", "completion_later"}:
+    if recovery in {"repair", "repair_malformed", "completion_later", "wrong_nonce", "wrong_path", "wrong_role", "budget"}:
         snapshot = replace(snapshot, state=ChatGPTState.WAITING_PROMPT, send_enabled=False)
 
     _queue_blocked_resume(store, blocked, code=expected_code, reason=blocked["block_reason"])
@@ -532,7 +535,7 @@ def test_resume_pending_mcp_permission_hands_back_to_shared_controller(tmp_path:
     }
     hop["wait"].update(
         mcp_allow_seen_at=(datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat(),
-        mcp_allow_seen_target="resume-mcp-call",
+        mcp_allow_seen_target="current-dom-surface" if dom_permission else "resume-mcp-call",
     )
     calls = []
 
@@ -2683,6 +2686,109 @@ def test_resume_missing_ledger_with_reissued_hop_record_fails_closed(tmp_path: P
     assert actions.located_roles == []
 
 
+@pytest.mark.parametrize("caller", ["sent_projection", "timeout_recovery"])
+@pytest.mark.parametrize("evidence", ["new", "prompt_set", "missing", "unreadable", "ambiguous", "accepted"])
+def test_preboundary_recovery_requires_exact_pristine_ledger(tmp_path, caller, evidence):
+    _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-preboundary-ledger-proof"
+    )
+    if evidence == "prompt_set":
+        ledger.update(hop["request_id"], status=RequestStatus.PROMPT_SET)
+    elif evidence in {"ambiguous", "accepted"}:
+        binding = PageBinding("WEB:presend-live", hop["physical_role"])
+        baseline = MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset())
+        ledger.update(hop["request_id"], status=RequestStatus.SENDING, attempts=1,
+                      binding=binding, baseline=baseline)
+        if evidence == "accepted":
+            receipt = SendReceipt(
+                prompt=hop["prompt"], prompt_sha256=hop["prompt_sha256"], binding=binding,
+                baseline=baseline, attempts=1, accepted_via="user_message_identity",
+                session_id_before=None, user_message_id="u1", user_turn_id="t1",
+            )
+            ledger.update(hop["request_id"], status=RequestStatus.SENT, accepted_at=1.0,
+                          receipt=receipt.to_dict())
+    elif evidence == "missing":
+        ledger.path.unlink()
+    elif evidence == "unreadable":
+        ledger.path.write_text("{", encoding="utf-8")
+    ledger_before = ledger.path.read_bytes() if ledger.path.exists() else None
+    action_before = state["active_action"]
+    pristine = evidence in {"new", "prompt_set"}
+
+    if caller == "sent_projection":
+        hop["state"] = "sending"
+        assert worker._reconcile_pristine_sent_projection(state, hop) is False
+        hop["state"] = "sent"
+        assert worker._reconcile_pristine_sent_projection(state, hop) is pristine
+        assert bool(hop.get("pristine_sent_projection_reconciled_at")) is pristine
+        assert hop["state"] == ("sending" if pristine else "sent")
+        assert state["active_action"] == ("send" if pristine else action_before)
+    else:
+        hop["state"] = "sending"
+        for exc in (RuntimeError("unrelated"), TimeoutError("connection closed")):
+            assert worker._queue_preboundary_recovery(state, hop, exc) is False
+            assert "preboundary_recovery" not in hop
+        assert worker._queue_preboundary_recovery(state, hop, TimeoutError("composer")) is pristine
+        assert (hop.get("preboundary_recovery") or {}).get("phase") == ("pending" if pristine else None)
+        assert state["active_action"] == ("recover_preboundary" if pristine else action_before)
+    assert (ledger.path.read_bytes() if ledger.path.exists() else None) == ledger_before
+
+def test_pristine_resume_late_ledger_read_fault_fails_closed_before_owner_actions(tmp_path, monkeypatch):
+    store, state, worker, path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-late-ledger-read-fault"
+    )
+    state = _queue_blocked_resume(
+        store, store.save(path, state), code="CONVERSATION_IDENTITY_MISMATCH",
+        reason="identity verification failed before durable send",
+    )
+    assert asyncio.run(worker._apply_control(state, FakeActions(), path)) is True
+    control = state["controls"][-1]
+    request_id = hop["request_id"]
+    real_peek = RequestLedger.peek
+
+    def faulty_peek(self, rid):
+        if rid == request_id:
+            raise OSError("injected late ledger read fault")
+        return real_peek(self, rid)
+
+    monkeypatch.setattr(RequestLedger, "peek", faulty_peek)
+    ledger_before = ledger.path.read_bytes()
+    actions = FakeActions()
+    asyncio.run(worker._recover_resume_control(state, control, actions))
+
+    assert state["status"] == "BLOCKED"
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "request_ledger_unreadable"
+    assert control["result"]["reason"] == "Resume could not read the exact durable Send request record."
+    assert actions.located_roles == []
+    assert ledger.path.read_bytes() == ledger_before
+    assert (record := ledger.get(request_id)).status == RequestStatus.NEW and not record.attempts
+    assert hop["request_id"] == request_id
+
+
+
+def test_resume_holds_approval_evidence_on_otherwise_pristine_request(tmp_path: Path):
+    _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
+        tmp_path, task_id="task-resume-approval-evidence"
+    )
+    request_id = hop["request_id"]
+    prepared = ledger.peek(request_id)
+    assert prepared.pristine_before_dispatch()
+    ledger.update(request_id, approval={"state": "pending", "request_id": request_id})
+    ledger_before = ledger.path.read_bytes()
+    control = state["controls"][-1]
+    actions = FakeActions()
+
+    asyncio.run(worker._recover_resume_sending(state, hop, control, actions))
+
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "durable_send_provenance_missing"
+    assert state["status"] == "BLOCKED"
+    assert _active_hop(state)["request_id"] == request_id
+    assert actions.located_roles == []
+    assert ledger.path.read_bytes() == ledger_before
+
+
 def test_preboundary_classifier_rejects_nonpristine_and_crossed_records(tmp_path: Path):
     _store, state, worker, _path, hop, ledger, _donor = _prepare_pristine_new_sending_record(
         tmp_path, task_id="task-resume-preboundary-negative"
@@ -2796,13 +2902,18 @@ def test_preboundary_classifier_rejects_nonpristine_and_crossed_records(tmp_path
     assert worker._is_pristine_preboundary_sending_record(state, hop, completed) is False
 
 
-def _prepare_sending_record(tmp_path: Path, *, task_id: str, bootstrap=None):
+def _prepare_sending_record(tmp_path: Path, *, task_id: str, bootstrap=None, conversation_mode=None):
     _config, store, state, worker = setup_task(
-        tmp_path, task_id=task_id, bootstrap=bootstrap
+        tmp_path, task_id=task_id, bootstrap=bootstrap, conversation_mode=conversation_mode,
     )
     path = Path(state["manifest_path"])
     hop = _active_hop(state)
-    asyncio.run(worker._pre_send(state, hop, FakeActions()))
+    actions = FakeActions()
+    if conversation_mode == "temporary":
+        from test_cdpa_temporary_workflow import TemporaryWorkflowActions
+
+        actions = TemporaryWorkflowActions()
+    asyncio.run(worker._pre_send(state, hop, actions))
     baseline = MessageBaseline(frozenset(), frozenset(), frozenset(), frozenset())
     binding = PageBinding("page-alpha-plan", "alpha-plan")
     ledger = RequestLedger(hop["ledger_path"])
@@ -2836,6 +2947,306 @@ def _prepare_sending_record(tmp_path: Path, *, task_id: str, bootstrap=None):
     state = store.save(path, state)
     hop = _active_hop(state)
     return store, state, worker, path, hop, ledger, binding, baseline
+
+
+def _resume_writer_attempt(
+    worker, state, hop, page_id, attempt_state, *, text=None, task_id=None, role_key="PLAN", provisional=False,
+    baseline_users=(),
+):
+    writer = ConversationWriterLease(worker.runtime_db)
+    endpoint = state["browser_endpoint_id"]
+    cdp_url, physical = worker._gate_c_endpoint_evidence(endpoint)
+    binding_id = worker._gate_c_task_binding_id(state, "PLAN")
+    document_id = state["roles"]["PLAN"].get("temporary_document_id")
+    writer.bind(
+        binding_id=binding_id, provider_id="chatgpt_web", endpoint_id=endpoint,
+        endpoint_cdp_url=cdp_url, physical_browser_id=physical,
+        page_target_identity=page_id,
+        conversation_url=(
+            "https://chatgpt.com/?temporary-chat=true" if document_id
+            else "https://chatgpt.com/" if provisional else "https://chatgpt.com/c/exact"
+        ),
+        temporary_chat=bool(document_id), temporary_document_id=document_id,
+        verified_new_chat=provisional, task_id=task_id or state["task_id"], role_key=role_key,
+    )
+    lease = writer.acquire(binding_id)
+    key = f"browser-send:{hop['request_id']}"
+    predecessor = None
+    if attempt_state in {"successor", "ambiguous"}:
+        previous, _ = writer.record_send_intent(
+            lease, idempotency_key=key, text=hop["prompt"],
+            baseline_last_user_message_id=None, baseline_user_turn_count=0,
+        )
+        predecessor = previous["attempt_id"]
+        writer.transition_attempt(
+            predecessor, "reconciled_absent" if attempt_state == "successor" else "submitted",
+        )
+        key += f":after:{predecessor}"
+        attempt_state = "submitted"
+    attempt, _ = writer.record_send_intent(
+        lease, idempotency_key=key, text=text if text is not None else hop["prompt"],
+        baseline_last_user_message_id=baseline_users[-1] if baseline_users else None,
+        baseline_user_turn_count=len(baseline_users),
+    )
+    attempt_id = attempt["attempt_id"]
+    if attempt_state != "intent_recorded":
+        writer.transition_attempt(attempt_id, attempt_state)
+    return writer, lease, attempt_id, predecessor
+
+
+def _resume_test_receipt(record):
+    return SendReceipt(
+        prompt=record.rendered_prompt,
+        prompt_sha256=worker_module._sha(record.rendered_prompt),
+        binding=record.binding,
+        baseline=record.baseline,
+        attempts=1,
+        accepted_via="exact_user_message",
+        session_id_before=record.session_id_before,
+        user_message_id="sent-user-message",
+        user_turn_id="sent-user-turn",
+    )
+
+
+class _ResumeAcceptedPage(StopActions):
+    def __init__(self, state, receipt):
+        super().__init__()
+        snapshot = _accepted_snapshot(receipt)
+        snapshot.page_task_id = state["task_id"]
+        snapshot.page_team = state["team"]
+        snapshot.response_projection_active = False
+        self.client = SimpleNamespace(
+            binding=receipt.binding,
+            assert_ownership=AsyncMock(return_value=snapshot),
+            send=AsyncMock(side_effect=AssertionError("must never resend")),
+        )
+        self.page = AcquiredRole(
+            self.client, receipt.binding.page_id, "https://chatgpt.com/c/exact",
+            False, False,
+        )
+
+    async def locate_owned(self, *_args):
+        return self.page
+
+
+@pytest.mark.parametrize("attempt_state", ["intent_recorded", "submitted", "unconfirmed", "successor"])
+def test_resume_settles_exact_durable_send_attempt_and_stop_releases(tmp_path, attempt_state):
+    store, state, worker, path, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-writer-settlement",
+    )
+    writer, lease, attempt_id, predecessor = _resume_writer_attempt(
+        worker, state, hop, binding.page_id, attempt_state, provisional=attempt_state == "unconfirmed",
+    )
+    if attempt_state != "successor":
+        hop.update(send_attempt_id=attempt_id, conversation_binding_id=lease["binding_id"])
+        state["roles"]["PLAN"]["conversation_binding_id"] = lease["binding_id"]
+    request_id = hop["request_id"]
+    receipt = _resume_test_receipt(ledger.peek(request_id))
+    if attempt_state == "unconfirmed":
+        receipt = replace(receipt, conversation_id="exact")
+    payload = {**receipt.to_dict(), "legacy_metadata": "keep"}
+    ledger.update(request_id, status=RequestStatus.SENT, accepted_at=1.0, receipt=payload)
+    ledger_before = ledger.path.read_bytes()
+    ledger_mtime = ledger.path.stat().st_mtime_ns
+    before_predecessor = writer.db.get_command(predecessor) if predecessor else None
+    state = _queue_blocked_resume(store, state, code="durable_send_provenance_missing")
+    no_browser = SimpleNamespace(locate_owned=AsyncMock(side_effect=AssertionError("durable receipt is enough")))
+    control = state["controls"][-1]
+
+    asyncio.run(worker._recover_resume_control(state, control, no_browser))
+
+    command = writer.db.get_command(attempt_id)
+    assert command["payload"]["send_attempt"]["state"] == "reconciled_accepted"
+    assert control["status"] == "applied"
+    assert _active_hop(state)["send_attempt_id"] == attempt_id
+    assert _active_hop(state)["conversation_binding_id"] == lease["binding_id"]
+    assert _active_hop(state)["receipt"] == payload
+    assert writer.get_binding(lease["binding_id"])["canonical_conversation_id"] == "exact"
+    assert ledger.path.read_bytes() == ledger_before
+    assert ledger.path.stat().st_mtime_ns == ledger_mtime
+    no_browser.locate_owned.assert_not_awaited()
+    if predecessor:
+        assert writer.db.get_command(predecessor) == before_predecessor
+    attempt_count = len(writer.list_binding_attempt_records(lease["binding_id"]))
+
+    store.save(path, state)
+    stop_actions = _ResumeAcceptedPage(state, receipt)
+    stopped = stop(store, state, worker, stop_actions)
+    assert stopped["cleanup"]["state"] == "STOP_RELEASED", stopped["cleanup"]["last_error"]
+    stop_actions.client.send.assert_not_awaited()
+    assert writer.db.get_command(attempt_id) == command
+    assert len(writer.list_binding_attempt_records(lease["binding_id"])) == attempt_count
+    assert ledger.path.read_bytes() == ledger_before
+
+
+def test_resume_retries_writer_settlement_after_durable_acceptance(tmp_path, monkeypatch):
+    store, state, worker, path, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-writer-crash-seam",
+    )
+    writer, _, attempt_id, _ = _resume_writer_attempt(worker, state, hop, binding.page_id, "submitted")
+    request_id = hop["request_id"]
+    actions = _ResumeAcceptedPage(state, _resume_test_receipt(ledger.peek(request_id)))
+    state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+    control = state["controls"][-1]
+
+    def fail_settlement(*_args, **_kwargs):
+        assert ledger.peek(request_id).status is RequestStatus.SENT
+        raise ConversationLeaseError("WRITER_LEASE_BUSY", "simulated settlement interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ConversationWriterLease, "transition_attempt", fail_settlement)
+        asyncio.run(worker._recover_resume_control(state, control, actions))
+    actions.client.send.assert_not_awaited()
+    assert control["result"]["reason_code"] == "WRITER_LEASE_BUSY"
+    assert _active_hop(state)["state"] == "sending"
+    assert ledger.peek(request_id).receipt["user_message_id"] == "sent-user-message"
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "submitted"
+    ledger_before = ledger.path.read_bytes()
+
+    no_browser = SimpleNamespace(locate_owned=AsyncMock(side_effect=AssertionError("durable receipt is enough")))
+    resumed = _queue_blocked_resume(store, state, code="WRITER_LEASE_BUSY")
+    control = resumed["controls"][-1]
+    restarted = worker_module.CDPAWorker(worker.config, store=store)
+    asyncio.run(restarted._recover_resume_control(resumed, control, no_browser))
+
+    no_browser.locate_owned.assert_not_awaited()
+    assert control["status"] == "applied"
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_accepted"
+    assert ledger.path.read_bytes() == ledger_before
+
+
+def test_resume_preintent_lease_error_is_a_failed_recovery(tmp_path, monkeypatch):
+    store, state, worker, _, _, ledger, _, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-preintent-lease-error",
+    )
+    ledger.path.unlink()
+    state = _queue_blocked_resume(store, state)
+    control = state["controls"][-1]
+    monkeypatch.setattr(worker, "_recover_preintent_writer_mismatch", AsyncMock(
+        side_effect=ConversationLeaseError("WRITER_LEASE_QUARANTINED", "pre-intent writer is quarantined"),
+    ))
+
+    asyncio.run(worker._recover_resume_control(state, control, FakeActions()))
+
+    assert control["result"]["outcome"] == "failed"
+    assert control["result"]["reason_code"] == "resume_recovery_failed"
+
+
+def test_resume_settlement_resolves_quarantine_and_requires_winner_baseline(tmp_path):
+    store, state, worker, _, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-quarantine-settlement",
+    )
+    writer, loser, attempt_id, _ = _resume_writer_attempt(
+        worker, state, hop, binding.page_id, "submitted", provisional=True,
+    )
+    binding_id = loser["binding_id"]
+    url = "https://chatgpt.com/c/exact"
+    writer.bind(
+        binding_id="winner", provider_id="chatgpt_web", endpoint_id=loser["endpoint_id"],
+        endpoint_cdp_url=writer.get_binding(binding_id)["endpoint_cdp_url"],
+        physical_browser_id=writer.get_binding(binding_id)["physical_browser_id"],
+        page_target_identity="winner-page", conversation_url=url, verified_new_chat=False,
+        task_id="winner-task", role_key="PLAN",
+    )
+    winner = writer.acquire("winner")
+    assert writer.get_binding("winner")["baseline_required"] is False
+    with pytest.raises(ConversationLeaseError, match="collided"):
+        writer.rekey(binding_id, url)
+    receipt = replace(_resume_test_receipt(ledger.peek(hop["request_id"])), conversation_id="exact")
+    ledger.update(hop["request_id"], status=RequestStatus.SENT, accepted_at=1.0, receipt=receipt.to_dict())
+    state = _queue_blocked_resume(store, state)
+    control = state["controls"][-1]
+
+    asyncio.run(worker._recover_resume_control(state, control, FakeActions()))
+
+    assert control["status"] == "applied", control["result"]
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_accepted"
+    assert writer.get_binding(binding_id)["binding_status"] == "sealed"
+    assert writer.get_binding("winner")["baseline_required"] is True
+    assert writer.acquire("winner")["lease_epoch"] == winner["lease_epoch"]
+
+
+def test_resume_same_page_continuation_settles_intent_recorded(tmp_path):
+    store, state, worker, _, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-writer-owned-draft",
+    )
+    writer, _, attempt_id, _ = _resume_writer_attempt(
+        worker, state, hop, binding.page_id, "intent_recorded",
+    )
+    request_id = hop["request_id"]
+    record = ledger.update(
+        request_id, error="ComposerConflictError: composer changed or became unavailable inside the atomic send boundary",
+    )
+    receipt = _resume_test_receipt(record)
+    actions = _ResumeAcceptedPage(state, receipt)
+    snapshot = actions.client.assert_ownership.return_value
+    snapshot.messages = ()
+    snapshot.logical_turn_ids = ()
+    snapshot.composer_text = record.rendered_prompt
+    snapshot.send_enabled = True
+    actions.client.send.side_effect = None
+    actions.client.send.return_value = receipt
+    state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+    control = state["controls"][-1]
+
+    asyncio.run(worker._recover_resume_control(state, control, actions))
+
+    assert control["status"] == "applied", control["result"]
+    assert control["result"]["postcondition"] == "draft_accepted_once"
+    actions.client.send.assert_awaited_once()
+    assert ledger.peek(request_id).receipt == receipt.to_dict()
+    assert ledger.peek(request_id).attempts == 1
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_accepted"
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["text", "page", "binding", "task", "role", "epoch", "stale_id", "absent", "ambiguous"],
+)
+@pytest.mark.parametrize("already_sent", [False, True])
+def test_resume_writer_mismatch_preserves_both_stores(tmp_path, mismatch, already_sent):
+    store, state, worker, _, hop, ledger, binding, _ = _prepare_sending_record(
+        tmp_path, task_id="task-resume-writer-mismatch",
+    )
+    attempt_state = {
+        "absent": "reconciled_absent", "stale_id": "successor", "ambiguous": "ambiguous",
+    }.get(mismatch, "submitted")
+    writer, lease, attempt_id, predecessor = _resume_writer_attempt(
+        worker, state, hop, "other-page" if mismatch == "page" else binding.page_id,
+        attempt_state, text="foreign prompt" if mismatch == "text" else None,
+        task_id="foreign-task" if mismatch == "task" else None,
+        role_key="DEV" if mismatch == "role" else "PLAN",
+    )
+    if mismatch == "binding":
+        state["roles"]["PLAN"]["conversation_binding_id"] = "different-binding"
+    elif mismatch == "epoch":
+        hop["writer_lease_epoch"] = lease["lease_epoch"] + 1
+    elif mismatch == "stale_id":
+        hop["send_attempt_id"] = predecessor
+    request_id = hop["request_id"]
+    receipt = _resume_test_receipt(ledger.peek(request_id))
+    actions = _ResumeAcceptedPage(state, receipt)
+    if already_sent:
+        ledger.update(request_id, status=RequestStatus.SENT, accepted_at=1.0, receipt=receipt.to_dict())
+        actions.locate_owned = AsyncMock(side_effect=AssertionError("durable receipt is enough"))
+    ledger_before = ledger.path.read_bytes()
+    command_before = writer.db.get_command(attempt_id)
+    predecessor_before = writer.db.get_command(predecessor) if predecessor else None
+    binding_before = writer.get_binding(lease["binding_id"])
+    state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+    control = state["controls"][-1]
+
+    asyncio.run(worker._recover_resume_control(state, control, actions))
+
+    assert control["result"]["outcome"] == ("recovery_required" if already_sent else "failed")
+    if not already_sent:
+        assert control["result"]["reason_code"] == "resume_recovery_failed"
+    assert _active_hop(state)["state"] == "sending"
+    assert writer.db.get_command(attempt_id) == command_before
+    if predecessor:
+        assert writer.db.get_command(predecessor) == predecessor_before
+    assert writer.get_binding(lease["binding_id"]) == binding_before
+    assert ledger.path.read_bytes() == ledger_before
+    actions.client.send.assert_not_awaited()
 
 
 def test_resume_sending_hop_consumes_exact_durable_sent_receipt_without_page_or_resend(
@@ -2950,9 +3361,9 @@ def test_resume_raw_listen_streaming_does_not_promote_ambiguous_sending(tmp_path
     assert current.receipt is None
 
 
-def _prepare_lost_sending_record(tmp_path: Path, *, task_id: str, error: str | None):
+def _prepare_lost_sending_record(tmp_path: Path, *, task_id: str, error: str | None, conversation_mode=None):
     store, state, worker, path, hop, ledger, binding, baseline = _prepare_sending_record(
-        tmp_path, task_id=task_id
+        tmp_path, task_id=task_id, conversation_mode=conversation_mode,
     )
     donor = {
         "conversation_id": "unused-fresh-context",
@@ -3825,26 +4236,117 @@ def test_lost_sending_empty_baseline_requires_same_durable_binding(tmp_path: Pat
     assert current.receipt is None
 
 
+@pytest.mark.parametrize("seam", [
+    "normal", "old_absent", "old_closed", "intent", "intent_page_lost",
+    "fresh_failed_original_reappears", "intent_original_reappears", "ambiguous_after_retirement",
+    "marker_before_manifest", "temporary_marker_before_manifest", "marker_wrong_page",
+    "click", "click_before_callback", "sent", "temporary", "wrong_baseline", "gate_before_marker",
+    "wrong_baseline_member", "legacy_multi_user_baseline",
+])
 def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, seam,
 ):
-    _store, state, worker, _path, hop, ledger, donor, old_binding, _old_baseline = (
+    temporary = seam.startswith("temporary")
+    marker_before_manifest = seam in {
+        "marker_before_manifest", "temporary_marker_before_manifest", "marker_wrong_page",
+    }
+    store, state, worker, path, hop, ledger, _, old_binding, _ = (
         _prepare_lost_sending_record(
             tmp_path,
             task_id="task-resume-lost-sending-proven-nonacceptance",
+            conversation_mode="temporary" if temporary else None,
             error=(
                 "ComposerConflictError: composer changed or became unavailable "
                 "inside the atomic send boundary"
             ),
         )
     )
-    original = (state["task_id"], hop["hop_id"], hop["request_id"], hop["turn"])
-    replacement_binding = PageBinding(
-        "replacement-page-id", state["roles"]["PLAN"]["physical_role"]
+    if temporary:
+        state["roles"]["PLAN"]["temporary_document_id"] = "old-document"
+    baseline_users = ("z-older-user", "a-last-user") if seam in {
+        "wrong_baseline_member", "legacy_multi_user_baseline",
+    } else ()
+    writer, old_lease, old_attempt_id, _ = _resume_writer_attempt(
+        worker, state, hop, old_binding.page_id, "intent_recorded", provisional=True,
+        baseline_users=baseline_users,
     )
+    old_binding_id = old_lease["binding_id"]
+    state["roles"]["PLAN"]["conversation_binding_id"] = old_binding_id
+    hop.update(
+        conversation_binding_id=old_binding_id, send_attempt_id=old_attempt_id,
+        writer_lease_epoch=old_lease["lease_epoch"],
+    )
+    state = store.save(path, state)
+    hop = _active_hop(state)
+    request_id = hop["request_id"]
+    original_reappears = seam in {"fresh_failed_original_reappears", "intent_original_reappears"}
+    original_visible = original_reappears
+    if original_reappears:
+        record = ledger.update(request_id, session_id_before="exact")
+        receipt = _resume_test_receipt(record)
+        original_page = _ResumeAcceptedPage(state, receipt)
+        original_snapshot = original_page.client.assert_ownership.return_value
+        original_snapshot.messages = ()
+        original_snapshot.logical_turn_ids = ()
+        original_snapshot.composer_text = record.rendered_prompt
+        original_snapshot.send_enabled = True
+        original_page.client.send = AsyncMock(return_value=receipt)
+    if seam == "wrong_baseline":
+        ledger.update(request_id, baseline=MessageBaseline(
+            frozenset({"foreign-user"}), frozenset(), frozenset(), frozenset({"foreign-user"}),
+        ))
+    if baseline_users:
+        user_ids = (
+            frozenset({baseline_users[0], "foreign-user"}) if seam == "wrong_baseline_member"
+            else frozenset(baseline_users)
+        )
+        ledger.update(request_id, baseline=MessageBaseline(user_ids, frozenset(), frozenset(), user_ids))
+    before_ledger = ledger.path.read_bytes()
+    before_attempt = writer.db.get_command(old_attempt_id)
+    before_binding = writer.get_binding(old_binding_id)
+    original = (state["task_id"], hop["hop_id"], hop["request_id"], hop["turn"])
+    persistent_id = "55555555-5555-4555-8555-555555555555"
+    fresh_url = "https://chatgpt.com/?temporary-chat=true" if temporary else "https://chatgpt.com/"
+    monkeypatch.setattr(worker, "_temporary_document_token", AsyncMock(return_value="replacement-document"))
+    close_binding = ConversationWriterLease.close_binding
+    transition = ConversationWriterLease.transition_attempt
+    record_intent = ConversationWriterLease.record_send_intent
+    update = RequestLedger.update
+
+    class Crash(BaseException):
+        pass
+
+    def crash_after_absence(owner, identifier, desired, **kwargs):
+        result = transition(owner, identifier, desired, **kwargs)
+        if identifier == old_attempt_id and desired == "reconciled_absent":
+            raise Crash
+        return result
+
+    def crash_after_close(owner, identifier, **kwargs):
+        result = close_binding(owner, identifier, **kwargs)
+        if identifier == old_binding_id:
+            raise Crash
+        return result
+
+    def crash_after_intent(owner, *args, **kwargs):
+        record_intent(owner, *args, **kwargs)
+        raise Crash
+
+    def crash_after_sent(request_ledger, *args, **kwargs):
+        result = update(request_ledger, *args, **kwargs)
+        if result.status is RequestStatus.SENT:
+            raise Crash
+        return result
+
+    def crash_after_marker(request_ledger, *args, **kwargs):
+        result = update(request_ledger, *args, **kwargs)
+        if result.error == worker_module._SENDING_CONTINUATION_STARTED:
+            raise Crash
+        return result
+
     replacement_snapshot = SimpleNamespace(
-        page_id=replacement_binding.page_id,
-        page_role=replacement_binding.role,
+        page_id="replacement-page-id",
+        page_role=state["roles"]["PLAN"]["physical_role"],
         page_task_id=state["task_id"],
         page_team=state["team"],
         composer_text="",
@@ -3852,43 +4354,57 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
         blocking_dialogs=(),
         messages=(),
         logical_turn_ids=(),
-        session_id="55555555-5555-4555-8555-555555555555",
-        url="https://chatgpt.com/c/55555555-5555-4555-8555-555555555555",
-        conversation_url="https://chatgpt.com/c/55555555-5555-4555-8555-555555555555",
+        session_id=None,
+        url=fresh_url,
+        conversation_url=fresh_url,
     )
     replacement_baseline = capture_message_baseline(replacement_snapshot.messages)
+    observed_attempt = None
+    crash_during_send = seam in {"click", "click_before_callback"}
 
     class Client:
         def __init__(self):
-            self.binding = replacement_binding
+            self.binding = None
             self.send_calls = 0
 
         async def assert_ownership(self):
             return replacement_snapshot
 
         async def send(self, prompt, **kwargs):
+            nonlocal observed_attempt
             self.send_calls += 1
-            during = ledger.get(hop["request_id"])
+            during = ledger.peek(request_id)
             assert during is not None
             assert during.status is RequestStatus.SENDING
             assert during.attempts == 1
-            assert during.binding == replacement_binding
+            assert during.binding == self.binding
             assert during.baseline == replacement_baseline
             assert "bounded continuation" in str(during.error).lower()
+            persisted = _active_hop(store.load(path))
+            observed_attempt = writer.db.get_command(persisted["send_attempt_id"])
+            assert observed_attempt["payload"]["send_attempt"]["state"] == "intent_recorded"
+            assert writer.get_binding(persisted["conversation_binding_id"])["page_target_identity"] == self.binding.page_id
+            assert observed_attempt["idempotency_key"].startswith(f"browser-send:{request_id}:after:")
             assert prompt == hop["prompt"]
             assert kwargs["max_attempts"] == 1
             assert kwargs["recovery_reload"] is False
+            if seam == "click_before_callback":
+                raise Crash
+            kwargs["after_send_click"]()
+            assert writer.db.get_command(observed_attempt["command_id"])["payload"]["send_attempt"]["state"] == "submitted"
+            if crash_during_send:
+                raise Crash
             return SendReceipt(
                 prompt=prompt,
                 prompt_sha256=worker_module._sha(prompt),
-                binding=replacement_binding,
+                binding=self.binding,
                 baseline=replacement_baseline,
                 attempts=1,
                 accepted_via="user_message_identity",
                 session_id_before=replacement_snapshot.session_id,
                 user_message_id="66666666-6666-4666-8666-666666666666",
                 user_turn_id="turn-accepted-once",
-                conversation_id=replacement_snapshot.session_id,
+                conversation_id=None if temporary else persistent_id,
             )
 
     client = Client()
@@ -3898,38 +4414,389 @@ def test_lost_sending_atomic_nonacceptance_rebinds_same_request_and_sends_once(
             self.locate_calls = 0
             self.fresh_calls = []
 
-        async def locate_owned(self, _state, _role):
+        async def locate_owned(self, task, role):
             self.locate_calls += 1
+            if client.binding is not None and task["roles"][role]["page_id"] == client.binding.page_id:
+                return AcquiredRole(client, client.binding.page_id, replacement_snapshot.url, False, False)
+            if original_visible and self.fresh_calls and task["roles"][role]["page_id"] == old_binding.page_id:
+                return original_page.page
             return None
 
-        async def fresh_chat(self, _state, role, *, url, clean_for_send=False):
+        async def fresh_chat(self, _state, role, *, url, clean_for_send=False, preserve_previous_context=False):
+            assert preserve_previous_context
             self.fresh_calls.append((role, url, clean_for_send))
+            if len(self.fresh_calls) == 1 and seam == "fresh_failed_original_reappears":
+                raise RuntimeError("tab open failed")
+            if len(self.fresh_calls) > 1:
+                replacement_snapshot.page_id = "second-replacement"
+            client.binding = PageBinding(replacement_snapshot.page_id, replacement_snapshot.page_role)
             return AcquiredRole(
                 client=client,
-                page_id=replacement_binding.page_id,
+                page_id=client.binding.page_id,
                 url=replacement_snapshot.url,
                 created=True,
                 new_chat=True,
             )
 
     actions = Actions()
-    control = state["controls"][-1]
-    asyncio.run(worker._recover_resume_sending(state, hop, control, actions))
 
-    current = ledger.get(hop["request_id"])
-    assert actions.locate_calls == 1
-    assert actions.fresh_calls == [("PLAN", "https://chatgpt.com/", True)]
-    assert client.send_calls == 1
+    def resume():
+        control = state["controls"][-1]
+
+        def persist_admission():
+            store.save(path, state)
+            worker._release_endpoint_admission()
+
+        async def recover():
+            try:
+                await worker._recover_resume_control(state, control, actions, persist_admission=persist_admission)
+            finally:
+                worker._release_endpoint_admission()
+
+        asyncio.run(recover())
+        return control
+
+    if seam in {"wrong_baseline", "wrong_baseline_member"}:
+        control = resume()
+        assert control["status"] == "recovery_required"
+        assert not actions.fresh_calls and client.send_calls == 0
+        assert ledger.path.read_bytes() == before_ledger
+        assert writer.db.get_command(old_attempt_id) == before_attempt
+        assert writer.get_binding(old_binding_id) == before_binding
+        return
+
+    if seam == "gate_before_marker":
+        prepare_intent = worker._gate_c_prepare_browser_send
+
+        async def fail_preparation(*args, **kwargs):
+            await prepare_intent(*args, **kwargs)
+            raise ConversationLeaseError("WRITER_LEASE_LOST", "simulated pre-marker writer error")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_gate_c_prepare_browser_send", fail_preparation)
+            control = resume()
+        assert control["status"] == "recovery_required"
+        assert control["result"]["reason_code"] == "WRITER_LEASE_LOST"
+        assert ledger.path.read_bytes() == before_ledger
+        assert state["roles"]["PLAN"]["page_id"] == old_binding.page_id
+        assert client.send_calls == 0
+
+    if seam == "fresh_failed_original_reappears":
+        assert resume()["status"] == "recovery_required"
+        assert ledger.path.read_bytes() == before_ledger
+        assert writer.get_binding(old_binding_id)["binding_status"] == "sealed"
+        assert writer.db.get_command(old_attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_absent"
+        state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+        hop = _active_hop(state)
+
+    before_marker_crash = seam in {
+        "old_absent", "old_closed", "intent", "intent_page_lost", "intent_original_reappears",
+        "ambiguous_after_retirement",
+    }
+    if before_marker_crash or marker_before_manifest or crash_during_send or seam == "sent":
+        with monkeypatch.context() as patch:
+            if seam == "old_absent":
+                patch.setattr(ConversationWriterLease, "transition_attempt", crash_after_absence)
+            elif seam in {"old_closed", "ambiguous_after_retirement"}:
+                patch.setattr(ConversationWriterLease, "close_binding", crash_after_close)
+            elif seam in {"intent", "intent_page_lost", "intent_original_reappears"}:
+                patch.setattr(ConversationWriterLease, "record_send_intent", crash_after_intent)
+            elif seam == "sent":
+                patch.setattr(RequestLedger, "update", crash_after_sent)
+            elif marker_before_manifest:
+                patch.setattr(RequestLedger, "update", crash_after_marker)
+            with pytest.raises(Crash):
+                resume()
+        state = store.load(path)
+        hop = _active_hop(state)
+        worker = worker_module.CDPAWorker(worker.config, store=store)
+        if temporary:
+            monkeypatch.setattr(worker, "_temporary_document_token", AsyncMock(return_value="replacement-document"))
+        if seam == "intent_page_lost":
+            client.binding = None
+        if before_marker_crash:
+            assert ledger.path.read_bytes() == before_ledger
+            old_terminal = writer.db.get_command(old_attempt_id)
+            assert old_terminal["payload"]["send_attempt"]["state"] == "reconciled_absent"
+            assert writer.get_binding(old_binding_id)["binding_status"] == ("active" if seam == "old_absent" else "sealed")
+        if seam in {"intent", "intent_page_lost", "intent_original_reappears"}:
+            first_successor = writer.db.get_command_by_idempotency_key(
+                f"browser-send:{request_id}:after:{old_attempt_id}"
+            )["payload"]["send_attempt"]
+            assert first_successor["state"] == "intent_recorded"
+        if crash_during_send:
+            durable = ledger.path.read_bytes()
+            attempt_id = observed_attempt["command_id"]
+            expected = "intent_recorded" if seam == "click_before_callback" else "submitted"
+            assert state["roles"]["PLAN"]["page_id"] == client.binding.page_id
+            assert hop["send_attempt_id"] == attempt_id
+            assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == expected
+            control = resume()
+            assert control["status"] == "recovery_required"
+            assert ledger.path.read_bytes() == durable
+            assert client.send_calls == 1
+            saved_binding = client.binding
+            client.binding = None
+            with monkeypatch.context() as patch:
+                patch.setattr(worker, "_endpoint_pool", object())
+                patch.setattr(worker, "_prepare_cross_endpoint_recovery", lambda *_args, **_kwargs: pytest.fail(
+                    "a lost replacement with a consumed marker must hold",
+                ))
+                assert resume()["status"] == "recovery_required"
+            client.binding = saved_binding
+            assert ledger.path.read_bytes() == durable
+            assert client.send_calls == 1
+            replacement_snapshot.messages = (
+                MessageSnapshot("user", "accepted-after-click", "actual-turn", hop["prompt"], ()),
+            )
+        if seam == "sent":
+            durable = ledger.path.read_bytes()
+            lookup_count = actions.locate_calls
+    if marker_before_manifest:
+        assert state["roles"]["PLAN"]["page_id"] == old_binding.page_id
+        assert hop["send_attempt_id"] == old_attempt_id
+        assert ledger.peek(request_id).binding == client.binding
+        observed_attempt = writer.db.get_command_by_idempotency_key(
+            f"browser-send:{request_id}:after:{old_attempt_id}"
+        )
+        successor = observed_attempt["payload"]["send_attempt"]
+        assert successor["state"] == "intent_recorded"
+        if seam == "marker_wrong_page":
+            ledger.update(request_id, binding=PageBinding("foreign-page", client.binding.role))
+        durable = ledger.path.read_bytes()
+        bindings_before = writer.list_bindings(include_sealed=True)
+        lookup_count = actions.locate_calls
+        with monkeypatch.context() as patch:
+            patch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: actions)
+            state = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+        hop = _active_hop(state)
+        control = state["controls"][-1]
+        assert control["status"] == "recovery_required"
+        assert client.send_calls == 0 and len(actions.fresh_calls) == 1
+        assert actions.locate_calls == lookup_count
+        assert ledger.path.read_bytes() == durable
+        assert writer.db.get_command(observed_attempt["command_id"]) == observed_attempt
+        assert writer.list_bindings(include_sealed=True) == bindings_before
+        if seam == "marker_wrong_page":
+            assert control["result"]["reason_code"] == "CONVERSATION_IDENTITY_MISMATCH"
+            assert state["roles"]["PLAN"]["page_id"] == old_binding.page_id
+            assert hop["send_attempt_id"] == old_attempt_id
+            return
+        assert state["roles"]["PLAN"]["page_id"] == client.binding.page_id
+        assert hop["send_attempt_id"] == successor["attempt_id"]
+        assert hop["writer_lease_epoch"] == successor["lease_epoch"]
+        assert hop["writer_identity_key"] == successor["writer_identity_key"]
+        assert state["roles"]["PLAN"]["conversation_binding_id"] == successor["owner_binding_id"]
+        assert state["roles"]["PLAN"].get("temporary_document_id") == ("replacement-document" if temporary else None)
+        assert _active_hop(store.load(path))["send_attempt_id"] == successor["attempt_id"]
+        assert control["result"]["reason_code"] == "sending_provenance_ambiguous"
+        assert control["result"]["next_safe_action"] == (
+            "HOLD. Verify positive acceptance evidence for the exact request on successor tab "
+            "'replacement-page-id' before resuming. Stop retains the writer while the successor intent is unresolved."
+        )
+        state = store.request_resume(path, reason="repeat after exact successor projection")
+        hop = _active_hop(state)
+        with monkeypatch.context() as patch:
+            if temporary:
+                patch.setattr(worker, "_temporary_document_token", AsyncMock(return_value="other-document"))
+            repeated = resume()
+        assert repeated["status"] == "recovery_required"
+        assert repeated["result"]["reason_code"] == (
+            "temporary_document_changed" if temporary else "sending_provenance_ambiguous"
+        )
+        assert client.send_calls == 0 and ledger.path.read_bytes() == durable
+        # Later positive evidence may settle the exact request. Resume itself never clicks.
+        replacement_snapshot.messages = (
+            MessageSnapshot("user", "accepted-on-successor", "actual-turn", hop["prompt"], ()),
+        )
+        state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+        hop = _active_hop(state)
+    if original_reappears:
+        old_control = resume()
+        original_page.client.send.assert_not_awaited()
+        original_page.client.assert_ownership.assert_not_awaited()
+        assert old_control["status"] == "recovery_required"
+        assert old_control["result"]["reason_code"] == state["block_code"] == "sending_provenance_ambiguous"
+        assert state["block_retryable"] is False
+        assert not workflow_control_eligibility(state, "retry")["eligible"]
+        assert workflow_control_eligibility(state, "resume")["eligible"]
+        assert workflow_control_eligibility(state, "stop")["eligible"]
+        assert "Resume holds while the original page is present" in old_control["result"]["reason"]
+        assert old_control["result"]["next_safe_action"] == (
+            "HOLD. Preserve any draft. Fresh continuation requires the original tab to be absent "
+            "and exact durable evidence that the original Send was not accepted."
+        )
+        assert client.send_calls == 0
+        assert ledger.path.read_bytes() == before_ledger
+        assert len(actions.fresh_calls) == 1
+        original_visible = False
+        state = _queue_blocked_resume(store, state, code="sending_provenance_ambiguous")
+        hop = _active_hop(state)
+    if seam == "ambiguous_after_retirement":
+        ledger.update(request_id, error="Send acceptance unknown")
+        durable = ledger.path.read_bytes()
+        held = resume()
+        assert held["status"] == "recovery_required"
+        assert held["result"]["reason_code"] == state["block_code"] == "sending_provenance_ambiguous"
+        assert state["block_retryable"] is False
+        assert held["result"]["reason"] == (
+            "The original Send attempt was retired and its page was not found. "
+            "Resume lacks exact durable non-acceptance evidence."
+        )
+        assert held["result"]["next_safe_action"] == (
+            "HOLD. Verify exact durable evidence that the original Send was not accepted before resuming."
+        )
+        assert client.send_calls == 0 and not actions.fresh_calls
+        assert ledger.path.read_bytes() == durable
+        return
+    control = resume()
+    current = ledger.peek(request_id)
+    replacement_binding = client.binding
+    assert actions.fresh_calls == [("PLAN", fresh_url, True)] * (
+        2 if seam in {"intent", "intent_page_lost", "gate_before_marker"} or original_reappears else 1
+    )
+    assert client.send_calls == (0 if marker_before_manifest else 1)
     assert (state["task_id"], hop["hop_id"], hop["request_id"], hop["turn"]) == original
     assert state["roles"]["PLAN"]["conversation_generation"] == 1
     assert state["roles"]["PLAN"]["page_id"] == replacement_binding.page_id
     assert old_binding != replacement_binding
     assert current is not None
     assert current.status is RequestStatus.SENT
+    assert current.binding == replacement_binding
+    assert current.receipt["binding"] == replacement_binding.to_dict()
     assert current.attempts == 1
     assert current.error is None
-    assert current.receipt["user_message_id"] == "66666666-6666-4666-8666-666666666666"
-    assert control["result"]["postcondition"] == "draft_accepted_once"
+    assert current.receipt["user_message_id"] == (
+        "accepted-on-successor" if marker_before_manifest else
+        "accepted-after-click" if crash_during_send else "66666666-6666-4666-8666-666666666666"
+    )
+    assert control["status"] == "applied", control["result"]
+    assert hop["receipt"] == current.receipt
+    assert hop["send_attempt_id"] == observed_attempt["command_id"]
+    if seam == "sent":
+        assert ledger.path.read_bytes() == durable
+        assert actions.locate_calls == lookup_count
+    if before_marker_crash:
+        assert writer.db.get_command(old_attempt_id) == old_terminal
+    assert writer.get_binding(old_binding_id)["binding_status"] == "sealed"
+    accepted = writer.db.get_command(hop["send_attempt_id"])["payload"]["send_attempt"]
+    assert accepted["state"] == "reconciled_accepted"
+    binding_id = accepted["owner_binding_id"]
+    assert binding_id != old_binding_id
+    if seam in {"intent", "intent_page_lost", "intent_original_reappears"}:
+        abandoned = writer.db.get_command(first_successor["attempt_id"])["payload"]["send_attempt"]
+        assert abandoned["state"] == "reconciled_absent"
+        assert writer.get_binding(abandoned["owner_binding_id"])["binding_status"] == "sealed"
+        assert binding_id != abandoned["owner_binding_id"]
+    assert hop["writer_lease_epoch"] == accepted["lease_epoch"]
+    assert state["roles"]["PLAN"]["conversation_binding_id"] == binding_id
+    bindings = [item for item in writer.list_bindings() if item["task_id"] == state["task_id"]]
+    assert [item["page_target_identity"] for item in bindings] == [replacement_binding.page_id]
+    assert bindings[0]["temporary_document_id"] == ("replacement-document" if temporary else None)
+    assert bindings[0]["canonical_conversation_id"] == (
+        None if temporary or crash_during_send or marker_before_manifest else persistent_id
+    )
+    final_url = bindings[0]["conversation_url"]
+    next_hop = {**hop, "request_id": request_id + "-next"}
+    asyncio.run(worker._gate_c_prepare_browser_send(
+        state, next_hop, "PLAN",
+        AcquiredRole(client, replacement_binding.page_id, final_url, False, False),
+        record_intent=False,
+    ))
+    assert next_hop["conversation_binding_id"] == binding_id
+
+    # Repeat from the last pre-click manifest to exercise receipt-only restart again.
+    state = store.load(path)
+    hop = _active_hop(state)
+    durable = ledger.path.read_bytes()
+    lookup_count = actions.locate_calls
+    assert resume()["status"] == "applied"
+    assert hop["receipt"] == current.receipt
+    assert hop["writer_lease_epoch"] == accepted["lease_epoch"]
+    assert client.send_calls == (0 if marker_before_manifest else 1)
+    assert actions.locate_calls == lookup_count
+    assert ledger.path.read_bytes() == durable
+    if original_reappears:
+        original_page.client.send.assert_not_awaited()
+
+    stop_actions = _ResumeAcceptedPage(state, SendReceipt.from_dict(current.receipt))
+    stop_actions.client.assert_ownership.return_value.url = final_url
+    stop_actions.page = replace(stop_actions.page, url=final_url)
+    stop_actions.locate_owned = AsyncMock(wraps=stop_actions.locate_owned)
+    state = store.save(path, state)
+    stopped = stop(store, state, worker, stop_actions)
+    assert stopped["cleanup"]["state"] == "STOP_RELEASED", stopped["cleanup"]["last_error"]
+    assert stop_actions.locate_owned.await_args.args[0]["roles"]["PLAN"]["page_id"] == replacement_binding.page_id
+    assert writer.close_binding(binding_id)["binding_status"] == "sealed"
+    assert ledger.path.read_bytes() == durable
+    stop_actions.client.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("previous_page_id", ["original-page", "unstarted-replacement"])
+def test_lost_sending_fresh_admission_preserves_previous_context(tmp_path, monkeypatch, previous_page_id):
+    store, state, worker, path, hop, ledger, _, original, _ = _prepare_lost_sending_record(
+        tmp_path, task_id="task-fresh-admission",
+        error="ComposerConflictError: composer changed or became unavailable inside the atomic send boundary",
+    )
+    _resume_writer_attempt(worker, state, hop, original.page_id, "intent_recorded", provisional=True)
+    role = state["roles"]["PLAN"]
+    role["binding_id"] = "stable-role-binding"
+    store.save(path, state)
+    selected_id = original.page_id if previous_page_id == "original-page" else previous_page_id
+    page = SimpleNamespace(url="https://chatgpt.com/", closed=False, attachments=())
+    page.is_closed = lambda: page.closed
+
+    async def close():
+        page.closed = True
+        page.attachments = ()
+
+    page.close = AsyncMock(side_effect=close)
+    actions = CDPATabActions(SimpleNamespace(pages=[page]), worker.config)
+    actions.locate_owned = AsyncMock(return_value=None)
+    monkeypatch.setattr(actions_module, "inspect_page_metadata", AsyncMock(return_value={
+        "page_id": selected_id, "binding_id": role["binding_id"], "role": role["physical_role"],
+        "team": state["team"], "task_id": state["task_id"],
+    }))
+    snapshot = SimpleNamespace(
+        page_id=selected_id,
+        manual_input_pending=False,
+        messages=(),
+        logical_turn_ids=(),
+        stop_visible=False,
+        transport_active=False,
+    )
+
+    async def snapshot_then_attach():
+        # Snapshot is already empty when a manual attachment arrives.
+        page.attachments = ("operator-draft.pdf",)
+        return snapshot
+
+    take_snapshot = AsyncMock(side_effect=snapshot_then_attach)
+    monkeypatch.setattr(actions_module, "ChatGPTPage", lambda page: SimpleNamespace(
+        snapshot=take_snapshot,
+    ))
+    monkeypatch.setattr(actions_module, "action_delay", AsyncMock())
+    monkeypatch.setattr(actions_module, "random_delay", AsyncMock())
+    open_role = AsyncMock(side_effect=RuntimeError("fixture does not allocate a new browser page"))
+    monkeypatch.setattr(actions_module, "ChatGPTWorkspace", lambda: SimpleNamespace(open_role=open_role))
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: actions)
+    durable = ledger.path.read_bytes()
+    recovered = asyncio.run(worker.advance(path, actions.browser_context))
+    control = recovered["controls"][-1]
+
+    take_snapshot.assert_awaited_once()
+    assert page.attachments == ("operator-draft.pdf",)
+    page.close.assert_not_awaited()
+    open_role.assert_not_awaited()
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "manual_composer_conflict"
+    assert selected_id in control["result"]["reason"]
+    assert control["result"]["next_safe_action"] == (
+        "HOLD. Preserve any composer input. Before resuming Fresh continuation, verify that "
+        "any existing role tab identified in the reason is absent and any composer conflict is resolved."
+    )
+    assert recovered["block_retryable"] is False
+    assert ledger.path.read_bytes() == durable
 
 
 def test_lost_sending_replacement_persists_admission_and_releases_gate_before_send(
@@ -3945,6 +4812,7 @@ def test_lost_sending_replacement_persists_admission_and_releases_gate_before_se
             ),
         )
     )
+    _resume_writer_attempt(worker, state, hop, old_binding.page_id, "intent_recorded", provisional=True)
     replacement_binding = PageBinding(
         "replacement-admission-page",
         state["roles"]["PLAN"]["physical_role"],
@@ -3975,7 +4843,7 @@ def test_lost_sending_replacement_persists_admission_and_releases_gate_before_se
         async def assert_ownership(self):
             return replacement_snapshot
 
-        async def send(self, prompt, **_kwargs):
+        async def send(self, prompt, **kwargs):
             self.send_calls += 1
             current_task = asyncio.current_task()
             assert current_task not in worker._endpoint_admission_holds
@@ -3990,6 +4858,7 @@ def test_lost_sending_replacement_persists_admission_and_releases_gate_before_se
             assert during is not None
             assert during.binding == replacement_binding
             assert during.baseline == replacement_baseline
+            kwargs["after_send_click"]()
             return SendReceipt(
                 prompt=prompt,
                 prompt_sha256=worker_module._sha(prompt),
@@ -4009,7 +4878,8 @@ def test_lost_sending_replacement_persists_admission_and_releases_gate_before_se
         async def locate_owned(self, _state, _role):
             return None
 
-        async def fresh_chat(self, _state, role, *, url, clean_for_send=False):
+        async def fresh_chat(self, _state, role, *, url, clean_for_send=False, preserve_previous_context=False):
+            assert preserve_previous_context
             assert role == "PLAN"
             assert url == "https://chatgpt.com/"
             assert clean_for_send is True
@@ -4036,7 +4906,7 @@ def test_lost_sending_replacement_persists_admission_and_releases_gate_before_se
 def test_lost_sending_bounded_continuation_failure_is_not_replayed(
     tmp_path: Path, monkeypatch
 ):
-    _store, state, worker, _path, hop, ledger, donor, _old_binding, _old_baseline = (
+    store, state, worker, path, hop, ledger, donor, old_binding, _old_baseline = (
         _prepare_lost_sending_record(
             tmp_path,
             task_id="task-resume-lost-sending-one-shot",
@@ -4046,6 +4916,7 @@ def test_lost_sending_bounded_continuation_failure_is_not_replayed(
             ),
         )
     )
+    _resume_writer_attempt(worker, state, hop, old_binding.page_id, "intent_recorded", provisional=True)
     replacement_binding = PageBinding(
         "replacement-one-shot", state["roles"]["PLAN"]["physical_role"]
     )
@@ -4088,7 +4959,8 @@ def test_lost_sending_bounded_continuation_failure_is_not_replayed(
             self.locate_calls += 1
             return None
 
-        async def fresh_chat(self, _state, _role, *, url, clean_for_send=False):
+        async def fresh_chat(self, _state, _role, *, url, clean_for_send=False, preserve_previous_context=False):
+            assert preserve_previous_context
             self.fresh_calls += 1
             assert url == "https://chatgpt.com/"
             assert clean_for_send is True
@@ -4097,7 +4969,12 @@ def test_lost_sending_bounded_continuation_failure_is_not_replayed(
     actions = Actions()
     monkeypatch.setattr(worker, "_publish_heartbeat", lambda *args, **kwargs: None)
     first_control = state["controls"][-1]
-    asyncio.run(worker._recover_resume_sending(state, hop, first_control, actions))
+
+    def persist_admission():
+        store.save(path, state)
+        worker._release_endpoint_admission()
+
+    asyncio.run(worker._recover_resume_sending(state, hop, first_control, actions, persist_admission=persist_admission))
     first_record = ledger.get(hop["request_id"])
     assert first_control["result"]["reason_code"] == "send_acceptance_ambiguous"
     assert worker._rate_limit_cooldown["state"] == "active"
@@ -5116,3 +5993,204 @@ def test_recovering_resume_control_survives_worker_restart_and_observes_active_p
     assert resumed["status"] == "applied"
     assert resumed["result"]["action"] == "observe_existing_response"
     assert resumed["result"]["postcondition"] == "response_observation_started"
+
+
+@pytest.mark.parametrize("mode", ["temporary", "persistent"])
+def test_clean_empty_terminal_auto_repairs_immediately_option_b(tmp_path: Path, monkeypatch, mode: str):
+    from test_cdpa_temporary_workflow import TemporaryWorkflowActions
+
+    store, state, worker, path, hop, receipt, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id=f"task-opt-b-{mode}", conversation_mode=mode,
+    )
+    original_url = "https://chatgpt.com/c/exact-opt-b" + ("?temporary-chat=true" if mode == "temporary" else "")
+    hop["conversation_url"] = original_url
+    state["roles"]["PLAN"]["page_url"] = original_url
+    state = store.save(path, state)
+    hop = _active_hop(state)
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    assistant = MessageSnapshot("assistant", "blank-assistant", "blank-turn", "", ("copy",))
+    snapshot = replace(
+        ready_client(state, "PLAN").assert_ownership.return_value,
+        url=original_url,
+        state=ChatGPTState.WAITING_PROMPT,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user, assistant),
+    )
+
+    class Client:
+        binding = receipt.binding
+        page = SimpleNamespace(
+            evaluate=AsyncMock(return_value=state["roles"]["PLAN"].get("temporary_document_id"))
+        )
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+        def page_observation(self):
+            return {"status": "IS_STREAMING"}
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, original_url, False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    browser = SimpleNamespace(pages=[])
+
+    first = asyncio.run(worker.advance(path, browser))
+    assert _active_hop(first)["wait"]["controller_reason"] == "empty_terminal_observing"
+
+    second = asyncio.run(worker.advance(path, browser))
+    repair = _active_hop(second)
+    assert second["status"] == "RUNNING"
+    assert repair["kind"] == "route_repair"
+    assert repair["parent_hop_id"] == hop["hop_id"]
+    parent = next(item for item in second["hops"] if item["hop_id"] == hop["hop_id"])
+    assert parent["wait"]["controller_reason"] == "empty_terminal_report_repair"
+    assert parent["receipt"] == receipt.to_dict()
+
+
+@pytest.mark.parametrize("stale_report", [False, True])
+def test_resume_valid_route_json_missing_or_stale_report_queues_report_repair(
+    tmp_path: Path, monkeypatch, stale_report: bool
+):
+    store, state, worker, path, plan, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-resume-missing-report-json", conversation_mode="persistent",
+    )
+    plan_path = plan["expected_report_path"]
+    (tmp_path / plan_path).write_text(
+        f"# PLAN handoff\n\nCDPA-RESULT {plan['report_result']['key']}: "
+        + json.dumps({"route": "DEV", "handoff": plan_path})
+        + "\n",
+        encoding="utf-8",
+    )
+    asyncio.run(worker._waiting(state, plan, None, path))
+    hop = _active_hop(state)
+    asyncio.run(worker._pre_send(state, hop, FakeActions()))
+    receipt, _ = _accept_test_hop(state, hop)
+    hop["conversation_url"] = "https://chatgpt.com/c/dev-report-repair"
+    state["roles"]["DEV"]["page_url"] = hop["conversation_url"]
+    if stale_report:
+        stale_file = tmp_path / hop["expected_report_path"]
+        stale_file.parent.mkdir(parents=True, exist_ok=True)
+        stale_file.write_text("# Stale prior report content\nROUTE: PAUSE\n", encoding="utf-8")
+        worker._prepare_report_result(state, hop, hop["expected_report_path"])
+    worker._start_wait_budget_from_sent(hop)
+    hop["wait"]["controller_progress_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    blocked = store.save(path, {**state, "status": "BLOCKED", "block_code": "accepted_report_latest_turn_unverified", "block_reason": "missing"})
+    _queue_blocked_resume(store, blocked, code="accepted_report_latest_turn_unverified", reason="missing")
+
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    reply = MessageSnapshot(
+        "assistant", "turn4-assistant", "turn4-a",
+        json.dumps({"route": "PLAN", "handoff": hop["expected_report_path"]}),
+        (),
+    )
+    snapshot = replace(
+        ready_client(state, "DEV").assert_ownership.return_value,
+        url=hop["conversation_url"],
+        state=ChatGPTState.WAITING_PROMPT,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user, reply),
+    )
+
+    class Client:
+        binding = receipt.binding
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, hop["conversation_url"], False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+    if resumed["controls"][-1]["status"] == "recovering":
+        resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+
+    control = resumed["controls"][-1]
+    repair = _active_hop(resumed)
+    assert control["status"] == "applied"
+    assert resumed["status"] == "RUNNING"
+    assert resumed["block_code"] is None
+    assert repair["kind"] == "report_repair"
+    assert repair["locked_route"] == "PLAN"
+    assert repair["locked_handoff"] == hop["expected_report_path"]
+
+
+def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_path: Path, monkeypatch):
+    from playwright_auto.chatgpt_models import classify_chatgpt_state
+
+    store, state, worker, path, hop, receipt, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-resume-submitting-user", conversation_mode="temporary",
+    )
+    original_url = "https://chatgpt.com/c/mcd-flex-exact?temporary-chat=true"
+    hop["conversation_url"] = original_url
+    state["roles"]["PLAN"]["page_url"] = original_url
+    worker._start_wait_budget_from_sent(hop)
+    hop["wait"]["controller_progress_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    blocked = store.save(
+        path, {**state, "status": "BLOCKED", "block_code": "response_terminal_missing", "block_reason": "timeout"}
+    )
+    _queue_blocked_resume(store, blocked, code="response_terminal_missing", reason="timeout")
+
+    user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
+    real_dom_state = classify_chatgpt_state(
+        {"composer_present": True, "composer_text": "", "messages": [user.to_dict()]}
+    )
+    assert real_dom_state is ChatGPTState.SUBMITTING
+    snapshot = replace(
+        ready_client(state, "PLAN").assert_ownership.return_value,
+        url=original_url,
+        state=real_dom_state,
+        send_enabled=False,
+        stop_visible=False,
+        messages=(user,),
+    )
+
+    class Client:
+        binding = receipt.binding
+        page = SimpleNamespace(
+            evaluate=AsyncMock(return_value=state["roles"]["PLAN"].get("temporary_document_id"))
+        )
+
+        async def wait_snapshot(self, _receipt, **_kwargs):
+            return snapshot
+
+        def page_observation(self):
+            return {"status": "IS_STREAMING"}
+
+    acquired = AcquiredRole(Client(), receipt.binding.page_id, original_url, False, False)
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            return acquired
+
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
+    monkeypatch.setattr(
+        worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0)
+    )
+    resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+    if resumed["controls"][-1]["status"] == "recovering":
+        resumed = asyncio.run(worker.advance(path, SimpleNamespace(pages=[])))
+
+    control = resumed["controls"][-1]
+    repair = _active_hop(resumed)
+    assert control["status"] == "applied"
+    assert control["result"]["postcondition"] == "route_repair_queued"
+    assert resumed["status"] == "RUNNING"
+    assert resumed["block_code"] is None
+    assert repair["kind"] == "route_repair"
+    assert repair["parent_hop_id"] == hop["hop_id"]

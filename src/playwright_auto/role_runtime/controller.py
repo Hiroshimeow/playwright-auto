@@ -304,6 +304,81 @@ class RoleController:
         return self._remember(ctx, Decision(Action.WAIT, "wait_response"))
 
     @staticmethod
+    def _try_missing_report_repair(
+        worker: Any,
+        state: dict[str, Any],
+        hop: dict[str, Any],
+        acquired: Any,
+        snapshot: Any,
+        wait: dict[str, Any],
+        *,
+        reason: str,
+        block_on_failure: bool,
+    ) -> Decision | None:
+        if not worker._check_idle_report_repair(
+            state, hop, acquired, snapshot, block_on_failure=block_on_failure
+        ):
+            return Decision(Action.BLOCK, state["block_code"]) if block_on_failure else None
+        if not worker._repair_report_without_response(state, hop, allow_missing=True):
+            return None
+        if hop.get("report_path"):
+            return Decision(Action.ACCEPT, "verified_report_result")
+        if state.get("status") == "BLOCKED":
+            return Decision(Action.BLOCK, state["block_code"])
+        wait.update(controller_decision=Action.REPAIR.value, controller_reason=reason)
+        return Decision(Action.REPAIR, reason)
+
+    @staticmethod
+    def _report_file_settling_decision(
+        policy: Any,
+        worker: Any,
+        state: dict[str, Any],
+        hop: dict[str, Any],
+        decision: Decision,
+        wait: dict[str, Any],
+        *,
+        now: datetime,
+        expects_report_result: bool,
+        persistent_report_resume: bool,
+        terminal_recheck: bool,
+        bounded_repair_reply: bool,
+    ) -> Decision | None:
+        stable_seconds = float(getattr(policy, "response_stable_seconds", 0.0) or 0.0)
+        settle_seconds = float(getattr(policy, "report_settle_seconds", 0.0) or 0.0)
+        eligible = (
+            decision.action is Action.ACCEPT and decision.reason != "verified_report_result"
+        ) or (expects_report_result and decision.reason == "empty_terminal_response")
+        if not eligible:
+            wait.pop("report_file_settling_since", None)
+            return None
+        if (
+            stable_seconds <= 0
+            or settle_seconds <= 0
+            or persistent_report_resume
+            or terminal_recheck
+            or bounded_repair_reply
+            or bool(wait.get("terminal_continuation_unresolved"))
+            or not callable(getattr(worker, "_local_report_file_pending", None))
+        ):
+            return None
+        response_arg = decision.response if decision.action is Action.ACCEPT else None
+        if not worker._local_report_file_pending(state, hop, response_arg):
+            wait.pop("report_file_settling_since", None)
+            return None
+        if callable(getattr(worker, "_poll_running_report_result", None)) and worker._poll_running_report_result(
+            state, hop, force=True,
+        ):
+            wait.pop("report_file_settling_since", None)
+            return Decision(Action.ACCEPT, "verified_report_result")
+        since = parse_time(wait.get("report_file_settling_since"))
+        if since is None:
+            wait["report_file_settling_since"] = now.isoformat()
+            since = now
+        if (now - since).total_seconds() < settle_seconds:
+            return Decision(Action.WAIT, "report_file_settling")
+        return None
+
+    @staticmethod
     def _remember(ctx: Context, decision: Decision) -> Decision:
         ctx.wait["controller_reason"] = decision.reason
         ctx.wait["controller_decision"] = decision.action.value
@@ -408,7 +483,7 @@ class RoleController:
         phase: str = "waiting", wait_ms: int = 5_000,
         recover_missing_terminal: bool = False,
     ) -> Decision:
-        from ..chatgpt import MessageSnapshot, RateLimitBlockedError, SendReceipt
+        from ..chatgpt import RateLimitBlockedError, SendReceipt
         from ..cdpa_routes import RouteContractError
         from ..cdpa_runtime_registry import REPORT_RECOVERABLE_BLOCK_CODES, REPORT_RECHECK_PENDING_MESSAGE
         from ..cdpa_worker import _is_read_only_route_repair, _report_mode
@@ -419,7 +494,6 @@ class RoleController:
         expects_report_result = phase == "waiting" and isinstance(hop.get("report_result"), Mapping)
         persistent_report_resume = (
             recover_missing_terminal and expects_report_result
-            and state.get("conversation_mode") != "temporary"
             and state.get("workflow_mode", "team") == "team"
             and hop.get("kind") not in {"route_repair", "report_repair"}
         )
@@ -513,40 +587,6 @@ class RoleController:
         ):
             decision = Decision(Action.BLOCK, "accepted_report_latest_turn_unverified")
             wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
-        if persistent_report_resume:
-            if worker._poll_running_report_result(state, hop, force=True):
-                return Decision(Action.ACCEPT, "verified_report_result")
-            if decision.action is Action.ACCEPT:
-                try:
-                    evidence = worker._terminal_route_evidence(state, hop, decision.response)
-                    report_sha256 = evidence.get("report_sha256")
-                    if report_sha256 and report_sha256 == hop["report_result"].get("prior_sha256"):
-                        raise ValueError("the report is unchanged from before Send")
-                except (ValueError, OSError):
-                    worker._block(
-                        state, "The accepted reply has no verified exact report. Recover the report, then Resume.",
-                        code="accepted_report_repair_unavailable",
-                    )
-                    return Decision(Action.BLOCK, "accepted_report_repair_unavailable")
-            elif decision.reason == "result_stability":
-                return decision
-            else:
-                if not worker._check_idle_report_repair(state, hop, acquired, snapshot):
-                    return Decision(Action.BLOCK, state["block_code"])
-                if decision.reason == "empty_terminal_observing":
-                    return decision
-                wait.update(controller_decision=Action.REPAIR.value, controller_reason="idle_accepted_report_repair")
-                if worker._repair_report_without_response(state, hop, allow_missing=True):
-                    if hop.get("report_path"):
-                        return Decision(Action.ACCEPT, "verified_report_result")
-                    if state.get("status") != "BLOCKED":
-                        return Decision(Action.REPAIR, "idle_accepted_report_repair")
-                if state.get("status") != "BLOCKED":
-                    worker._block(
-                        state, "The exact report cannot be reconciled safely. Recover its verified result, then Resume.",
-                        code="accepted_report_repair_unavailable",
-                    )
-                return Decision(Action.BLOCK, state["block_code"])
         if idle_report_repair:
             if worker._use_parent_report_for_repair(state, hop):
                 return Decision(Action.ACCEPT, "verified_report_result")
@@ -558,31 +598,77 @@ class RoleController:
             and expects_report_result and hop.get("kind") == "route_repair"
             and worker._empty_terminal_repair_parent(state, hop) is not None
         )
+        # Waterfall Tier 1: consume an already-valid new report file before any repair or block.
         if expects_report_result and (
-            bounded_repair_reply or decision.action is Action.REPAIR
+            persistent_report_resume
+            or bounded_repair_reply
+            or decision.action is Action.REPAIR
             or decision.reason in REPORT_RECOVERABLE_BLOCK_CODES | {"ui_error"}
         ):
             if worker._poll_running_report_result(state, hop, force=True):
                 return Decision(Action.ACCEPT, "verified_report_result")
-            if bounded_repair_reply:
-                decision = Decision(Action.BLOCK, "route_repair_invalid_response")
-                wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
-            if decision.reason == "empty_terminal_response":
-                allow_missing = (
-                    recover_missing_terminal
-                    and str(state.get("workflow_mode") or "team").lower() == "team"
-                    and not getattr(snapshot, "retry_visible", False)
+        if bounded_repair_reply:
+            decision = Decision(Action.BLOCK, "route_repair_invalid_response")
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
+        settling = self._report_file_settling_decision(
+            self.policy,
+            worker,
+            state,
+            hop,
+            decision,
+            wait,
+            now=datetime.now(timezone.utc),
+            expects_report_result=expects_report_result,
+            persistent_report_resume=persistent_report_resume,
+            terminal_recheck=terminal_recheck,
+            bounded_repair_reply=bounded_repair_reply,
+        )
+        if settling is not None:
+            if settling.action is Action.ACCEPT:
+                return settling
+            decision = settling
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
+        # Waterfall Tiers 3 & 4: valid/malformed DOM responses without a report file
+        # fall through to _record_response()->_responded()->_repair_report() or _queue_format_repair().
+        # Waterfall Tier 5: idle/empty terminal turns queue route_repair when safe.
+        if persistent_report_resume and decision.action not in {Action.ACCEPT, Action.REPAIR}:
+            if decision.reason == "result_stability":
+                return decision
+            if decision.reason == "empty_terminal_observing":
+                if not worker._check_idle_report_repair(state, hop, acquired, snapshot):
+                    return Decision(Action.BLOCK, state["block_code"])
+                return decision
+            repair_reason = (
+                "empty_terminal_report_repair"
+                if decision.reason == "empty_terminal_response"
+                else "idle_accepted_report_repair"
+            )
+            repaired = self._try_missing_report_repair(
+                worker, state, hop, acquired, snapshot, wait,
+                reason=repair_reason, block_on_failure=True,
+            )
+            if repaired is not None:
+                return repaired
+            worker._block(
+                state, "The exact report cannot be reconciled safely. Recover its verified result, then Resume.",
+                code="accepted_report_repair_unavailable",
+            )
+            return Decision(Action.BLOCK, state["block_code"])
+        if expects_report_result and decision.reason == "empty_terminal_response":
+            if worker._repair_report_without_response(state, hop, allow_missing=False):
+                if hop.get("report_path"):
+                    return Decision(Action.ACCEPT, "verified_report_result")
+                if state.get("status") == "BLOCKED":
+                    return decision
+                wait.update(controller_decision=Action.REPAIR.value, controller_reason="invalid_report_result")
+                return Decision(Action.REPAIR, "invalid_report_result")
+            if not getattr(snapshot, "retry_visible", False):
+                repaired = self._try_missing_report_repair(
+                    worker, state, hop, acquired, snapshot, wait,
+                    reason="empty_terminal_report_repair", block_on_failure=False,
                 )
-                if (not recover_missing_terminal or allow_missing) and worker._repair_report_without_response(
-                    state, hop, allow_missing=allow_missing,
-                ):
-                    if hop.get("report_path"):
-                        return Decision(Action.ACCEPT, "verified_report_result")
-                    if allow_missing and state.get("status") == "BLOCKED":
-                        return decision
-                    reason = "empty_terminal_report_repair" if allow_missing else "invalid_report_result"
-                    wait.update(controller_decision=Action.REPAIR.value, controller_reason=reason)
-                    return Decision(Action.REPAIR, reason)
+                if repaired is not None:
+                    return repaired
         if decision.reason == "empty_terminal_response" and temporary_team and not expects_report_result:
             # A format repair can itself finish blank. Start blank recovery
             # with a read-only prompt before regenerating any repair turn.
@@ -799,7 +885,7 @@ class RoleController:
             if decision.reason != "response_timeout_recheck":
                 wait["controller_progress_at"] = now.isoformat()
             wait["controller_last_refresh_at"] = now.isoformat()
-            for key in ("mcp_allow_clicked_at", "mcp_allow_seen_at", "mcp_allow_retry_at"):
+            for key in ("mcp_allow_clicked_at", "mcp_allow_seen_at"):
                 wait.pop(key, None)
             return decision
         raise ValueError(f"not a browser action: {decision.action}")
@@ -899,11 +985,28 @@ class RoleController:
                 int(getattr(snapshot, "mcp_permission_node_count", 0) or 0)
                 or int(getattr(snapshot, "mcp_permission_allow_count", 0) or 0)
             )
+            if dom_permission_present and not wait.get("mcp_allow_dispatch_error"):
+                read_probe = getattr(client, "read_wait_probe", None)
+                if callable(read_probe):
+                    try:
+                        live_probe = await read_probe()
+                        dom_permission_present = bool(
+                            int(getattr(live_probe, "mcp_permission_node_count", 0) or 0)
+                            or int(getattr(live_probe, "mcp_permission_allow_count", 0) or 0)
+                        )
+                    except Exception:
+                        pass
             if not dom_permission_present:
                 clear = getattr(client, "clear_permission_action", None)
                 if callable(clear):
                     clear()
-                for key in ("mcp_allow_seen_at", "mcp_allow_seen_target", "mcp_allow_retry_at", "mcp_allow_dispatch_error"):
+                for key in (
+                    "mcp_allow_seen_at",
+                    "mcp_allow_seen_target",
+                    "mcp_allow_pending_at",
+                    "mcp_allow_pending_target",
+                    "mcp_allow_dispatch_error",
+                ):
                     wait.pop(key, None)
                 _remember_allow(wait, now, "stale_cleared", target)
                 return Decision(Action.WAIT, "mcp_allow_stale_cleared")
@@ -911,7 +1014,7 @@ class RoleController:
             # bounded attempt. Reuse the normal post-Allow window so that
             # no UI progress becomes F5 after five seconds instead of an
             # unbounded five-second redispatch loop.
-            for key in ("mcp_allow_seen_at", "mcp_allow_seen_target", "mcp_allow_retry_at"):
+            for key in ("mcp_allow_seen_at", "mcp_allow_seen_target"):
                 wait.pop(key, None)
             # The handler did not acknowledge a click. Preserve ambiguity
             # without falsely claiming the permission was dispatched.
@@ -920,7 +1023,7 @@ class RoleController:
             _remember_allow(wait, now, "handler_pending", target)
             return Decision(Action.WAIT, "mcp_allow_handler_pending")
         for key in (
-            "mcp_allow_seen_at", "mcp_allow_seen_target", "mcp_allow_retry_at",
+            "mcp_allow_seen_at", "mcp_allow_seen_target",
             "mcp_allow_dispatch_error", "mcp_allow_pending_at", "mcp_allow_pending_target",
         ):
             wait.pop(key, None)
@@ -1026,6 +1129,7 @@ class RoleController:
         wait["provider_retry"] = record
         wait.pop("retry_seen_at", None)
         wait.pop("empty_terminal_seen", None)
+        wait.pop("report_file_settling_since", None)
         if not intent_created:
             decision = Decision(
                 Action.WAIT,

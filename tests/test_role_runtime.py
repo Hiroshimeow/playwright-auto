@@ -30,11 +30,15 @@ def test_allow_requires_an_actionable_dom_surface(actionable):
     current = snapshot(mcp_permission_node_count=1,
                        mcp_permission_allow_count=int(actionable),
                        mcp_permission_surface_key="test-surface")
-    result = step(current, {})
-    assert (result.action, result.reason) == (
-        (Action.ALLOW, "mcp_allow_ready") if actionable
-        else (Action.BLOCK, "permission_surface_unactionable")
-    )
+    wait = {}
+    result = step(current, wait)
+    if not actionable:
+        assert (result.action, result.reason) == (Action.BLOCK, "permission_surface_unactionable")
+        return
+    assert (result.action, result.reason) == (Action.WAIT, "mcp_allow_observing")
+    assert step(current, wait, 2).reason == "mcp_allow_observing"
+    ready = step(current, wait, 3)
+    assert (ready.action, ready.reason) == (Action.ALLOW, "mcp_allow_ready")
 
 
 def test_temporary_save_offer_does_not_block_consuming_completed_response():
@@ -56,11 +60,60 @@ def test_valid_result_wins_over_permission_evidence_after_five_second_stability(
     current = current_result(mcp_permission_node_count=1, mcp_permission_allow_count=1,
                              mcp_permission_surface_key="test-surface")
     wait = {}
-    assert step(current, wait).action is Action.ALLOW
+    assert step(current, wait).reason == "mcp_allow_observing"
+    assert step(current, wait, 3).action is Action.ALLOW
     result = step(current, wait, 5)
     assert result.action is Action.ACCEPT
     assert result.reason == "valid_bound_result"
     assert result.response.text == "result"
+
+
+def test_allow_disappearance_during_3s_grace_returns_to_normal_wait():
+    current = snapshot(
+        mcp_permission_node_count=1,
+        mcp_permission_allow_count=1,
+        mcp_permission_surface_key="mv3-auto-clicked-surface",
+    )
+    wait = {}
+    assert step(current, wait).reason == "mcp_allow_observing"
+    assert step(current, wait, 2).reason == "mcp_allow_observing"
+    assert "mcp_allow_clicked_target" not in wait
+    assert "mcp_allow_pending_at" not in wait
+    # External MV3 script clicks Allow before CDPA's 3s grace expires.
+    result = step(snapshot(), wait, 2.5)
+    assert (result.action, result.reason) == (Action.WAIT, "wait_response")
+    assert "mcp_allow_seen_at" not in wait
+    assert "mcp_allow_seen_target" not in wait
+
+
+def test_failed_allow_when_live_dom_button_just_vanished_clears_without_pending():
+    current = snapshot(
+        mcp_permission_node_count=1,
+        mcp_permission_allow_count=1,
+        mcp_permission_surface_key="race-surface",
+    )
+    wait = {"mcp_allow_seen_at": NOW.isoformat(), "mcp_allow_seen_target": "race-surface"}
+
+    class Client:
+        cleared = False
+
+        async def auto_allow_mcp_permission(self, *, passive_action=None, **_identity):
+            return None
+
+        async def read_wait_probe(self):
+            return snapshot(mcp_permission_node_count=0, mcp_permission_allow_count=0)
+
+        def clear_permission_action(self):
+            self.cleared = True
+
+    client = Client()
+    result = asyncio.run(RoleController().browser_action(
+        client, current, wait, None, Decision(Action.ALLOW, "mcp_allow_ready")
+    ))
+    assert (result.action, result.reason) == (Action.WAIT, "mcp_allow_stale_cleared")
+    assert client.cleared is True
+    assert "mcp_allow_pending_at" not in wait
+    assert "mcp_allow_seen_at" not in wait
 
 
 def test_allow_disappearance_returns_to_normal_wait_without_refresh():
@@ -301,7 +354,9 @@ def test_unknown_dialog_waits_but_permission_dialog_uses_allow_handler():
     assert step(snapshot(blocking_dialogs=("Unexpected dialog",)), {}).reason == "blocking_dialog_wait"
     current = snapshot(blocking_dialogs=("MCP permission",), mcp_permission_node_count=1,
                        mcp_permission_allow_count=1, mcp_permission_surface_key="test-surface")
-    assert step(current, {}).reason == "mcp_allow_ready"
+    wait = {}
+    assert step(current, wait).reason == "mcp_allow_observing"
+    assert step(current, wait, 3).reason == "mcp_allow_ready"
 
 
 @pytest.mark.parametrize("stop", [False, True])

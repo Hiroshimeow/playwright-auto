@@ -31,15 +31,17 @@ class ExactSendActions(FakeActions):
     def __init__(self, client):
         super().__init__()
         self.client = client
+        self.locate_calls = 0
 
     async def locate_owned(self, state, role):
+        self.locate_calls += 1
         record = state["roles"][role]
         return SimpleNamespace(
             client=self.client,
             page_id=record.get("page_id") or f"page-{record['physical_role']}",
             url=record.get("page_url") or "https://chatgpt.com/",
             created=False,
-            new_chat=True,
+            new_chat=self.locate_calls == 1,
         )
 
 

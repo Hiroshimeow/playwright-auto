@@ -26,7 +26,7 @@ def test_offline_pool_recognizes_the_accepted_turns_report(tmp_path, monkeypatch
     )
     quiet(worker, monkeypatch)
     if already_waiting_for_browser:
-        state = worker._set_pool_wait(state, waiting=True)
+        state = worker._set_pool_wait(state, waiting=True, affected=set())
     expected = hop["expected_report_path"]
     key = hop["report_result"]["key"]
     result = json.dumps({"route": "DEV", "handoff": expected})
@@ -268,3 +268,46 @@ def test_initial_browser_is_preference_not_team_invariant(tmp_path, monkeypatch)
             await pool.close()
     asyncio.run(run())
     assert observed == [second["endpoint_id"]]
+
+
+def test_pool_wait_burst_projects_each_task_once_per_cycle(tmp_path, monkeypatch):
+    import playwright_auto.cdpa_worker as worker_module
+
+    count = 20
+    worker, store, first, second, tasks = _setup(tmp_path, task_count=count)
+    quiet(worker, monkeypatch)
+    builds = []
+    original = worker_module.build_task_projection
+    monkeypatch.setattr(
+        worker_module, "build_task_projection",
+        lambda raw, **kwargs: (builds.append(raw["task_id"]), original(raw, **kwargs))[1],
+    )
+    running = [_execution(endpoint["endpoint_id"], f"busy-{i}-{j}")
+               for i, endpoint in enumerate((first, second)) for j in range(2)]
+    monkeypatch.setattr(worker, "_running_executions", lambda _tasks=None: running)
+
+    async def run():
+        pool = await _pool(store)
+        try:
+            await worker.run_once_pool(pool)
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
+    registry = worker.registry.tasks_by_id
+    assert {task["task_id"] for task in tasks} == {
+        task_id for task_id, state in registry.items() if state["status"] == "WAITING"
+    }
+    # O(k): the per-task publish re-projected every WAITING task each time (~k^2/2).
+    assert len(builds) <= 4 * count, len(builds)
+    db = worker.runtime_db
+    stored = {task_id: db.get_task_detail(task_id) for task_id in registry}
+    all_tasks, waiting_order, evidence = worker._projection_inputs()
+    browser = worker._browser_projection or {}
+    worker._upsert_task_projections(
+        worker.registry, all_tasks, waiting_order, evidence, set(registry),
+        browser_pages=browser.get("pages", ()),
+        browser_connected=browser.get("connected"),
+        endpoint_connected=browser.get("endpoint_connected"),
+    )
+    assert {task_id: db.get_task_detail(task_id) for task_id in registry} == stored

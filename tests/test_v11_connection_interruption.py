@@ -138,7 +138,10 @@ def test_permission_surface_is_handled_before_connection_stall_timer():
     wait = {}
     first = observed(mcp_permission_node_count=1, mcp_permission_allow_count=1,
                      mcp_permission_surface_key="permission-one")
-    assert decide(first, wait, 0).action is Action.ALLOW
+    observing = decide(first, wait, 0)
+    assert (observing.action, observing.reason) == (Action.WAIT, "mcp_allow_observing")
+    ready = decide(first, wait, 3)
+    assert (ready.action, ready.reason) == (Action.ALLOW, "mcp_allow_ready")
     # A remaining permission belongs to the permission owner's own bounded window.
     result = decide(first, wait, 601)
     assert result.reason != "connection_interrupted_unconfirmed"

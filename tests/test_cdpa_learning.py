@@ -251,3 +251,76 @@ def test_final_plan_contract_requires_current_acceptance_without_extra_learning_
         assert "no known in-scope failure remaining" in prompt
         assert "Use DONE only as the authorized closing_role" in prompt
         assert "post-DONE model pass" not in prompt
+
+
+def test_learning_signals_normalize_durable_stall_prompt_budget_and_cross_endpoint():
+    stall = cdpa_learning.normalize_learning_signal(
+        "stall", role="DEV", facts={"same_state_observations": 3, "progress_events": 0}
+    )
+    assert stall.kind == "stall"
+    assert "durable no-progress" in stall.lesson
+    with pytest.raises(LearningEditError, match="durable"):
+        cdpa_learning.normalize_learning_signal(
+            "stall", role="DEV", facts={"wall_clock_seconds": 900}
+        )
+
+    budget = cdpa_learning.normalize_learning_signal(
+        "prompt_budget", role="PLAN", facts={"current_chars": 9200, "budget_chars": 10000}
+    )
+    assert "preserve required protocol" in budget.lesson
+
+    sync = cdpa_learning.normalize_learning_signal(
+        "cross_endpoint_sync", role="DEV", facts={"recovered": True}
+    )
+    assert "never replay Send" in sync.lesson
+    assert "endpoint" in sync.lesson.lower()
+
+
+def test_role_specific_learning_signal_sanitizes_and_deduplicates_through_existing_update(tmp_path: Path):
+    root = _repository(tmp_path)
+    signal = cdpa_learning.normalize_learning_signal(
+        "role_lesson",
+        role="DEV",
+        facts={"lesson": "Verify selector semantics before activating a recovered locator."},
+    )
+    evidence = cdpa_learning.update_learning_signal(root, signal)
+    assert evidence is not None
+    text = (root / "LEARNING.md").read_text(encoding="utf-8")
+    assert signal.lesson in text
+    assert cdpa_learning.update_learning_signal(root, signal) is None
+
+    with pytest.raises(LearningEditError, match="sensitive or transient"):
+        cdpa_learning.normalize_learning_signal(
+            "role_lesson",
+            role="DEV",
+            facts={"lesson": "Use C:\\secret\\task for cdpa-idem-deadbeef."},
+        )
+
+
+def test_incident_learning_signal_keeps_classification_without_transient_ids():
+    signal = cdpa_learning.normalize_learning_signal(
+        "incident", role="TEST", incident_class="browser_acquisition", facts={}
+    )
+    assert signal.incident_class == "browser_acquisition"
+    assert "browser_acquisition" in signal.lesson
+
+
+def test_runtime_facts_emit_all_learning_core_signals_through_existing_normalizer():
+    signals = cdpa_learning.learning_signals_from_runtime_facts(
+        {
+            "role_lesson": "Keep recovery evidence separate from action authority.",
+            "stall_detected": True,
+            "same_state_observations": 4,
+            "durable_progress_events": 0,
+            "prompt_budget_pressure": True,
+            "prompt_chars": 9000,
+            "prompt_budget_chars": 10000,
+            "cross_endpoint_recovery": True,
+        },
+        role="DEV",
+        incident_class="selector_drift",
+    )
+    assert [signal.kind for signal in signals] == [
+        "incident", "role_lesson", "stall", "prompt_budget", "cross_endpoint_sync"
+    ]
+    assert all("cdpa-idem" not in signal.lesson for signal in signals)

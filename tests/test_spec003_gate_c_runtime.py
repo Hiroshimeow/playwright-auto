@@ -109,15 +109,27 @@ def test_t075_unresolved_stop_retains_writer_and_evidence(writers, abandon, atte
     if attempt_state != "intent_recorded":
         writers.transition_attempt(attempt["attempt_id"], attempt_state)
     before = writers.db.get_command(attempt["attempt_id"])
-    with pytest.raises(ValueError, match="WRITER_LEASE_BUSY"):
-        writers.close_binding("one", abandon=abandon)
-    assert writers.get_binding("one")["binding_status"] == "active"
-    assert writers.endpoint_in_use("ep-1")
-    assert writers.db.get_command(attempt["attempt_id"]) == before
-    with writers.db.connection() as connection:
-        durable, _ = writers._load_state(connection)
-    assert not durable["quarantine"]
-    assert "one" in durable["page_claims"].values()
+    if abandon:
+        sealed = writers.close_binding("one", abandon=True)
+        assert sealed["binding_status"] == "sealed"
+        assert not writers.endpoint_in_use("ep-1")
+        after = writers.db.get_command(attempt["attempt_id"])
+        assert after is not None
+        assert after["status"] == "applied"
+        assert before is not None
+        with writers.db.connection() as connection:
+            durable, _ = writers._load_state(connection)
+        assert "one" not in durable["page_claims"].values()
+    else:
+        with pytest.raises(ValueError, match="WRITER_LEASE_BUSY"):
+            writers.close_binding("one")
+        assert writers.get_binding("one")["binding_status"] == "active"
+        assert writers.endpoint_in_use("ep-1")
+        assert writers.db.get_command(attempt["attempt_id"]) == before
+        with writers.db.connection() as connection:
+            durable, _ = writers._load_state(connection)
+        assert not durable["quarantine"]
+        assert "one" in durable["page_claims"].values()
 
 
 def test_t075_sealed_release_is_idempotent_and_preserves_flags(writers):
@@ -581,6 +593,7 @@ def test_t089_temporary_chat_gate_c_uses_document_scoped_writer_identity(tmp_pat
     from playwright_auto.cdpa_conversations import ConversationWriterLease
     from playwright_auto.cdpa_runtime_db import RuntimeDB
     from playwright_auto.cdpa_worker import CDPAWorker
+    from test_gate_c_fresh_reacquire import persist_gate_c_receipt
 
     db = RuntimeDB(tmp_path / "temporary.sqlite3")
     db.ensure_schema()
@@ -637,9 +650,9 @@ def test_t089_temporary_chat_gate_c_uses_document_scoped_writer_identity(tmp_pat
         assert attempt["state"] == "intent_recorded"
         assert hop["send_attempt_id"] == attempt["attempt_id"]
 
-        worker._gate_c_mark_send_accepted(
-            state, hop, "PLAN", "https://chatgpt.com/?temporary-chat=true"
-        )
+        ledger = persist_gate_c_receipt(tmp_path, state, hop, acquired.page_id)
+        hop["conversation_url"] = "https://chatgpt.com/?temporary-chat=true"
+        worker._gate_c_mark_send_accepted(state, hop, ledger)
         accepted = writer.get_binding(binding_id)
         assert accepted["canonical_conversation_id"] is None
         assert accepted["temporary_chat"] is True

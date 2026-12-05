@@ -141,9 +141,14 @@ def test_store_detects_source_drift(tmp_path):
         store.verify_evidence(obs)
 
 
-def _promote(root: str, expected: int, queue):
+def _promote(root: str, expected: int, approved_evaluation_sha256: str, queue):
     try:
-        pointer = LabStore(Path(root)).promote("version-1", expected_generation=expected, reason="race")
+        pointer = LabStore(Path(root)).promote(
+            "version-1",
+            expected_generation=expected,
+            reason="race",
+            approved_evaluation_sha256=approved_evaluation_sha256,
+        )
         queue.put(("ok", pointer["generation"]))
     except Exception as exc:
         queue.put(("error", str(exc)))
@@ -155,18 +160,34 @@ def test_promotion_rollback_and_generation_race(tmp_path):
     candidate = propose(obs)
     evaluation = gate(obs, oracle(obs, candidate["sha256"]), candidate)
     version = store.register_passed(candidate, evaluation)
-    pointer = store.promote(version["version_id"], expected_generation=0, reason="accept")
+    pointer = store.promote(
+        version["version_id"],
+        expected_generation=0,
+        reason="accept",
+        approved_evaluation_sha256=evaluation["sha256"],
+    )
     assert pointer["generation"] == 1
     assert store.load_active()["version"]["version_id"] == version["version_id"]
     with pytest.raises(EvolutionError, match="generation"):
-        store.promote(version["version_id"], expected_generation=0, reason="stale")
+        store.promote(
+            version["version_id"],
+            expected_generation=0,
+            reason="stale",
+            approved_evaluation_sha256=evaluation["sha256"],
+        )
 
     store2 = LabStore(tmp_path / "race")
     version2 = store2.register_passed(candidate, evaluation, version_id="version-1")
     assert version2["version_id"] == "version-1"
     ctx = multiprocessing.get_context("spawn")
     queue = ctx.Queue()
-    procs = [ctx.Process(target=_promote, args=(str(tmp_path / "race"), 0, queue)) for _ in range(2)]
+    procs = [
+        ctx.Process(
+            target=_promote,
+            args=(str(tmp_path / "race"), 0, evaluation["sha256"], queue),
+        )
+        for _ in range(2)
+    ]
     for proc in procs: proc.start()
     for proc in procs: proc.join(20)
     results = [queue.get(timeout=2) for _ in procs]
@@ -180,9 +201,84 @@ def test_failure_before_replace_preserves_pointer_and_after_replace_reconciles(t
     evaluation = gate(obs, oracle(obs, candidate["sha256"]), candidate)
     version = store.register_passed(candidate, evaluation)
     with pytest.raises(EvolutionError, match="injected"):
-        store.promote(version["version_id"], expected_generation=0, reason="test", fail_at="before_replace")
+        store.promote(
+            version["version_id"],
+            expected_generation=0,
+            reason="test",
+            approved_evaluation_sha256=evaluation["sha256"],
+            fail_at="before_replace",
+        )
     assert not (store.root / "active.json").exists()
     with pytest.raises(EvolutionError, match="recovery-required"):
-        store.promote(version["version_id"], expected_generation=0, reason="test", fail_at="after_replace")
+        store.promote(
+            version["version_id"],
+            expected_generation=0,
+            reason="test",
+            approved_evaluation_sha256=evaluation["sha256"],
+            fail_at="after_replace",
+        )
     assert store.status()["active"]["generation"] == 1
     assert list((store.root / "history").glob("*.committed.json"))
+
+
+def test_proposer_consumes_learning_core_runtime_signals_without_executable_actions():
+    cross = propose(observation(
+        provider_challenge=False,
+        existing_page_ready=False,
+        cross_endpoint_recovery=True,
+        writer_identity_synced=False,
+    ))
+    assert cross["candidate_class"] == "cross_endpoint_recovery_sync"
+    assert {"preserve_execution_identity", "single_writer", "forbid_replay"} <= set(cross["effects"])
+
+    stalled = propose(observation(
+        provider_challenge=False,
+        existing_page_ready=False,
+        stall_detected=True,
+        same_state_observations=3,
+        durable_progress_events=0,
+    ))
+    assert stalled["candidate_class"] == "durable_stall_recovery"
+    assert "wall_clock_timeout" not in stalled["effects"]
+
+    budget = propose(observation(
+        provider_challenge=False,
+        existing_page_ready=False,
+        prompt_budget_pressure=True,
+        prompt_chars=9200,
+        prompt_budget_chars=10000,
+    ))
+    assert budget["candidate_class"] == "prompt_budget_pressure"
+    assert set(budget["effects"]) == {"preserve_required_protocol", "trim_optional_context"}
+
+    for candidate in (cross, stalled, budget):
+        assert candidate["mutable_surface"] == "policy_description"
+        assert set(candidate).isdisjoint({"command", "script", "patch", "callable"})
+
+
+def test_proposer_preserves_typed_incident_class_when_no_stronger_signal_exists():
+    obs = observation(provider_challenge=False, existing_page_ready=False)
+    bare = {k: v for k, v in obs.items() if k != "sha256"}
+    bare["incident_class"] = "selector_drift"
+    typed = propose(make_document(bare))
+    assert typed["candidate_class"] == "incident_selector_drift"
+    assert typed["effects"] == ["preserve_typed_incident_evidence"]
+
+
+def test_malformed_stall_signal_fails_closed_to_existing_classification():
+    candidate = propose(observation(
+        provider_challenge=False,
+        existing_page_ready=False,
+        stall_detected=True,
+        same_state_observations="unknown",
+        durable_progress_events="unknown",
+    ))
+    assert candidate["candidate_class"] == "unclassified_timeout"
+
+
+def test_unstable_incident_class_fails_closed_without_invalid_candidate_id():
+    obs = observation(provider_challenge=False, existing_page_ready=False)
+    bare = {k: v for k, v in obs.items() if k != "sha256"}
+    bare["incident_class"] = "bad class / transient"
+    candidate = propose(make_document(bare))
+    assert candidate["candidate_class"] == "unclassified_timeout"

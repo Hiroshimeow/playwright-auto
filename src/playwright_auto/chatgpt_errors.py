@@ -24,7 +24,16 @@ class UnsafePageStateError(ChatGPTAutomationError):
 
 
 class ModelVerificationError(UnsafePageStateError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "model_verification_blocked",
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.retryable = retryable
 
 
 class ConversationTranscriptNotReadyError(UnsafePageStateError):
@@ -33,6 +42,10 @@ class ConversationTranscriptNotReadyError(UnsafePageStateError):
 
 class ProviderChallengeError(ChatGPTAutomationError):
     """Fresh navigation was blocked by a provider verification page, not a request limit."""
+
+
+class FreshPageLoginRequiredError(ChatGPTAutomationError):
+    """A fresh ChatGPT page requires sign-in before readiness."""
 
 
 class RateLimitBlockedError(UnsafePageStateError):

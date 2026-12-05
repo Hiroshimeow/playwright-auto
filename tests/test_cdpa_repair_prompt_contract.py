@@ -21,8 +21,8 @@ def test_route_repair_prompt_is_self_contained_for_new_conversation(tmp_path: Pa
     assert "team-x-audit" in prompt
     assert ".plan/team-x/team-x-audit_turn3_task-x.md" in prompt
     assert '{"route":"PLAN|DEV|REVIEW|TEST|AUDIT|PAUSE","handoff":".plan/team-x/team-x-audit_turn3_task-x.md"}' in prompt
-    assert "exactly the two string keys route and handoff" in prompt
+    assert "Output exactly one JSON object and nothing else" in prompt
     assert "No markdown fence" in prompt
-    assert "Do not redo completed substantive work" in prompt
+    assert "Do not redo completed work or irreversible actions" in prompt
     assert "original task" not in prompt.lower()
     assert len(prompt) <= 1400

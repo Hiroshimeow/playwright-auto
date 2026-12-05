@@ -169,7 +169,8 @@ def test_projection_splits_public_and_private_data(tmp_path: Path):
     assert eligibility["pause"]["eligible"] is True
     assert eligibility["resume"]["eligible"] is True
     assert eligibility["retry"]["eligible"] is False
-    assert eligibility["restart_role"]["eligible"] is False
+    assert eligibility["restart_role"]["eligible"] is True
+    assert eligibility["restart_role"]["requires_confirmation"] is True
     assert eligibility["new_chat"]["eligible"] is False
     assert eligibility["open_tab"]["eligible"] is True
     assert eligibility["route_plan"]["eligible"] is False
@@ -879,7 +880,7 @@ def test_projection_summary_is_compact_and_deterministic(tmp_path: Path):
         "running_since", "active_role_running_elapsed_seconds", "active_role_running_since",
         "elapsed_end_at",
         "availability", "primary_problem", "waiting_reason", "block_code",
-        "stop_reason", "lifecycle_kind", "lifecycle_label", "conversation_mode",
+        "stop_reason", "lifecycle_kind", "lifecycle_label", "conversation_mode", "model_preference", "thinking_effort",
         "queue_position", "queue_length", "queue_reason", "queue_since", "waiting_order", "roles", "requested_browser_endpoint_id", "required_browser_endpoint_id", "browser_endpoint_ids", "has_reports", "task_title",
         "submitted_roles", "initial_roles", "reachable_roles", "start_role", "closing_role", "route_seq", "max_routes", "max_route_repairs",
         "browser_control", "async_continuation", "execution_budget", "max_routes_is_historical",

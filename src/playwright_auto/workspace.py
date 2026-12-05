@@ -13,7 +13,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .chatgpt import ChatGPTPage, PageBinding, validate_page_role
-from .chatgpt_errors import ProviderChallengeError
+from .chatgpt_errors import FreshPageLoginRequiredError, ProviderChallengeError
 
 CLOUDFLARE_CHALLENGE_DOM = """() => Boolean(
     window._cf_chl_opt ||
@@ -21,6 +21,26 @@ CLOUDFLARE_CHALLENGE_DOM = """() => Boolean(
      /verifying you are human|checking your browser|performing security verification/i
          .test(document.body?.innerText || ''))
 )"""
+# Mirrors ChatGPTPage's requires_login evidence; returns only a boolean, never page content.
+LOGIN_REQUIRED_DOM = """() => {
+    const visible = (selector) => Array.from(document.querySelectorAll(selector)).some((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    });
+    return visible('[data-testid="login-button"]') &&
+        !visible('[contenteditable="true"][role="textbox"]');
+}"""
+FRESH_PAGE_READINESS_MS = 45_000
+FRESH_PAGE_POLL_SECONDS = 0.5
+
+
+async def _page_evidence(page: Any, script: str) -> bool:
+    # Diagnostic failures and timeouts are not evidence.
+    try:
+        return (await asyncio.wait_for(page.evaluate(script), timeout=2)) is True
+    except Exception:
+        return False
 
 
 def has_cloudflare_challenge_url(url: str) -> bool:
@@ -219,9 +239,32 @@ class ChatGPTWorkspace:
                     await page.wait_for_url(url, wait_until="commit", timeout=timeout_ms)
             # ChatGPT initial hydration can exceed the default 15-second workspace timeout.
             # This is readiness-only: no ownership or Send boundary is bypassed.
-            await page.locator(
-                '[contenteditable="true"][role="textbox"]'
-            ).first.wait_for(state="visible", timeout=max(timeout_ms, 45_000))
+            composer = page.locator('[contenteditable="true"][role="textbox"]').first
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(timeout_ms, FRESH_PAGE_READINESS_MS) / 1000
+            while True:
+                remaining = deadline - loop.time()
+                try:
+                    await composer.wait_for(state="visible", timeout=max(1, min(500, remaining * 1000)))
+                    break
+                except (TimeoutError, PlaywrightTimeoutError):
+                    if has_cloudflare_challenge_url(str(getattr(page, "url", ""))) or await _page_evidence(
+                        page, CLOUDFLARE_CHALLENGE_DOM
+                    ):
+                        raise ProviderChallengeError(
+                            "Cloudflare challenge blocked fresh ChatGPT page readiness"
+                        )
+                    try:
+                        on_auth_host = urlsplit(str(getattr(page, "url", ""))).hostname == "auth.openai.com"
+                    except ValueError:
+                        on_auth_host = False
+                    if on_auth_host or await _page_evidence(page, LOGIN_REQUIRED_DOM):
+                        raise FreshPageLoginRequiredError(
+                            "Fresh ChatGPT page requires sign-in; sign in on the assigned browser, then Resume"
+                        )
+                    if remaining <= FRESH_PAGE_POLL_SECONDS:
+                        raise
+                    await asyncio.sleep(FRESH_PAGE_POLL_SECONDS)
             readiness_complete = True
             return await self.bind(
                 role,
@@ -229,6 +272,9 @@ class ChatGPTWorkspace:
                 timeout_ms=timeout_ms,
                 force_new_page_id=force_new_page_id,
             )
+        except (ProviderChallengeError, FreshPageLoginRequiredError):
+            await page.close()
+            raise
         except Exception as exc:
             cloudflare_challenge = False
             if not readiness_complete:

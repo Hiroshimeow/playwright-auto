@@ -320,6 +320,9 @@ def test_visible_allow_real_dom_snapshot_uses_one_shot_dom_click_with_intent():
             };
         }""")
         state, hop, worker, acquired = environment(client)
+        observing = await RoleController().run(worker, state, hop, acquired, None, wait_ms=0)
+        assert (observing.action, observing.reason) == (Action.WAIT, "mcp_allow_observing")
+        hop["wait"]["mcp_allow_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=3.1)).isoformat()
         result = await RoleController().run(worker, state, hop, acquired, None, wait_ms=0)
         assert result.action is Action.ALLOW
         # React data and LISTEN cannot authorize a conversation-wide grant.

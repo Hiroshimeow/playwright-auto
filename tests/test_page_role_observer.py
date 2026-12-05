@@ -180,3 +180,38 @@ def test_explicit_failure_is_not_overwritten_by_terminal_response():
         source="test",
     )
     assert observer.observation()["status"] == "FAILURE"
+
+
+def test_empty_finish_and_failed_stream_clear_stale_streaming_status():
+    from playwright_auto.role_runtime.listen import ConversationDecoder
+
+    page = Page()
+    observer = observer_for(page)
+    observer._on_request(
+        SimpleNamespace(method="POST", url="https://chatgpt.com/backend-api/f/conversation")
+    )
+    assert observer.observation()["status"] == "IS_STREAMING"
+
+    # Empty stream closes cleanly with no response payload -> status must settle.
+    observer.streams["req-empty"] = {
+        "decoder": ConversationDecoder(),
+        "epoch": observer.epoch,
+        "pending": [],
+        "ready": True,
+    }
+    observer._finish_stream("req-empty")
+    assert observer.observation()["status"] is None
+
+    # Failed stream request after IS_STREAMING must also clear IS_STREAMING.
+    observer._on_request(
+        SimpleNamespace(method="POST", url="https://chatgpt.com/backend-api/f/conversation")
+    )
+    assert observer.observation()["status"] == "IS_STREAMING"
+    observer.streams["req-fail"] = {
+        "decoder": ConversationDecoder(),
+        "epoch": observer.epoch,
+        "pending": [],
+        "ready": True,
+    }
+    observer._on_failed({"requestId": "req-fail"})
+    assert observer.observation()["status"] is None

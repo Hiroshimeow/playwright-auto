@@ -246,3 +246,25 @@ def test_send_records_click_and_complete(monkeypatch):
     assert page.events[0] == f"action-delay:send:{chatgpt.SEND_DELAY_MULTIPLIER}"
     assert [item[:2] for item in recorded] == [("send", "click"), ("send", "complete")]
     assert recorded[-1][2] == {"detail": "dom_click"}
+
+
+def test_open_new_chat_preserves_temporary_chat_url(monkeypatch):
+    page = FakePage()
+    page.url = "https://chatgpt.com/c/old?temporary-chat=true"
+
+    async def fake_delay(_page, action, multiplier):
+        page.events.append(f"delay:{action}:{multiplier}")
+        return float(multiplier)
+
+    async def fake_record(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chatgpt, "action_delay", fake_delay)
+    monkeypatch.setattr(chatgpt, "record_page_action", fake_record)
+
+    method = asyncio.run(chatgpt.open_new_chat(page))
+
+    assert method == "navigate"
+    assert "goto" in page.events
+    assert "evaluate" not in page.events
+    assert page.url == "https://chatgpt.com/?temporary-chat=true"

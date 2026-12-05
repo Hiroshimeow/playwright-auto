@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 
@@ -37,19 +38,24 @@ def test_novnc_install_is_version_pinned_and_repo_local():
 
 
 def test_repository_has_no_retired_viewer_runtime_or_documentation_references():
-    excluded = {".git", ".plan", ".runtime", ".venv", ".pytest_cache", "__pycache__"}
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    ).stdout.decode("utf-8").split("\0")
     matches = []
-    for path in ROOT.rglob("*"):
-        if (
-            not path.is_file()
-            or path == Path(__file__).resolve()
-            or any(part in excluded for part in path.parts)
-        ):
+    current_test = Path(__file__).resolve()
+    for relative in tracked:
+        if not relative:
+            continue
+        path = ROOT / relative
+        if path.resolve() == current_test:
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue
         if ("sel" + "kies") in text.lower():
-            matches.append(str(path.relative_to(ROOT)))
+            matches.append(relative)
     assert matches == []

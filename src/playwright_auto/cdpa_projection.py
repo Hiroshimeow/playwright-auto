@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from .cdpa_commands import workflow_control_matrix
@@ -226,12 +226,32 @@ class TaskProjection:
     private: dict[str, Any]
 
 
-def _roles(
-    raw: Mapping[str, Any],
+def _endpoint_id(value: object) -> str | None:
+    return str(value or "").strip() or None
+
+
+def task_lookup_endpoints(raw: Mapping[str, Any]) -> frozenset[str]:
+    """Endpoint ids _roles() checks against endpoint_connected for this task.
+
+    The single reader of endpoint_connected is _roles(): for every role it uses
+    the role's endpoint, else the task's endpoint. A change of
+    endpoint_connected for an endpoint outside this set cannot change the
+    task's projection.
+    """
+    source = raw.get("roles") if isinstance(raw.get("roles"), Mapping) else {}
+    task_endpoint = _endpoint_id(raw.get("browser_endpoint_id"))
+    return frozenset(
+        endpoint
+        for value in source.values()
+        if isinstance(value, Mapping)
+        for endpoint in [_endpoint_id(value.get("browser_endpoint_id")) or task_endpoint]
+        if endpoint is not None
+    )
+
+
+def _role_page_lookup(
     browser_pages: Sequence[Mapping[str, Any]],
-    browser_connected: bool | None,
-    endpoint_connected: Mapping[str, bool] | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[dict[tuple[str | None, str], Mapping[str, Any]], dict[str, list[Mapping[str, Any]]]]:
     pages: dict[tuple[str | None, str], Mapping[str, Any]] = {}
     candidates: dict[str, list[Mapping[str, Any]]] = {}
     for page in browser_pages:
@@ -241,14 +261,23 @@ def _roles(
         endpoint_key = str(page.get("endpoint_id") or "").strip() or None
         pages[(endpoint_key, page_key)] = page
         candidates.setdefault(page_key, []).append(page)
+    return pages, candidates
+
+
+def _role_browser_inputs(
+    raw: Mapping[str, Any],
+    pages: Mapping[tuple[str | None, str], Mapping[str, Any]],
+    candidates: Mapping[str, list[Mapping[str, Any]]],
+    browser_connected: bool | None,
+    endpoint_connected: Mapping[str, bool] | None,
+) -> Iterator[tuple[str, Mapping[str, Any], str | None, Mapping[str, Any], bool | None]]:
     source = raw.get("roles") if isinstance(raw.get("roles"), Mapping) else {}
-    task_endpoint = str(raw.get("browser_endpoint_id") or "").strip() or None
-    result: list[dict[str, Any]] = []
+    task_endpoint = _endpoint_id(raw.get("browser_endpoint_id"))
     for logical_role, value in source.items():
         if not isinstance(value, Mapping):
             continue
         page_id = str(value.get("page_id") or "") or None
-        role_endpoint = str(value.get("browser_endpoint_id") or "").strip() or None
+        role_endpoint = _endpoint_id(value.get("browser_endpoint_id"))
         lookup_endpoint = role_endpoint or task_endpoint
         page = None
         if page_id:
@@ -257,19 +286,58 @@ def _roles(
                 page = pages.get((None, page_id))
             if page is None and lookup_endpoint is None and len(candidates.get(page_id, ())) == 1:
                 page = candidates[page_id][0]
+        page = page or {}
         endpoint_observed = lookup_endpoint is not None and endpoint_connected is not None
         if endpoint_observed and lookup_endpoint not in endpoint_connected:
             online: bool | None = None
         elif endpoint_observed and not endpoint_connected[lookup_endpoint]:
             online = None
         elif endpoint_observed:
-            online = bool((page or {}).get("online"))
+            online = bool(page.get("online"))
         elif browser_connected is False:
             online = None
         elif browser_connected is True:
-            online = bool((page or {}).get("online"))
+            online = bool(page.get("online"))
         else:
-            online = bool((page or {}).get("online", value.get("online")))
+            online = bool(page.get("online", value.get("online")))
+        yield logical_role, value, role_endpoint, page, online
+
+
+def projection_browser_key(
+    browser: Mapping[str, Any],
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    availability_only: bool = False,
+) -> tuple[Any, ...]:
+    """Browser inputs of command rows or of the dashboard's offline Resume action."""
+    connected = browser.get("connected")
+    if availability_only and connected is not True:
+        return (False,)
+    pages, candidates = _role_page_lookup(browser.get("pages", ()))
+    endpoints = None if availability_only else browser.get("endpoint_connected")
+    roles = (
+        role for task in tasks
+        for role in _role_browser_inputs(task, pages, candidates, connected, endpoints)
+    )
+    if availability_only:
+        return connected, tuple(online for _, _, _, _, online in roles)
+    return connected, tuple(
+        (online, _public_chat_url(page.get("url") or value.get("page_url")))
+        for _, value, _, page, online in roles
+    )
+
+
+def _roles(
+    raw: Mapping[str, Any],
+    browser_pages: Sequence[Mapping[str, Any]],
+    browser_connected: bool | None,
+    endpoint_connected: Mapping[str, bool] | None = None,
+) -> list[dict[str, Any]]:
+    pages, candidates = _role_page_lookup(browser_pages)
+    result: list[dict[str, Any]] = []
+    for logical_role, value, role_endpoint, page, online in _role_browser_inputs(
+        raw, pages, candidates, browser_connected, endpoint_connected,
+    ):
         result.append(
             {
                 "logical_role": str(logical_role),
@@ -282,7 +350,7 @@ def _roles(
                 "turn": int(value.get("turn") or 0),
                 "online": online,
                 "chat_url": _public_chat_url(
-                    (page or {}).get("url") or value.get("page_url")
+                    page.get("url") or value.get("page_url")
                 ),
                 "last_error": sanitize_text(value.get("last_error"), max_chars=500) or None,
                 "last_activity_at": value.get("last_activity_at"),
@@ -1481,6 +1549,58 @@ def _writer_maintenance_projection(
     }
 
 
+def writer_maintenance_projections(
+    tasks: Sequence[Mapping[str, Any]], evidence: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """task_id -> _writer_maintenance_projection for every task that has one.
+
+    build_task_projection reads the global evidence only through that function,
+    and it yields None unless the task is STOPPED. Each task is evaluated with
+    only its own bindings, which is exactly the subset the function filters to,
+    so the result equals the full-evidence call without rescanning all bindings.
+    """
+    base = dict(evidence) if isinstance(evidence, Mapping) else {}
+    bindings = base.get("bindings") or []
+    by_task: dict[str, list[Any]] = {}
+    for binding in bindings if isinstance(bindings, (list, tuple)) else ():
+        if isinstance(binding, Mapping) and isinstance(binding.get("task_id"), str):
+            by_task.setdefault(binding["task_id"], []).append(binding)
+    result: dict[str, dict[str, Any]] = {}
+    for task in tasks:
+        if task.get("status") != "STOPPED":
+            continue
+        task_id = task.get("task_id")
+        scoped = {**base, "bindings": by_task.get(task_id, []) if isinstance(task_id, str) else []}
+        value = _writer_maintenance_projection(task, scoped)
+        if value is not None and isinstance(task_id, str):
+            result[task_id] = value
+    return result
+
+
+def browser_queue_task_ids(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """Task ids waiting for browser admission (INBOX or pool wait) in dispatch order.
+
+    This order is the only cross-task input of queue_position/queue_length.
+    """
+    queue = sorted(
+        (
+            item
+            for item in tasks
+            if not is_independent_task(item)
+            and (
+                str(item.get("status") or "").upper() == "INBOX"
+                or (
+                    str(item.get("status") or "").upper() == "WAITING"
+                    and isinstance(item.get("waiting"), Mapping)
+                    and item["waiting"].get("reason") == "browser_pool"
+                )
+            )
+        ),
+        key=dispatch_order_key,
+    )
+    return tuple(str(item.get("task_id") or "") for item in queue)
+
+
 def build_task_projection(
     raw: Mapping[str, Any],
     *,
@@ -1694,6 +1814,8 @@ def build_task_projection(
         "active_hop_id": raw.get("active_hop_id"),
         "active_action": raw.get("active_action"),
         "conversation_mode": raw.get("conversation_mode"),
+        "model_preference": str(raw.get("model_preference") or "").strip() or None,
+        "thinking_effort": str(raw.get("thinking_effort") or "").strip() or None,
         "requested_browser_endpoint_id": (
             None
             if independent is not None
@@ -1781,23 +1903,7 @@ def build_task_projection(
     if independent is None and (
         status == "INBOX" or (status == "WAITING" and waiting.get("reason") == "browser_pool")
     ):
-        browser_queue = sorted(
-            (
-                item
-                for item in tasks
-                if not is_independent_task(item)
-                and (
-                    str(item.get("status") or "").upper() == "INBOX"
-                    or (
-                        str(item.get("status") or "").upper() == "WAITING"
-                        and isinstance(item.get("waiting"), Mapping)
-                        and item["waiting"].get("reason") == "browser_pool"
-                    )
-                )
-            ),
-            key=dispatch_order_key,
-        )
-        browser_ids = [str(item.get("task_id") or "") for item in browser_queue]
+        browser_ids = browser_queue_task_ids(tasks)
         if task_id in browser_ids:
             summary["queue_position"] = browser_ids.index(task_id) + 1
             summary["queue_length"] = len(browser_ids)
@@ -1985,6 +2091,11 @@ def build_task_projection(
             else {}
         ),
         "cleanup": _public_value(dict(raw.get("cleanup") or {})),
+        **(
+            {"retrospective": _public_value(dict(raw["retrospective"]))}
+            if isinstance(raw.get("retrospective"), Mapping)
+            else {}
+        ),
         "worktree_archive": _public_value(
             {
                 key: raw["worktree_archive"].get(key)

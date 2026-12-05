@@ -133,17 +133,26 @@ def test_restored_exact_contract_allows_existing_recovery_without_parent_replay(
     assert not actions.fresh_urls
 
 
-@pytest.mark.parametrize("action", ["restart_role", "new_chat"])
-def test_confirmed_context_reset_cannot_skip_accepted_boundary(tmp_path, action):
+def test_confirmed_context_reset_preserves_new_chat_guard_and_confirms_restart_role(tmp_path):
     store, state, _, path, hop = missing_terminal_task(tmp_path)
     state = store.save(path, state)
     manifest_before = path.read_bytes()
     ledger_before = Path(hop["ledger_path"]).read_bytes()
 
-    eligibility = workflow_control_eligibility(state, action, role="REVIEW")
-    assert eligibility["eligible"] is False
+    new_chat_elig = workflow_control_eligibility(state, "new_chat", role="REVIEW")
+    assert new_chat_elig["eligible"] is False
     with pytest.raises(ValueError, match="accepted Send boundary"):
-        store.request_control(path, action, role="REVIEW", confirmed=True)
+        store.request_control(path, "new_chat", role="REVIEW", confirmed=True)
 
     assert path.read_bytes() == manifest_before
     assert Path(hop["ledger_path"]).read_bytes() == ledger_before
+
+    restart_elig = workflow_control_eligibility(state, "restart_role", role="REVIEW")
+    assert restart_elig["eligible"] is True
+    assert restart_elig["requires_confirmation"] is True
+    with pytest.raises(ValueError, match="already have been sent|confirmation"):
+        store.request_control(path, "restart_role", role="REVIEW", confirmed=False)
+    assert path.read_bytes() == manifest_before
+    saved = store.request_control(path, "restart_role", role="REVIEW", confirmed=True)
+    assert saved["controls"][-1]["action"] == "restart_role"
+    assert saved["controls"][-1]["confirmed"] is True

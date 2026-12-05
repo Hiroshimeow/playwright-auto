@@ -143,6 +143,44 @@ class CDPATabActions:
         self.config = config
         self._lifecycle_warning_emitted = False
 
+    @staticmethod
+    def _assert_reset_chat_mode(
+        conversation_mode: str,
+        url: str,
+        *,
+        page_url: str | None = None,
+    ) -> None:
+        mode = str(conversation_mode or "").strip().lower()
+        if mode not in {"persistent", "temporary"}:
+            raise RoleOwnershipError(
+                f"reset chat mode verification failed: unsupported mode {mode!r}",
+                code="conversation_mode_mismatch",
+            )
+        expected_temporary = mode == "temporary"
+        evidence = [str(url or "")]
+        if page_url is not None:
+            evidence.append(str(page_url or ""))
+        for observed in evidence:
+            try:
+                parsed = urlparse(observed)
+                if (
+                    not observed
+                    or parsed.scheme != "https"
+                    or (parsed.hostname or "").lower() not in {"chatgpt.com", "www.chatgpt.com"}
+                ):
+                    raise ValueError("not an exact ChatGPT URL")
+                temporary = "true" in parse_qs(parsed.query).get("temporary-chat", ())
+            except ValueError as exc:
+                raise RoleOwnershipError(
+                    "reset chat mode verification failed: invalid ChatGPT URL",
+                    code="conversation_mode_mismatch",
+                ) from exc
+            if temporary != expected_temporary:
+                raise RoleOwnershipError(
+                    f"reset chat mode verification failed: expected {mode} chat, observed {observed!r}",
+                    code="conversation_mode_mismatch",
+                )
+
     async def backend_stream_status(self, conversation_id: str) -> dict[str, Any]:
         return await read_backend_stream_status(self.browser_context, conversation_id)
 
@@ -698,6 +736,16 @@ class CDPATabActions:
     ) -> AcquiredRole:
         logical_role = str(logical_role).upper()
         role_record = manifest["roles"][logical_role]
+        if role_record.get("reset_requested"):
+            generation = int(role_record.get("conversation_generation") or 0)
+            requested_generation = int(
+                role_record.get("reset_requested_generation") or generation
+            )
+            if requested_generation != generation:
+                raise RoleOwnershipError(
+                    "reset generation mismatch; refusing to continue on an unverified conversation",
+                    code="RESET_GENERATION_MISMATCH",
+                )
         physical = str(role_record["physical_role"])
         team = str(manifest["team"])
         task_id = str(manifest["task_id"])
@@ -711,9 +759,15 @@ class CDPATabActions:
         if created:
             await random_delay(action_delay_multiplier("open_tab"))
             workspace = ChatGPTWorkspace()
+            open_url = (
+                "https://chatgpt.com/?temporary-chat=true"
+                if manifest.get("conversation_mode") == "temporary"
+                else "https://chatgpt.com/"
+            )
             client = await workspace.open_role(
                 self.browser_context,
                 physical,
+                url=open_url,
                 timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
             )
             snapshot = await client.assert_ownership()
@@ -722,7 +776,9 @@ class CDPATabActions:
                     client,
                     timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
                 )
-            await client.bind_task_identity(task_id, team)
+            await client.bind_task_identity(
+                task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
+            )
             new_chat = True
         else:
             client, snapshot = matches[0]
@@ -734,20 +790,20 @@ class CDPATabActions:
                 manifest, logical_role, client, observed_url=snapshot.url
             )
             if clean_for_send:
-                if snapshot.stop_visible:
-                    raise UnsafePageStateError("page is already responding")
-                if snapshot.manual_input_pending:
-                    raise ManualInputPendingError(
-                        "The owned tab contains a draft or attachments. Resolve them before Resume."
-                    )
-                await client.wait_until_clean_ready(
+                await self._clean_target_composer(
+                    client,
                     timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
                 )
             self._assert_existing_saved_conversation(manifest, logical_role, client)
+            requested_generation = role_record.get("reset_requested_generation")
+            current_generation = role_record.get("conversation_generation")
             force_new = bool(
                 role_record.get("reset_requested")
-                and role_record.get("reset_applied_generation")
-                != role_record.get("conversation_generation")
+                and (
+                    requested_generation == current_generation
+                    if requested_generation is not None
+                    else role_record.get("reset_applied_generation") != current_generation
+                )
             )
             if (
                 not force_new
@@ -762,6 +818,12 @@ class CDPATabActions:
                 await client.bind_task_identity(task_id, team)
                 new_chat = not bool(prepared.get("reused"))
             snapshot = await client.assert_ownership()
+            if force_new:
+                self._assert_reset_chat_mode(
+                    str(manifest.get("conversation_mode") or "persistent"),
+                    str(snapshot.url or ""),
+                    page_url=str(getattr(client.page, "url", "") or ""),
+                )
         if snapshot.page_team != team or snapshot.page_task_id != task_id:
             snapshot = await client.assert_ownership()
         if snapshot.page_team != team or snapshot.page_task_id != task_id:
@@ -922,6 +984,7 @@ class CDPATabActions:
             await existing.client.bind_task_identity(
                 task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
             )
+            await self._activate_page_lifecycle(existing.client.page)
             snapshot = await existing.client.assert_ownership()
             return AcquiredRole(
                 client=existing.client,
@@ -933,9 +996,15 @@ class CDPATabActions:
 
         await random_delay(action_delay_multiplier("open_tab"))
         workspace = ChatGPTWorkspace()
+        open_url = (
+            "https://chatgpt.com/?temporary-chat=true"
+            if manifest.get("conversation_mode") == "temporary"
+            else "https://chatgpt.com/"
+        )
         client = await workspace.open_role(
             self.browser_context,
             physical,
+            url=open_url,
             timeout_ms=round(self.config.workspace_timeout_seconds * 1000),
         )
         try:
@@ -944,7 +1013,10 @@ class CDPATabActions:
                 await client.new_chat(
                     expected_draft_text=known_automated_draft,
                 )
-            await client.bind_task_identity(task_id, team)
+            await client.bind_task_identity(
+                task_id, team, binding_id=str(role_record.get("binding_id") or "") or None
+            )
+            await self._activate_page_lifecycle(client.page)
             snapshot = await client.assert_ownership()
             assert client.binding is not None
             return AcquiredRole(
@@ -1044,6 +1116,7 @@ class CDPATabActions:
         *,
         url: str,
         clean_for_send: bool = False,
+        preserve_previous_context: bool = False,
     ) -> AcquiredRole:
         logical_role = str(logical_role).upper()
         record = manifest["roles"][logical_role]
@@ -1052,6 +1125,12 @@ class CDPATabActions:
         role_scope = {**manifest, "roles": {logical_role: record}}
         selected = await self.preflight_role(role_scope, logical_role)
         if selected:
+            if preserve_previous_context:
+                snapshot = await ChatGPTPage(selected[0]).snapshot()
+                raise ManualInputPendingError(
+                    f"Fresh continuation is blocked by existing role tab {snapshot.page_id!r}. "
+                    "The tab and its context were preserved."
+                )
             await self.close_team(role_scope, preflighted_pages=selected)
             if await self.preflight_role(role_scope, logical_role):
                 raise TeamCloseError("fresh chat could not close the previous owned role tab")
@@ -1076,6 +1155,7 @@ class CDPATabActions:
                 str(manifest["team"]),
                 binding_id=str(record.get("binding_id") or "") or None,
             )
+            await self._activate_page_lifecycle(client.page)
             snapshot = await client.assert_ownership()
             assert client.binding is not None
             return AcquiredRole(

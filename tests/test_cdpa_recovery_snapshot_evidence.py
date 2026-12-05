@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from playwright_auto.cdpa_routes import expected_report_relative
 from playwright_auto.cdpa_worker import _active_hop
 from playwright_auto.role_runtime.response import observe
@@ -36,6 +38,37 @@ def test_snapshot_uses_actual_report_and_checkpoint_before_model_claims(tmp_path
     assert snapshot['durable_paths']['ledger'] == hop['ledger_path']
     assert 'must not enter snapshot' not in json.dumps(snapshot)
     assert snapshot['recent_logs'][0]['kind'] == 'validation'
+
+
+@pytest.mark.parametrize("use_hop_path", [True, False])
+def test_compact_snapshot_resolves_report_without_projecting_report_history(tmp_path, use_hop_path):
+    _, state, worker, _, hop, _, _ = _prepare_sent_waiting_task(tmp_path, task_id="compact-report-ref")
+    history_reads = []
+
+    class Report(dict):
+        def get(self, key, default=None):
+            history_reads.append(key)
+            return super().get(key, default)
+
+    state["reports"] = [
+        Report(path="older.md", role="PLAN"),
+        Report(path=" latest.md ", role="PLAN"),
+        {"path": " "},
+    ]
+    hop["expected_report_path"] = ""
+    hop["report_path"] = " pinned.md " if use_hop_path else ""
+
+    snapshot = worker._build_execution_recovery_snapshot(
+        state, hop, reason="lost Temporary document", compact_continuation=True
+    )
+
+    assert snapshot["durable_paths"]["report"] == ("pinned.md" if use_hop_path else "latest.md")
+    assert snapshot["execution"]["recovery_of_request_id"] == hop["request_id"]
+    assert snapshot["send_provenance"]["boundary"] == "accepted"
+    assert set(snapshot) == {
+        "schema_version", "reason", "task", "execution", "send_provenance", "durable_paths", "instruction",
+    }
+    assert history_reads == ([] if use_hop_path else ["path"])
 
 
 def test_snapshot_does_not_recursively_embed_full_prior_recovery_prompts(tmp_path):

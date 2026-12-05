@@ -930,7 +930,9 @@ def test_worktree_archive_control_is_operator_visible_and_requires_confirmation(
 
     assert '["archive_worktree", "Archive worktree"]' in workflow
     assert '["stop", "restart_team", "clear_team", "archive_worktree"].includes(control.dataset.control)' in app
-    assert 'window.confirm("Stop this team and start a fresh replacement with the same goal and setup?")' in app
+    assert 'control.dataset.control === "restart_team"' in app
+    assert "openRestartTeam(" in app
+    assert 'control.dataset.requiresConfirmation === "true"' in app
 
 
 def test_route_limit_recovery_is_visible_and_uses_the_versioned_control():

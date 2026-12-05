@@ -137,7 +137,7 @@ def test_unactionable_split_permission_stops_before_durable_intent():
 
 def test_surface_changed_before_allow_dispatch_never_clicks_or_confirms_intent():
     from playwright_auto.chatgpt import PageBinding
-    from playwright_auto.role_runtime import Action, RoleController
+    from playwright_auto.role_runtime import Action, Policy, RoleController
     from test_role_runtime_browser import environment
 
     async def run(page):
@@ -152,7 +152,8 @@ def test_surface_changed_before_allow_dispatch_never_clicks_or_confirms_intent()
         client.auto_allow_mcp_permission = changed_after_snapshot
         state, hop, worker, acquired = environment(client)
         try:
-            result = await RoleController().run(worker, state, hop, acquired, None, wait_ms=0)
+            controller = RoleController(Policy(allow_stable_seconds=0))
+            result = await controller.run(worker, state, hop, acquired, None, wait_ms=0)
             with worker.runtime_db.connection() as conn:
                 statuses = [row["status"] for row in conn.execute(
                     "SELECT status FROM command_queue WHERE kind='mcp_allow'"

@@ -52,6 +52,23 @@ COMMAND_KINDS = frozenset(
 COMMAND_STATUSES = frozenset({"queued", "running", "applied", "failed", "recovery_required"})
 _IRREVERSIBLE_ACTION_KINDS = frozenset({"provider_retry", "mcp_allow"})
 SCHEMA_VERSION = 1
+_TASK_PROJECTION_CATALOG = "task_projection_catalog"
+
+
+class TaskProjectionBatch(list[TaskProjection]):
+    """Rows and their per-task inputs, with skips reported after commit."""
+
+    def __init__(
+        self, projections: Sequence[TaskProjection], catalog_revision: int,
+        input_revisions: Mapping[str, int] | None = None,
+    ) -> None:
+        super().__init__(projections)
+        self.catalog_revision = catalog_revision
+        self.input_revisions = input_revisions if input_revisions is not None else {}
+        self.skipped_ids: set[str] = set()
+
+    def input_revision(self, task_id: str) -> int:
+        return self.input_revisions.get(task_id, self.catalog_revision)
 
 
 class RuntimeDBError(RuntimeError):
@@ -383,11 +400,65 @@ class RuntimeDB:
             changed = True
         return changed
 
+    def task_projection_catalog_revision(self) -> int:
+        snapshot = self.get_snapshot(_TASK_PROJECTION_CATALOG)
+        if snapshot is None:
+            return 0
+        return max(snapshot["version"], max(snapshot["payload"].values(), default=0))
+
+    def _record_projection_inputs_unlocked(
+        self,
+        connection: sqlite3.Connection,
+        projections: TaskProjectionBatch,
+        *,
+        task_ids: set[str] | None = None,
+        stale_ids: set[str] | None = None,
+    ) -> set[str]:
+        previous = connection.execute(
+            "SELECT version, payload_json FROM runtime_snapshot WHERE name=?", (_TASK_PROJECTION_CATALOG,),
+        ).fetchone()
+        catalog_revision = previous["version"] if previous is not None else 0
+        previous_revisions = _parse(previous["payload_json"]) if previous is not None else {}
+        revisions = previous_revisions.copy()
+        inputs = {row.task_id: projections.input_revision(row.task_id) for row in projections}
+        if stale_ids:
+            inputs.update((task_id, projections.catalog_revision) for task_id in stale_ids)
+        skipped = set()
+        for task_id, source in inputs.items():
+            # The complete catalog revision fences IDs whose rows were pruned.
+            newest = max(revisions.get(task_id, catalog_revision), source)
+            if newest > source:
+                skipped.add(task_id)
+            else:
+                revisions[task_id] = newest
+        next_catalog_revision = catalog_revision
+        if task_ids is not None:
+            next_catalog_revision = max(catalog_revision, projections.catalog_revision)
+            revisions = {task_id: revisions[task_id] for task_id in task_ids | skipped
+                         if task_id in revisions}
+            for task_id in task_ids - skipped:
+                revisions.setdefault(task_id, projections.input_revision(task_id))
+        if previous is not None and next_catalog_revision == catalog_revision and revisions == previous_revisions:
+            return skipped
+        connection.execute(
+            """
+            INSERT INTO runtime_snapshot(name, version, updated_at, payload_json)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                version=excluded.version,
+                updated_at=excluded.updated_at,
+                payload_json=excluded.payload_json
+            """,
+            (_TASK_PROJECTION_CATALOG, next_catalog_revision, _now(), _json(revisions)),
+        )
+        return skipped
+
     def replace_task_projections(
         self,
         projections: Sequence[TaskProjection],
         *,
         catalog: Mapping[str, Any],
+        retained_task_ids: set[str] | None = None,
     ) -> int:
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -396,10 +467,21 @@ class RuntimeDB:
             if catalog.get("complete") is not True:
                 connection.commit()
                 return current_board
-            changed = self._upsert_unlocked(connection, projections)
             task_ids = {projection.task_id for projection in projections}
+            if retained_task_ids is not None:
+                task_ids.update(retained_task_ids)
             rows = connection.execute("SELECT task_id FROM task_projection").fetchall()
-            stale = [row[0] for row in rows if row[0] not in task_ids]
+            stale = {row[0] for row in rows} - task_ids
+            batch = projections if isinstance(projections, TaskProjectionBatch) else None
+            skipped = set()
+            if batch is not None:
+                skipped = self._record_projection_inputs_unlocked(
+                    connection, batch, task_ids=task_ids, stale_ids=stale,
+                )
+                stale.difference_update(skipped)
+                if skipped:
+                    projections = [row for row in projections if row.task_id not in skipped]
+            changed = self._upsert_unlocked(connection, projections)
             if stale:
                 connection.executemany(
                     "DELETE FROM task_projection WHERE task_id=?",
@@ -410,17 +492,25 @@ class RuntimeDB:
                 current_board += 1
                 self._write_board_unlocked(connection, current_board)
             connection.commit()
+            if batch is not None:
+                batch.skipped_ids = skipped
             return current_board
 
     def upsert_task_projections(self, projections: Sequence[TaskProjection]) -> int:
         with self.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            batch = projections if isinstance(projections, TaskProjectionBatch) else None
+            skipped = self._record_projection_inputs_unlocked(connection, batch) if batch is not None else set()
+            if skipped:
+                projections = [row for row in projections if row.task_id not in skipped]
             generation = self._board_version_unlocked(connection)
             changed = self._upsert_unlocked(connection, projections)
             if changed:
                 generation += 1
                 self._write_board_unlocked(connection, generation)
             connection.commit()
+            if batch is not None:
+                batch.skipped_ids = skipped
             return generation
 
     def list_task_summaries(
@@ -764,6 +854,16 @@ class RuntimeDB:
             ).fetchone()
         return self._command_row(row) if row is not None else None
 
+    def get_create_command_for_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM command_queue "
+                "WHERE task_id=? AND kind='create_task' "
+                "ORDER BY created_at DESC, command_id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return self._command_row(row) if row is not None else None
+
     def requeue_running_commands(self) -> int:
         with self.connection() as connection:
             cursor = connection.execute(
@@ -771,6 +871,15 @@ class RuntimeDB:
                 "WHERE status='running'"
             )
             return int(cursor.rowcount)
+
+    def requeue_command(self, command_id: str) -> bool:
+        with self.connection() as connection:
+            cursor = connection.execute(
+                "UPDATE command_queue SET status='queued', started_at=NULL "
+                "WHERE command_id=? AND status='running'",
+                (command_id,),
+            )
+            return cursor.rowcount > 0
 
     @staticmethod
     def _command_row(row: sqlite3.Row) -> dict[str, Any]:

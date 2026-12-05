@@ -252,6 +252,59 @@ def test_temporary_independent_continuation_reuses_current_owned_chat(tmp_path: 
     assert current_role["conversation_generation"] == 1
 
 
+def test_independent_sending_does_not_relocate_as_pristine_work(tmp_path, monkeypatch):
+    _config, store, _blocked, state, worker = setup_agent(tmp_path)
+    old_endpoint = store.endpoints.resolve()["endpoint_id"]
+    peer_endpoint = store.endpoints.add("9202")["endpoint_id"]
+    role = state["roles"]["AGENT"]
+    role["browser_endpoint_id"] = old_endpoint
+    hop = _active_hop(state)
+    prompt = "prepared independent prompt"
+    hop.update(state="sending", prompt=prompt, prompt_sha256=prompt_digest(prompt))
+    ledger = RequestLedger(hop["ledger_path"])
+    request_id = hop["request_id"]
+    ledger.begin(role=hop["physical_role"], prompt=prompt, request_id=request_id)
+    reads = []
+    peek = RequestLedger.peek
+
+    def observe_peek(ledger, request_id):
+        reads.append(request_id)
+        return peek(ledger, request_id)
+
+    monkeypatch.setattr(RequestLedger, "peek", observe_peek)
+    assert worker._prepare_execution_endpoint(state, peer_endpoint) is False
+    assert role["browser_endpoint_id"] == old_endpoint
+    assert hop["request_id"] == request_id
+    assert reads == []
+
+
+def test_independent_bound_pre_send_relocation_reads_ledger_once(tmp_path, monkeypatch):
+    _config, store, _blocked, state, worker = setup_agent(tmp_path)
+    old_endpoint = store.endpoints.resolve()["endpoint_id"]
+    peer_endpoint = store.endpoints.add("9202")["endpoint_id"]
+    state["roles"]["AGENT"]["browser_endpoint_id"] = old_endpoint
+    hop = _active_hop(state)
+    assert hop["state"] == "pre_send"
+    reads = []
+    peek = RequestLedger.peek
+
+    def observe_peek(ledger, request_id):
+        reads.append(request_id)
+        return peek(ledger, request_id)
+
+    monkeypatch.setattr(RequestLedger, "peek", observe_peek)
+    with monkeypatch.context() as unbound:
+        unbound.setattr(worker, "_execution_endpoint_id", lambda *_args: None)
+        assert worker._execution_can_relocate(state, peer_endpoint) is True
+    reads.clear()
+    assert worker._execution_can_relocate(state, peer_endpoint) is False
+    assert reads == [hop["request_id"]]
+    RequestLedger(hop["ledger_path"]).begin(
+        role=hop["physical_role"], prompt="prepared", request_id=hop["request_id"]
+    )
+    assert worker._execution_can_relocate(state, peer_endpoint) is False
+    assert reads == [hop["request_id"]] * 2
+
 def test_independent_accepted_send_cross_endpoint_recovery_uses_valid_job_kind_without_replay(
     tmp_path: Path,
 ):

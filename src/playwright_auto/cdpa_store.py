@@ -36,6 +36,10 @@ from .cdpa_dependencies import (
     validate_new_dependencies,
 )
 from .cdpa_identity import generate_task_id
+from .chatgpt_model_gate import (
+    normalize_model_preference,
+    normalize_thinking_effort,
+)
 from .cdpa_independent import (
     INDEPENDENT_COLUMN,
     INDEPENDENT_ROLE,
@@ -101,6 +105,23 @@ _MAINTENANCE_STATES = frozenset({"OPEN", "RUNNING", "SUSPENDED", "RESOLVED", "ES
 _BOOTSTRAP_CONTEXT_SOURCES = frozenset(
     {"bootstrap_donor", "bootstrap_native", "bootstrap_ui", "fresh_fallback"}
 )
+
+
+def _plain_json_copy(value: Any) -> Any:
+    """Independent copy of parsed JSON; far cheaper than copy.deepcopy for large manifests."""
+    return json.loads(json.dumps(value))
+
+
+class _ManifestRead:
+    """One successful manifest read, valid while the file identity is unchanged."""
+
+    __slots__ = ("identity", "value", "content_checked", "content_error")
+
+    def __init__(self, identity: tuple[int, int, int, int] | None, value: Any) -> None:
+        self.identity = identity
+        self.value = value
+        self.content_checked = False
+        self.content_error: str | None = None
 
 
 class TeamWorkExistsError(RuntimeError):
@@ -273,6 +294,131 @@ def replacement_continuation_text(
     )
 
 
+def _restart_team_handoff(
+    target: Mapping[str, Any],
+    recovery_instruction: str,
+    *,
+    restart_mode: str,
+    reachable_roles: Sequence[str],
+    default_start_role: str,
+) -> tuple[str, str]:
+    task_id = str(target.get("task_id") or "").strip()
+    original = effective_task_goal(target).strip()
+    repository = str(target.get("repository") or "").strip()
+    if not task_id or not original or not repository:
+        raise ValueError("restart team continuation context is incomplete")
+    role_set = {str(role).strip().upper() for role in reachable_roles if str(role).strip()}
+    start_role = str(default_start_role or "").strip().upper() or (
+        str(reachable_roles[0]).strip().upper() if reachable_roles else "PLAN"
+    )
+    if start_role not in role_set and reachable_roles:
+        start_role = str(reachable_roles[0]).strip().upper()
+    if restart_mode == "fresh":
+        return start_role, "\n".join(
+            [
+                f"Operator restarted team from {task_id} (mode=fresh).",
+                "",
+                "Mode 1 — Fresh start from start role:",
+                f"Inspect current workspace files and git state in {repository} before planning or editing.",
+                "Existing code or partial implementation may already exist on disk; verify what is already built and continue cleanly from repository truth.",
+                "",
+                f"Recovery note: {str(recovery_instruction or '').strip()}",
+                "",
+                "Original requested outcome:",
+                original,
+            ]
+        )
+
+    cleanup = target.get("cleanup") if isinstance(target.get("cleanup"), Mapping) else {}
+    hops = [item for item in (target.get("hops") or []) if isinstance(item, Mapping)]
+    last_hop = hops[-1] if hops else None
+    candidate_roles = (
+        target.get("active_role"),
+        cleanup.get("active_role"),
+        (last_hop or {}).get("target_role"),
+        start_role,
+    )
+    initial_role = start_role
+    for candidate in candidate_roles:
+        normalized = str(candidate or "").strip().upper()
+        if normalized and (not role_set or normalized in role_set):
+            initial_role = normalized
+            break
+    arriving_hop = next(
+        (
+            item
+            for item in reversed(hops)
+            if str(item.get("target_role") or "").strip().upper() == initial_role
+            and str(item.get("kind") or "").strip().lower() not in {"route_repair", "report_repair"}
+        ),
+        next(
+            (
+                item
+                for item in reversed(hops)
+                if str(item.get("target_role") or "").strip().upper() == initial_role
+            ),
+            last_hop,
+        ),
+    )
+    arriving_handoff = str((arriving_hop or {}).get("handoff") or "").strip()
+    reports = retained_report_references(target)
+    known_paths = {item["path"] for item in reports}
+    extra_hop_report = str((arriving_hop or {}).get("report_path") or "").strip()
+    if extra_hop_report and extra_hop_report not in known_paths:
+        reports.append(
+            {
+                "report_id": None,
+                "physical_role": str((arriving_hop or {}).get("physical_role") or "") or None,
+                "turn": (arriving_hop or {}).get("turn"),
+                "path": extra_hop_report,
+            }
+        )
+    repo_root = Path(repository)
+    report_lines: list[str] = []
+    for report in reports:
+        raw_path = str(report["path"])
+        resolved = Path(raw_path)
+        if not resolved.is_absolute():
+            resolved = (repo_root / raw_path).resolve()
+        status_note = "exists" if resolved.exists() else "missing_on_disk"
+        report_lines.append(
+            "- "
+            + " ".join(
+                (
+                    f"report_id={report['report_id']}",
+                    f"role={report['physical_role']}",
+                    f"turn={report['turn']}",
+                    f"path={raw_path}",
+                    f"status={status_note}",
+                )
+            )
+        )
+    if not report_lines:
+        report_lines = ["- none"]
+    sections = [
+        f"Operator restarted team from {task_id} (mode=reuse_reports; continuing from {initial_role}).",
+        "",
+        "Mode 2 — New team and fresh chats reusing prior verified reports (team-wide Restart Role):",
+        str(recovery_instruction or "").strip(),
+    ]
+    if arriving_handoff:
+        sections.extend(["", f"Latest arriving handoff for {initial_role}:", arriving_handoff])
+    sections.extend(
+        [
+            "",
+            f"Retained role reports from predecessor {task_id}:",
+            *report_lines,
+            "",
+            "Original requested outcome:",
+            original,
+            "",
+            "Repository/worktree:",
+            repository,
+        ]
+    )
+    return initial_role, "\n".join(sections)
+
+
 def replacement_task_for(
     state: Mapping[str, Any],
     tasks: Sequence[Mapping[str, Any]],
@@ -310,6 +456,8 @@ class TaskStore(IndependentAgentStoreMixin):
         self.repair_journal_path = self.root / ".cdpa-repair-transaction.journal"
         self.workflow_agents = WorkflowAgentCatalog(config)
         self.endpoints = BrowserEndpointRegistry(config)
+        # Discovery memo: resolved manifest path -> parsed content valid for one file identity.
+        self._manifest_reads: dict[Path, _ManifestRead] = {}
 
     def endpoint_id_for(self, state: Mapping[str, Any]) -> str:
         """Missing legacy assignments refer to the original browser, never the default."""
@@ -327,9 +475,11 @@ class TaskStore(IndependentAgentStoreMixin):
                 f"manifest path is outside the CDPA plans root: {target}"
             ) from exc
 
-    def _catalog_entry(self, state: Mapping[str, Any]) -> dict[str, Any]:
+    def _catalog_entry(
+        self, state: Mapping[str, Any], *, target: Path | None = None
+    ) -> dict[str, Any]:
         return {
-            "manifest_path": str(Path(state["manifest_path"]).expanduser().resolve()),
+            "manifest_path": str(target or Path(state["manifest_path"]).expanduser().resolve()),
             "task_id": str(state["task_id"]),
             "team": str(state["team"]),
             "team_suffix": int(state.get("team_suffix") or 1),
@@ -632,6 +782,30 @@ class TaskStore(IndependentAgentStoreMixin):
         candidate = Path(path).expanduser().resolve()
         if (require_file and not candidate.is_file()) or candidate.name == "requests.json":
             return "path is not a candidate primary manifest"
+        error = self._manifest_content_error(candidate, state)
+        if error is not None:
+            return error
+        return self._manifest_context_error(
+            candidate,
+            state,
+            catalog_key=catalog_key,
+            catalog_entry=catalog_entry,
+            require_unique=require_unique,
+        )
+
+    def _manifest_content_error(
+        self,
+        candidate: Path,
+        state: Mapping[str, Any],
+    ) -> str | None:
+        """Catalog- and sibling-free validation of one manifest; discovery memoizes the verdict.
+
+        It is not filesystem-free: it resolves manifest_path, the attachment canonical form and
+        ledger_path, and for legacy tasks reads the constructor .md files through
+        task_workflow_definitions. After the first success the verdict stays fixed until the
+        manifest's file identity changes. Accepted risk: a change to those other files alone
+        does not invalidate it; catalog and sibling checks are re-run on every use.
+        """
         try:
             relative = candidate.relative_to(self.root.resolve())
         except ValueError:
@@ -707,6 +881,22 @@ class TaskStore(IndependentAgentStoreMixin):
                 return "required_browser_endpoint_id must be a durable endpoint identifier"
         if "conversation_mode" in state and state["conversation_mode"] not in {"persistent", "temporary"}:
             return "conversation_mode must be persistent or temporary"
+        if "model_preference" in state and state["model_preference"] is not None:
+            try:
+                normalize_model_preference(state["model_preference"], catalog=self.config.model_catalog)
+            except ValueError as exc:
+                return str(exc)
+        if "thinking_effort" in state and state["thinking_effort"] is not None:
+            try:
+                normalize_thinking_effort(state["thinking_effort"])
+            except ValueError as exc:
+                return str(exc)
+        if (
+            "retrospective" in state
+            and state["retrospective"] is not None
+            and not isinstance(state["retrospective"], Mapping)
+        ):
+            return "retrospective must be an object"
         if "context_policy" in state and state["context_policy"] not in {"fresh", "bootstrap"}:
             return "context_policy must be fresh or bootstrap"
         if state.get("context_policy") == "fresh" and state.get("bootstrap") is not None:
@@ -819,6 +1009,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 "browser_pool",
                 "role_reconnect",
                 "async_callback",
+                "predecessor_stop",
             }:
                 return "waiting reason is invalid"
             if waiting.get("reason") == "async_callback" and not str(
@@ -1055,6 +1246,8 @@ class TaskStore(IndependentAgentStoreMixin):
         hops = state["hops"]
         if not hops:
             return "task manifest must contain at least one hop"
+        expected_ledger = (candidate.parent / "requests.json").resolve()
+        expected_ledger_text = str(expected_ledger)
         hop_by_id: dict[int, Mapping[str, Any]] = {}
         for hop in hops:
             if not isinstance(hop, Mapping):
@@ -1086,8 +1279,9 @@ class TaskStore(IndependentAgentStoreMixin):
                 return f"hop {hop_id} request_id is inconsistent"
             if not isinstance(hop.get("handoff"), str) or not str(hop.get("handoff")).strip():
                 return f"hop {hop_id} has invalid handoff"
-            ledger_path = Path(str(hop.get("ledger_path") or "")).expanduser().resolve()
-            if ledger_path != (candidate.parent / "requests.json").resolve():
+            ledger_raw = Path(str(hop.get("ledger_path") or "")).expanduser()
+            # Identical inputs resolve identically; only resolve when the text differs.
+            if str(ledger_raw) != expected_ledger_text and ledger_raw.resolve() != expected_ledger:
                 return f"hop {hop_id} ledger_path is inconsistent"
             if not isinstance(hop.get("wait"), Mapping):
                 return f"hop {hop_id} wait state must be an object"
@@ -1147,7 +1341,22 @@ class TaskStore(IndependentAgentStoreMixin):
         if cleanup_state == "STOP_RELEASED" and cleanup_phase != "writer_released":
             return "released Stop cleanup has an inconsistent phase"
 
-        if catalog_key is not None and catalog_key != relative.as_posix():
+        return None
+
+    def _manifest_context_error(
+        self,
+        candidate: Path,
+        state: Mapping[str, Any],
+        *,
+        catalog_key: str | None,
+        catalog_entry: Mapping[str, Any] | None,
+        require_unique: bool,
+    ) -> str | None:
+        """Catalog and sibling-uniqueness checks; never memoized with the file content."""
+        if (
+            catalog_key is not None
+            and catalog_key != candidate.relative_to(self.root.resolve()).as_posix()
+        ):
             return "catalog key does not match the primary manifest path"
         if catalog_entry is not None:
             canonical_entry = self._catalog_entry(state)
@@ -1175,13 +1384,13 @@ class TaskStore(IndependentAgentStoreMixin):
                 ):
                     continue
                 try:
-                    sibling_state = json.loads(read_shared_text(sibling, encoding="utf-8"))
+                    sibling_read = self._memoized_manifest(sibling)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if (
-                    isinstance(sibling_state, Mapping)
-                    and self._manifest_value_error(
-                        sibling, sibling_state, require_unique=False
+                    isinstance(sibling_read.value, Mapping)
+                    and self._memoized_manifest_error(
+                        sibling, sibling_read, require_unique=False
                     )
                     is None
                 ):
@@ -1190,30 +1399,117 @@ class TaskStore(IndependentAgentStoreMixin):
                 return "task directory must contain exactly one canonical primary manifest"
         return None
 
-    def _primary_manifest_state(
+    @staticmethod
+    def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
+        """Same identity tuple as CDPAWorker._manifest_identity; every atomic save changes it."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def _forget_manifest(self, path: str | Path) -> None:
+        """Drop the discovery memo for a path a TaskStore writer replaces or removes."""
+        self._manifest_reads.pop(Path(path).expanduser().resolve(), None)
+
+    def _cached_manifest(self, candidate: Path) -> _ManifestRead | None:
+        """Return the memo only when the file identity is unchanged; never reads the file."""
+        cached = self._manifest_reads.get(candidate)
+        if cached is None:
+            return None
+        if cached.identity != self._file_identity(candidate):
+            self._manifest_reads.pop(candidate, None)
+            return None
+        return cached
+
+    def _memoized_manifest(self, candidate: Path) -> _ManifestRead:
+        """Stat first; reuse the parsed content when unchanged, else read and refresh the memo.
+
+        Read/parse failures propagate exactly like a direct read and are never cached. The
+        identity is taken before the read, so a concurrent rewrite is seen on the next stat.
+        """
+        cached = self._cached_manifest(candidate)
+        if cached is not None:
+            return cached
+        identity = self._file_identity(candidate)
+        value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+        read = _ManifestRead(identity, value)
+        if identity is not None:
+            self._manifest_reads[candidate] = read
+        return read
+
+    def _memoized_manifest_error(
+        self,
+        candidate: Path,
+        read: _ManifestRead,
+        *,
+        catalog_key: str | None = None,
+        catalog_entry: Mapping[str, Any] | None = None,
+        require_unique: bool = True,
+    ) -> str | None:
+        """_manifest_value_error for an existing file, with the content-only part memoized."""
+        if candidate.name == "requests.json":
+            return "path is not a candidate primary manifest"
+        if not read.content_checked:
+            read.content_error = self._manifest_content_error(candidate, read.value)
+            read.content_checked = True
+        if read.content_error is not None:
+            return read.content_error
+        return self._manifest_context_error(
+            candidate,
+            read.value,
+            catalog_key=catalog_key,
+            catalog_entry=catalog_entry,
+            require_unique=require_unique,
+        )
+
+    def _is_primary_manifest(
         self,
         path: str | Path,
         *,
         catalog_key: str | None = None,
         catalog_entry: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> bool:
         candidate = Path(path).expanduser().resolve()
         if not candidate.is_file():
-            return None
+            return False
         try:
-            state = json.loads(read_shared_text(candidate, encoding="utf-8"))
+            read = self._memoized_manifest(candidate)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if not isinstance(state, Mapping):
-            return None
-        if self._manifest_value_error(
-            candidate,
-            state,
-            catalog_key=catalog_key,
-            catalog_entry=catalog_entry,
-        ) is not None:
-            return None
-        return dict(state)
+            return False
+        if not isinstance(read.value, Mapping):
+            return False
+        return (
+            self._memoized_manifest_error(
+                candidate,
+                read,
+                catalog_key=catalog_key,
+                catalog_entry=catalog_entry,
+            )
+            is None
+        )
+
+    def _load_for_discovery(self, path: Path) -> dict[str, Any]:
+        """Serve the memo only under an uncontended manifest lock; otherwise load() fresh.
+
+        load() waits for a writer holding the manifest lock (for example replace_task_and_rewire
+        installing and then rolling back). The unlocked path scan may already have memoized
+        that uncommitted content, so a memo hit is trusted only after a non-blocking lock
+        succeeds and the identity is re-checked under it. A busy lock falls back to load().
+        """
+        if self._cached_manifest(path) is not None:
+            try:
+                with exclusive_file_lock(self._lock_path(path), blocking=False):
+                    cached = self._cached_manifest(path)
+                    if (
+                        cached is not None
+                        and isinstance(cached.value, Mapping)
+                        and self._memoized_manifest_error(path, cached) is None
+                    ):
+                        return _plain_json_copy(cached.value)
+            except BlockingIOError:
+                pass
+        return self.load(path)
 
     def _filesystem_manifest_like_paths(
         self, *, include_unreadable: bool | None = None
@@ -1224,42 +1520,47 @@ class TaskStore(IndependentAgentStoreMixin):
         if include_unreadable is None:
             include_unreadable = not self.catalog_path.exists()
         candidates: list[Path] = []
+        seen: set[Path] = set()
         for path in self.root.glob("*/*/*.json"):
             if not path.is_file() or path.name == "requests.json" or path.name.endswith(".lock"):
                 continue
             candidate = path.resolve()
+            seen.add(candidate)
             try:
                 relative = candidate.relative_to(root)
             except ValueError:
                 continue
             team_directory, task_directory, _filename = relative.parts
             try:
-                value = json.loads(read_shared_text(path, encoding="utf-8"))
+                value = self._memoized_manifest(candidate).value
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 manifest_lock = candidate.with_suffix(candidate.suffix + ".lock")
                 if include_unreadable or manifest_lock.is_file():
                     candidates.append(candidate)
                 continue
-            if not isinstance(value, Mapping):
-                continue
-            looks_like_manifest = value.get("schema_version") == SCHEMA_VERSION or {
-                "manifest_path",
-                "task_id",
-                "team",
-            }.issubset(value)
-            if not looks_like_manifest:
-                continue
-            declared_team = str(value.get("team") or "")
-            declared_task_id = str(value.get("task_id") or "")
-            if declared_team and declared_task_id and (
-                declared_team != team_directory or declared_task_id != task_directory
-            ):
-                # Benchmark snapshots and exported evidence may contain a complete
-                # manifest copy. They are not runtime sources unless their physical
-                # <team>/<task_id>/ directory matches the declared identity.
-                continue
-            candidates.append(candidate)
+            if self._manifest_claims_directory(value, team_directory, task_directory):
+                candidates.append(candidate)
+        self._prune_manifest_reads(seen)
         return sorted(set(candidates))
+
+    @staticmethod
+    def _manifest_claims_directory(value: Any, team: str, task_id: str) -> bool:
+        if not isinstance(value, Mapping) or not (
+            value.get("schema_version") == SCHEMA_VERSION
+            or {"manifest_path", "task_id", "team"}.issubset(value)
+        ):
+            return False
+        declared_team = str(value.get("team") or "")
+        declared_task_id = str(value.get("task_id") or "")
+        # Exported manifest copies occupy no slot outside their declared identity.
+        return not (declared_team and declared_task_id) or (
+            declared_team == team and declared_task_id == task_id
+        )
+
+    def _prune_manifest_reads(self, seen: set[Path]) -> None:
+        """Forget memo entries for files that no longer exist under the plans root."""
+        for stale in [path for path in list(self._manifest_reads) if path not in seen]:
+            self._manifest_reads.pop(stale, None)
 
     def _filesystem_manifest_like_paths_for_team(
         self,
@@ -1288,29 +1589,87 @@ class TaskStore(IndependentAgentStoreMixin):
                 continue
             team_directory, task_directory, _filename = relative.parts
             try:
-                value = json.loads(read_shared_text(path, encoding="utf-8"))
+                value = self._memoized_manifest(candidate).value
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 manifest_lock = candidate.with_suffix(candidate.suffix + ".lock")
                 if include_unreadable or manifest_lock.is_file():
                     candidates.append(candidate)
                 continue
-            if not isinstance(value, Mapping):
-                continue
-            looks_like_manifest = value.get("schema_version") == SCHEMA_VERSION or {
-                "manifest_path",
-                "task_id",
-                "team",
-            }.issubset(value)
-            if not looks_like_manifest:
-                continue
-            declared_team = str(value.get("team") or "")
-            declared_task_id = str(value.get("task_id") or "")
-            if declared_team and declared_task_id and (
-                declared_team != team_directory or declared_task_id != task_directory
-            ):
-                continue
-            candidates.append(candidate)
+            if self._manifest_claims_directory(value, team_directory, task_directory):
+                candidates.append(candidate)
         return sorted(set(candidates))
+
+    def _fresh_catalog_manifests_unlocked(
+        self, entries: Mapping[str, Any]
+    ) -> dict[str, Mapping[str, Any]] | None:
+        """Reuse validated content under the allocation lock while topology agrees.
+
+        The catalog lacks completion timestamps and may miss an interrupted create.
+        Check the filesystem names and file identities, reusing the existing discovery
+        memo for manifest content. An unproven catalog goes through ordinary discovery.
+        """
+        if not entries or not self._manifest_reads:
+            return None
+        root = self.root.resolve()
+        manifests: dict[str, Mapping[str, Any]] = {}
+        try:
+            for path in sorted(root.glob("*/*/*.json")):
+                if path.name == "requests.json" or not path.is_file():
+                    continue
+                team, task_id, filename = path.relative_to(root).parts
+                key = f"{team}/{task_id}/{filename}"
+                read = self._cached_manifest(path)
+                if read is None:
+                    if path.resolve() != path:
+                        return None
+                    read = self._memoized_manifest(path)
+                if key not in entries:
+                    if self._manifest_claims_directory(read.value, team, task_id):
+                        return None
+                    continue
+                entry = entries[key]
+                if not isinstance(entry, Mapping) or task_id in manifests:
+                    return None
+                if not isinstance(read.value, Mapping):
+                    return None
+                if not read.content_checked:
+                    self._memoized_manifest_error(path, read, require_unique=False)
+                if read.content_error is not None:
+                    return None
+                validate_exact_team(team)
+                if (
+                    type(entry.get("team_suffix")) is not int
+                    or any(
+                        entry.get(field) != value
+                        for field, value in self._catalog_entry(read.value, target=path).items()
+                    )
+                ):
+                    return None
+                manifests[task_id] = read.value
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if len(manifests) != len(entries):
+            return None
+        return manifests
+
+    @staticmethod
+    def _reachable_dependencies(
+        manifests: Mapping[str, Mapping[str, Any]], parent_ids: Sequence[str]
+    ) -> list[Mapping[str, Any]]:
+        """Only the named parents and their ancestors can affect the new edge."""
+        todo = list(parent_ids)
+        seen: set[str] = set()
+        parents = []
+        while todo:
+            task_id = todo.pop()
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            parent = manifests.get(task_id)
+            if parent is not None:
+                parents.append(parent)
+                todo.extend(normalize_dependency_ids(parent.get("depends_on_task_ids")))
+        return parents
 
     def _filesystem_reservations(
         self, *, include_unreadable: bool | None = None
@@ -1319,7 +1678,7 @@ class TaskStore(IndependentAgentStoreMixin):
         for path in self._filesystem_manifest_like_paths(
             include_unreadable=include_unreadable
         ):
-            if self._primary_manifest_state(path) is not None:
+            if self._is_primary_manifest(path):
                 continue
             relative = path.relative_to(self.root.resolve())
             team, task_id, _filename = relative.parts
@@ -1349,7 +1708,7 @@ class TaskStore(IndependentAgentStoreMixin):
         primary = [
             path.resolve()
             for path in self._filesystem_manifest_like_paths()
-            if self._primary_manifest_state(path) is not None
+            if self._is_primary_manifest(path)
         ]
         return sorted(set(primary))
 
@@ -1368,11 +1727,11 @@ class TaskStore(IndependentAgentStoreMixin):
             if not raw:
                 continue
             candidate = Path(raw).expanduser().resolve()
-            if self._primary_manifest_state(
+            if self._is_primary_manifest(
                 candidate,
                 catalog_key=str(key),
                 catalog_entry=entry,
-            ) is not None:
+            ):
                 paths.append(candidate)
         return sorted(set(paths))
 
@@ -1394,7 +1753,7 @@ class TaskStore(IndependentAgentStoreMixin):
         tasks: list[dict[str, Any]] = []
         for path in self.discover_paths():
             try:
-                tasks.append(self.load(path))
+                tasks.append(self._load_for_discovery(path))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 continue
         return tasks
@@ -1415,7 +1774,7 @@ class TaskStore(IndependentAgentStoreMixin):
         )
         for path in paths:
             try:
-                tasks.append(self.load(path))
+                tasks.append(self._load_for_discovery(path))
             except Exception as exc:
                 errors.append(
                     {
@@ -1429,11 +1788,11 @@ class TaskStore(IndependentAgentStoreMixin):
             if candidate in paths or str(candidate) in diagnosed:
                 continue
             try:
-                value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                read = self._memoized_manifest(candidate)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 detail = f"{type(exc).__name__}: {exc}"
             else:
-                detail = self._manifest_value_error(candidate, value) or "not a unique primary manifest"
+                detail = self._memoized_manifest_error(candidate, read) or "not a unique primary manifest"
             errors.append(
                 {
                     "manifest_path": str(candidate),
@@ -1544,23 +1903,23 @@ class TaskStore(IndependentAgentStoreMixin):
             if manifest_path in diagnosed:
                 continue
             candidate = Path(manifest_path).expanduser().resolve()
-            if self._primary_manifest_state(
+            if self._is_primary_manifest(
                 candidate,
                 catalog_key=str(key),
                 catalog_entry=entry,
-            ) is not None:
+            ):
                 valid_catalog_paths.add(candidate)
                 continue
             if candidate.exists():
                 invalid_catalog_paths.add(candidate)
                 try:
-                    value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                    read = self._memoized_manifest(candidate)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     detail = f"{type(exc).__name__}: {exc}"
                 else:
-                    detail = self._manifest_value_error(
+                    detail = self._memoized_manifest_error(
                         candidate,
-                        value,
+                        read,
                         catalog_key=str(key),
                         catalog_entry=entry,
                     ) or "cataloged path is not a canonical primary CDPA manifest"
@@ -1656,14 +2015,14 @@ class TaskStore(IndependentAgentStoreMixin):
             if target is not None and candidate == target:
                 continue
             try:
-                value = json.loads(read_shared_text(candidate, encoding="utf-8"))
+                read = self._memoized_manifest(candidate)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if (
-                isinstance(value, Mapping)
-                and self._manifest_value_error(candidate, value) is None
+                isinstance(read.value, Mapping)
+                and self._memoized_manifest_error(candidate, read) is None
             ):
-                records.append((candidate, value))
+                records.append((candidate, _plain_json_copy(read.value)))
         if target is not None and state is not None:
             records.append((target, state))
         return records
@@ -1770,17 +2129,21 @@ class TaskStore(IndependentAgentStoreMixin):
             json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
-        for attempt in range(6):
-            try:
-                atomic_replace(temporary, target)
-                break
-            except OSError as exc:
-                if os.name != "nt" or (
-                    not isinstance(exc, PermissionError)
-                    and getattr(exc, "winerror", None) != 5
-                ) or attempt == 5:
-                    raise
-                time.sleep(0.05)
+        self._forget_manifest(target)
+        try:
+            for attempt in range(6):
+                try:
+                    atomic_replace(temporary, target)
+                    break
+                except OSError as exc:
+                    if os.name != "nt" or (
+                        not isinstance(exc, PermissionError)
+                        and getattr(exc, "winerror", None) != 5
+                    ) or attempt == 5:
+                        raise
+                    time.sleep(0.05)
+        finally:
+            self._forget_manifest(target)
         fsync_parent_directory(target)
         return value
 
@@ -1799,21 +2162,41 @@ class TaskStore(IndependentAgentStoreMixin):
         self,
         target: Path,
         current: Mapping[str, Any],
+        *,
+        allow_stopped_cleanup: bool = False,
     ) -> None:
         task_id = str(current.get("task_id") or "")
         catalog = self._load_catalog_unlocked(reconcile=False)
         entry = catalog.get("entries", {}).get(self._catalog_key(target), {})
         if isinstance(entry, Mapping) and entry.get("replaced_by_task_id"):
+            cleanup = current.get("cleanup") if isinstance(current.get("cleanup"), Mapping) else {}
+            if (
+                allow_stopped_cleanup
+                and str(current.get("status") or "").upper() == "STOPPED"
+                and str(cleanup.get("state") or "").upper() == "CLEARING"
+            ):
+                return
             raise ValueError(
                 f"task {task_id!r} is immutable history after replacement"
             )
+
+    def is_replaced_manifest(self, path: str | Path) -> bool:
+        """Return whether the manifest has already been replaced in the catalog."""
+        target = Path(path).expanduser().resolve()
+        with exclusive_file_lock(self.allocation_lock):
+            catalog = self._load_catalog_unlocked(reconcile=False)
+            entry = catalog.get("entries", {}).get(self._catalog_key(target), {})
+            return isinstance(entry, Mapping) and bool(entry.get("replaced_by_task_id"))
 
     def _catalog_saved_manifest_unlocked(self, saved: Mapping[str, Any]) -> None:
         target = Path(str(saved["manifest_path"])).expanduser().resolve()
         catalog = self._load_catalog_unlocked(reconcile=False)
         key = self._catalog_key(target)
         entry = self._catalog_entry(saved)
-        if catalog["entries"].get(key) != entry:
+        existing = catalog["entries"].get(key)
+        if isinstance(existing, Mapping) and existing.get("replaced_by_task_id"):
+            entry["replaced_by_task_id"] = existing["replaced_by_task_id"]
+        if existing != entry:
             catalog["entries"][key] = entry
             self._write_catalog_unlocked(catalog)
 
@@ -1997,6 +2380,23 @@ class TaskStore(IndependentAgentStoreMixin):
         before = str(original.get("status") or "").upper()
         after = str(candidate.get("status") or "").upper()
         if before in TERMINAL and after != before:
+            if before == "STOPPED" and after == "RUNNING":
+                original_applied = {
+                    item.get("control_id")
+                    for item in original.get("controls") or ()
+                    if isinstance(item, Mapping)
+                    and item.get("action") == "restart_role"
+                    and item.get("status") == "applied"
+                }
+                newly_applied_restart = any(
+                    isinstance(item, Mapping)
+                    and item.get("action") == "restart_role"
+                    and item.get("status") == "applied"
+                    and item.get("control_id") not in original_applied
+                    for item in candidate.get("controls") or ()
+                )
+                if newly_applied_restart:
+                    return
             raise ValueError("terminal task status is immutable")
 
     def _prepare_existing_transition(
@@ -2065,12 +2465,17 @@ class TaskStore(IndependentAgentStoreMixin):
         *,
         expected_updated_at: str | None = None,
         mutable_fields: frozenset[str] = frozenset(),
+        allow_stopped_cleanup: bool = False,
     ) -> dict[str, Any]:
         self.root.mkdir(parents=True, exist_ok=True)
         with exclusive_file_lock(self.allocation_lock):
             with exclusive_file_lock(self._lock_path(target)):
                 current = self._load_current_manifest_unlocked(target)
-                self._assert_manifest_mutable_unlocked(target, current)
+                self._assert_manifest_mutable_unlocked(
+                    target,
+                    current,
+                    allow_stopped_cleanup=allow_stopped_cleanup,
+                )
                 if (
                     expected_updated_at is not None
                     and str(current.get("updated_at") or "") != expected_updated_at
@@ -2084,6 +2489,24 @@ class TaskStore(IndependentAgentStoreMixin):
                 )
                 result = mutator(current)
                 candidate = result if result is not None else current
+                if allow_stopped_cleanup:
+                    catalog = self._load_catalog_unlocked(reconcile=False)
+                    entry = catalog.get("entries", {}).get(self._catalog_key(target), {})
+                    if isinstance(entry, Mapping) and entry.get("replaced_by_task_id"):
+                        for field in (
+                            "status",
+                            "terminal_state",
+                            "task_text",
+                            "repository",
+                            "team",
+                            "hops",
+                            "roles",
+                            "reports",
+                        ):
+                            if candidate.get(field) != original.get(field):
+                                raise ValueError(
+                                    f"replaced stopped task field {field!r} is immutable during cleanup"
+                                )
                 for field in (
                     "browser_endpoint_id",
                     "required_browser_endpoint_id",
@@ -2139,9 +2562,15 @@ class TaskStore(IndependentAgentStoreMixin):
         self,
         path: str | Path,
         mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+        *,
+        allow_stopped_cleanup: bool = False,
     ) -> dict[str, Any]:
         target = Path(path).expanduser().resolve()
-        return self._mutate_manifest(target, mutator)
+        return self._mutate_manifest(
+            target,
+            mutator,
+            allow_stopped_cleanup=allow_stopped_cleanup,
+        )
 
     def pin_workflow_endpoint(
         self,
@@ -2222,6 +2651,8 @@ class TaskStore(IndependentAgentStoreMixin):
         path: str | Path,
         action: str,
         mutator: Callable[[dict[str, Any]], Mapping[str, Any] | None],
+        *,
+        allow_stopped_cleanup: bool = False,
     ) -> dict[str, Any]:
         target = Path(path).expanduser().resolve()
         mutable_fields = (
@@ -2229,7 +2660,12 @@ class TaskStore(IndependentAgentStoreMixin):
             if str(action).strip().lower() == "release_required_browser_endpoint"
             else frozenset()
         )
-        return self._mutate_manifest(target, mutator, mutable_fields=mutable_fields)
+        return self._mutate_manifest(
+            target,
+            mutator,
+            mutable_fields=mutable_fields,
+            allow_stopped_cleanup=allow_stopped_cleanup,
+        )
 
     def begin_team_cleanup(
         self,
@@ -2867,6 +3303,9 @@ class TaskStore(IndependentAgentStoreMixin):
         parent_task_id: str | None = None,
         conversation_url: str | None = None,
         initial_role: str | None = None,
+        model_preference: str | None = None,
+        thinking_effort: str | None = None,
+        retrospective_opt_out: bool = False,
     ) -> dict[str, Any]:
         endpoint = self.endpoints.resolve(browser_endpoint_id)
         required_endpoint = (
@@ -3007,6 +3446,13 @@ class TaskStore(IndependentAgentStoreMixin):
                 else {}
             ),
             "conversation_mode": mode,
+            "model_preference": normalize_model_preference(
+                model_preference if model_preference is not None else self.config.default_model,
+                catalog=self.config.model_catalog,
+            ),
+            "thinking_effort": normalize_thinking_effort(
+                thinking_effort if thinking_effort is not None else self.config.default_thinking_effort
+            ),
             **({"context_policy": context_policy} if context_policy is not None else {}),
             **(
                 {
@@ -3069,6 +3515,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 "new_roles": list(normalized_new),
                 "new_all": bool(new_all),
                 "report_mode": normalized_report_mode,
+                **({"retrospective_opt_out": True} if retrospective_opt_out else {}),
             },
             "depends_on_task_ids": list(normalized_dependencies),
             "replaces_task_id": normalized_replaces,
@@ -3252,11 +3699,21 @@ class TaskStore(IndependentAgentStoreMixin):
         conversation_url: str | None = None,
         start_role: str | None = None,
         external_command_id: str | None = None,
+        model_preference: str | None = None,
+        thinking_effort: str | None = None,
+        retrospective_opt_out: bool = False,
     ) -> dict[str, Any]:
         if type(temporary) is not bool:
             raise ValueError("temporary must be a boolean")
         if conversation_mode is not None and conversation_mode not in {"persistent", "temporary"}:
             raise ValueError("conversation_mode must be persistent or temporary")
+        normalized_model_preference = normalize_model_preference(
+            model_preference if model_preference is not None else self.config.default_model,
+            catalog=self.config.model_catalog,
+        )
+        normalized_thinking_effort = normalize_thinking_effort(
+            thinking_effort if thinking_effort is not None else self.config.default_thinking_effort
+        )
         if context_policy not in {None, "fresh", "bootstrap"}:
             raise ValueError("context_policy must be fresh or bootstrap")
         normalized_workflow_mode = str(workflow_mode or "team").strip().lower()
@@ -3382,55 +3839,54 @@ class TaskStore(IndependentAgentStoreMixin):
                 for entry in catalog["entries"].values()
                 if isinstance(entry, Mapping)
             ]
-            filesystem_reservations = self._filesystem_reservations(
-                include_unreadable=not bool(catalog["entries"])
-            )
-            catalog_task_ids = {
-                str(entry.get("task_id") or "")
+            if any(
+                str(entry.get("task_id") or "") == task_id
                 for entry in catalog_entries
-                if str(entry.get("task_id") or "")
-            }
-            if task_id in catalog_task_ids:
+            ):
                 raise ValueError(f"task_id is already cataloged: {task_id}")
-            filesystem_task_ids = {
-                str(entry.get("task_id") or "")
-                for entry in filesystem_reservations
-                if str(entry.get("task_id") or "")
-            }
-            if task_id in filesystem_task_ids:
-                raise ValueError(f"task_id is already reserved by corrupt filesystem state: {task_id}")
-
             exact_loaded = (
                 self._load_exact_team_states_unlocked(exact_reuse_team, catalog)
                 if exact_reuse_team is not None
                 else []
             )
-            manifests, _discovery_errors = self._discover_with_catalog_unlocked(catalog)
-            if normalized_parent and normalized_parent not in {
-                str(item.get("task_id") or "") for item in manifests
-            }:
-                raise ValueError("parent_task_id must identify an existing task")
-            if task_id in {
-                str(item.get("task_id") or "") for item in manifests
-            }:
-                raise ValueError(f"task_id is already used by a valid manifest: {task_id}")
             requested_dependencies = normalize_dependency_ids(depends_on_task_ids)
-            duplicate_task_ids = self.duplicate_task_ids()
-            ambiguous_dependencies = [
-                parent_id
-                for parent_id in requested_dependencies
-                if parent_id in duplicate_task_ids
-            ]
-            if ambiguous_dependencies:
-                raise ValueError(
-                    f"ambiguous dependency task(s): {ambiguous_dependencies!r}"
+            known_manifests = (
+                self._fresh_catalog_manifests_unlocked(catalog["entries"])
+                if exact_reuse_team is None and context_policy == "fresh"
+                else None
+            )
+            filesystem_reservations = []
+            if known_manifests is not None:
+                manifests = list(known_manifests.values())
+                if normalized_parent and normalized_parent not in known_manifests:
+                    raise ValueError("parent_task_id must identify an existing task")
+                dependency_states = self._reachable_dependencies(
+                    known_manifests, requested_dependencies
                 )
+            else:
+                filesystem_reservations = self._filesystem_reservations(
+                    include_unreadable=not bool(catalog["entries"])
+                )
+                if any(entry["task_id"] == task_id for entry in filesystem_reservations):
+                    raise ValueError(f"task_id is already reserved by corrupt filesystem state: {task_id}")
+                manifests, _discovery_errors = self._discover_with_catalog_unlocked(catalog)
+                manifest_ids = {str(item.get("task_id") or "") for item in manifests}
+                if normalized_parent and normalized_parent not in manifest_ids:
+                    raise ValueError("parent_task_id must identify an existing task")
+                if task_id in manifest_ids:
+                    raise ValueError(f"task_id is already used by a valid manifest: {task_id}")
+                if requested_dependencies:
+                    duplicate_ids = self.duplicate_task_ids()
+                    ambiguous = [parent for parent in requested_dependencies if parent in duplicate_ids]
+                    if ambiguous:
+                        raise ValueError(f"ambiguous dependency task(s): {ambiguous!r}")
+                dependency_states = manifests
             normalized_dependencies = validate_new_dependencies(
-                task_id, requested_dependencies, manifests
+                task_id, requested_dependencies, dependency_states
             )
             readiness = dependency_readiness(
                 {"task_id": task_id, "depends_on_task_ids": normalized_dependencies},
-                manifests,
+                dependency_states,
             )
             queue_blocked_by: str | None = None
             endpoint = self.endpoints.resolve(browser_endpoint_id)
@@ -3659,6 +4115,9 @@ class TaskStore(IndependentAgentStoreMixin):
                 goal=normalized_goal,
                 parent_task_id=normalized_parent,
                 conversation_url=normalized_conversation_url,
+                model_preference=normalized_model_preference,
+                thinking_effort=normalized_thinking_effort,
+                retrospective_opt_out=bool(retrospective_opt_out),
             )
             state["endpoint_pinned"] = bool(
                 normalized_workflow_mode == "solo"
@@ -3783,7 +4242,7 @@ class TaskStore(IndependentAgentStoreMixin):
             if not isinstance(item, Mapping):
                 raise ValueError("Phase-4 journal write must be an object")
             kind = item.get("kind")
-            if kind not in {"replacement", "child"}:
+            if kind not in {"replacement", "child", "target"}:
                 raise ValueError("Phase-4 journal write kind is invalid")
             path = self._phase4_absolute_path(item.get("path"), f"writes[{index}].path")
             if path in seen_paths:
@@ -3838,7 +4297,9 @@ class TaskStore(IndependentAgentStoreMixin):
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._forget_manifest(path)
             atomic_replace(temporary, path)
+            self._forget_manifest(path)
             fsync_parent_directory(path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -3860,7 +4321,12 @@ class TaskStore(IndependentAgentStoreMixin):
         for state in states:
             manifest_path = Path(str(state["manifest_path"])).expanduser().resolve()
             if manifest_path in write_paths:
-                current["entries"][self._catalog_key(manifest_path)] = self._catalog_entry(state)
+                key = self._catalog_key(manifest_path)
+                existing_entry = current["entries"].get(key)
+                entry = self._catalog_entry(state)
+                if isinstance(existing_entry, Mapping) and existing_entry.get("replaced_by_task_id"):
+                    entry["replaced_by_task_id"] = existing_entry["replaced_by_task_id"]
+                current["entries"][key] = entry
         return current
 
     def _verify_phase4_replacement_unlocked(
@@ -3883,7 +4349,16 @@ class TaskStore(IndependentAgentStoreMixin):
         target_path = self._phase4_absolute_path(
             journal["target_manifest_path"], "target_manifest_path"
         )
-        if hashlib.sha256(read_shared_bytes(target_path)).hexdigest() != journal["target_sha256"]:
+        target_write = next(
+            (item for item in journal["writes"] if item.get("kind") == "target"),
+            None,
+        )
+        expected_target_sha256 = (
+            target_write["after_sha256"]
+            if target_write is not None
+            else journal["target_sha256"]
+        )
+        if hashlib.sha256(read_shared_bytes(target_path)).hexdigest() != expected_target_sha256:
             raise RuntimeError("Phase-4 recovery mutated immutable parent history")
         affected_ids = {
             str(item["task_id"])
@@ -3917,7 +4392,10 @@ class TaskStore(IndependentAgentStoreMixin):
             if manifest_path not in write_paths:
                 continue
             key = self._catalog_key(manifest_path)
-            if catalog["entries"].get(key) != self._catalog_entry(state):
+            expected_entry = self._catalog_entry(state)
+            if str(state.get("task_id") or "") == target_id:
+                expected_entry = {**expected_entry, "replaced_by_task_id": replacement_id}
+            if catalog["entries"].get(key) != expected_entry:
                 raise RuntimeError(f"Phase-4 recovery catalog mismatch for {state['task_id']}")
         return {"replacement": dict(replacement), "rewired_children": rewired}
 
@@ -3993,6 +4471,28 @@ class TaskStore(IndependentAgentStoreMixin):
             ):
                 raise RuntimeError("Phase-4 recovery found conflicting replacement state")
 
+            target_entry_write = next(
+                (item for item in write_entries if item.get("kind") == "target"),
+                None,
+            )
+            if target_entry_write is not None:
+                target_write_path = self._phase4_absolute_path(
+                    target_entry_write["path"], "target.path"
+                )
+                target_after = self._phase4_decode_bytes(
+                    target_entry_write["after"], "target.after"
+                )
+                assert target_after is not None
+                if (
+                    not target_write_path.exists()
+                    or hashlib.sha256(read_shared_bytes(target_write_path)).hexdigest()
+                    != target_entry_write["after_sha256"]
+                ):
+                    self._phase4_write_bytes_unlocked(target_write_path, target_after)
+                states_by_path[target_write_path] = self._phase4_parse_manifest_bytes(
+                    target_write_path, target_after
+                )
+
             affected_paths: set[Path] = set()
             for item in write_entries:
                 if item["kind"] == "child":
@@ -4066,6 +4566,14 @@ class TaskStore(IndependentAgentStoreMixin):
                 catalog_after,
                 journal_paths,
             )
+            target_cat_key = self._catalog_key(
+                self._phase4_absolute_path(
+                    journal["target_manifest_path"], "target_manifest_path"
+                )
+            )
+            target_cat_entry = catalog["entries"].get(target_cat_key)
+            if isinstance(target_cat_entry, dict):
+                target_cat_entry["replaced_by_task_id"] = replacement_id
             self._write_catalog_unlocked(catalog)
             result = self._verify_phase4_replacement_unlocked(journal, states)
             self._clear_phase4_journal_unlocked()
@@ -5012,6 +5520,146 @@ class TaskStore(IndependentAgentStoreMixin):
                 raise RuntimeError("repair transaction disappeared before verification")
             return result
 
+    def _build_restarted_target_state(
+        self,
+        target_state: Mapping[str, Any],
+        *,
+        default_start_role: str,
+        has_active_writer: bool,
+        stop_reason: str | None,
+        command_id: str | None,
+        now: str,
+    ) -> dict[str, Any]:
+        updated = json.loads(json.dumps(dict(target_state), ensure_ascii=False, default=str))
+        if command_id:
+            self._record_external_command(updated, command_id)
+        cleanup = updated.setdefault("cleanup", {})
+        if not isinstance(cleanup, dict):
+            cleanup = {}
+            updated["cleanup"] = cleanup
+        controls = updated.setdefault("controls", [])
+        target_status = str(updated.get("status") or "").upper()
+        stop_reason_text = str(stop_reason or "").strip() or "Restart team requested by operator"
+        if target_status != "STOPPED":
+            for prior in controls:
+                if isinstance(prior, dict) and prior.get("status") in {"requested", "recovering"}:
+                    prior["status"] = "rejected"
+                    prior["command_state"] = "REJECTED"
+                    prior["result"] = {
+                        "outcome": "rejected",
+                        "action": str(prior.get("action") or ""),
+                        "reason_code": "superseded_by_stop",
+                        "reason": "Superseded by Restart team requested by operator.",
+                        "postcondition": "superseded_by_stop",
+                    }
+                    prior["applied_at"] = now
+            next_control_id = (
+                max(
+                    (
+                        int(item.get("control_id") or 0)
+                        for item in controls
+                        if isinstance(item, Mapping)
+                    ),
+                    default=0,
+                )
+                + 1
+            )
+            stop_role = str(updated.get("active_role") or default_start_role).upper()
+            stop_hop_id = updated.get("active_hop_id")
+            stop_command = WorkerCommand.create(
+                origin="operator",
+                action="stop",
+                reason=stop_reason_text,
+                state=target_state,
+            ).to_dict()
+            controls.append(
+                {
+                    "control_id": next_control_id,
+                    "origin": "operator",
+                    "action": "stop",
+                    "role": None,
+                    "reason": stop_reason_text,
+                    "confirmed": True,
+                    "command": stop_command,
+                    "command_state": "APPLIED",
+                    "requested_at": now,
+                    "status": "applied",
+                    "applied_at": now,
+                    "external_command_id": (
+                        command_id or f"restart-stop-{updated['task_id']}-{next_control_id}"
+                    ),
+                    "result": {
+                        "stopped_response": False,
+                        "writer_cleanup_pending": bool(has_active_writer),
+                        "released_bindings": [],
+                        "browser_stop_error": None,
+                    },
+                }
+            )
+            cleanup.update(
+                state="CLEARING" if has_active_writer else "STOP_RELEASED",
+                phase="writer_stop_pending" if has_active_writer else "writer_released",
+                active_role=stop_role,
+                active_hop_id=stop_hop_id,
+                stop_control_id=next_control_id,
+                control_id=None,
+                released_bindings=[],
+                last_error=None,
+                failure_fingerprint=None,
+                same_failure_count=0,
+                next_retry_at=None,
+                retry_suppressed=False,
+            )
+            updated.update(
+                status="STOPPED",
+                terminal_state="STOPPED",
+                kanban_column="DONE_STOPPED",
+                stopped_at=now,
+                stop_reason=stop_reason_text,
+                active_role=None,
+                active_hop_id=None,
+                active_action="stopped",
+                block_code=None,
+                block_retryable=False,
+                block_reason=None,
+                pause_reason=None,
+                waiting=None,
+                waiting_reason=None,
+                waiting_code=None,
+            )
+            for key in ("resume_status", "resume_action", "resume_column"):
+                updated.pop(key, None)
+            self._prepare_existing_transition(target_state, updated, transition_at=now)
+            return updated
+
+        if has_active_writer:
+            if cleanup.get("phase") == "writer_stop_pending":
+                cleanup.update(
+                    failure_fingerprint=None,
+                    same_failure_count=0,
+                    next_retry_at=None,
+                    retry_suppressed=False,
+                    last_error=None,
+                )
+        elif cleanup.get("state") == "CLEARING" and cleanup.get("phase") == "writer_stop_pending":
+            cleanup.update(
+                state="STOP_RELEASED",
+                phase="writer_released",
+                failure_fingerprint=None,
+                same_failure_count=0,
+                next_retry_at=None,
+                retry_suppressed=False,
+                last_error=None,
+            )
+            updated["active_action"] = "stopped"
+            stop_control_id = cleanup.get("stop_control_id")
+            for item in controls:
+                if isinstance(item, dict) and item.get("control_id") == stop_control_id:
+                    prior_result = dict(item.get("result") or {}) if isinstance(item.get("result"), Mapping) else {}
+                    prior_result["writer_cleanup_pending"] = False
+                    item["result"] = prior_result
+        return updated
+
     def replace_task_and_rewire(
         self,
         target_task_id: str,
@@ -5023,11 +5671,20 @@ class TaskStore(IndependentAgentStoreMixin):
         source_task_id: str | None = None,
         source_event_key: str | None = None,
         restart_team: bool = False,
+        restart_mode: str | None = None,
+        stop_target_for_restart: bool = False,
+        has_active_writer_for_restart: bool = False,
+        restart_stop_reason: str | None = None,
+        restart_command_id: str | None = None,
     ) -> dict[str, Any]:
         target_id = _validate_task_id(target_task_id)
         recovery_instruction = str(replacement_task).strip()
         if not recovery_instruction:
             raise ValueError("replacement task must not be empty")
+        if restart_mode is not None and restart_mode not in {"fresh", "reuse_reports"}:
+            raise ValueError("restart_mode must be 'fresh' or 'reuse_reports'")
+        if stop_target_for_restart and not restart_team:
+            raise ValueError("stop_target_for_restart requires restart_team=True")
         incident = _optional_nonempty_string(incident_id, "incident_id")
         if incident is None:
             raise ValueError("replacement incident_id is required")
@@ -5154,12 +5811,19 @@ class TaskStore(IndependentAgentStoreMixin):
                         f"replacement target does not exist: {target_id}"
                     )
                 target_status = str(target_state.get("status") or "").upper()
-                if target_status not in {"STOPPED", "BLOCKED"}:
+                if restart_team and stop_target_for_restart:
+                    if target_status == "DONE":
+                        raise ValueError("Completed teams cannot be restarted")
+                elif target_status not in {"STOPPED", "BLOCKED"}:
                     raise ValueError(
                         "replacement target must be STOPPED or BLOCKED"
                     )
                 cleanup = target_state.get("cleanup")
-                if isinstance(cleanup, Mapping) and cleanup.get("phase") == "writer_stop_pending":
+                if (
+                    not stop_target_for_restart
+                    and isinstance(cleanup, Mapping)
+                    and cleanup.get("phase") == "writer_stop_pending"
+                ):
                     raise ValueError("replacement requires completed Stop writer cleanup")
                 if not restart_team and isinstance(cleanup, Mapping) and str(
                     cleanup.get("state") or ""
@@ -5172,12 +5836,40 @@ class TaskStore(IndependentAgentStoreMixin):
                         "reuse_team requires a STOPPED replacement target"
                     )
 
-                continuation = replacement_continuation_text(target_state, recovery_instruction)
+                target_definitions = task_workflow_definitions(target_state, self.config)
+                inherited_initial_roles = tuple(
+                    target_state.get("initial_roles") or tuple(target_definitions)
+                )
+                inherited_reachable_roles = tuple(
+                    target_state.get("reachable_roles") or tuple(target_definitions)
+                )
+                default_start_role = str(target_state.get("start_role") or inherited_initial_roles[0])
                 if restart_team:
-                    if target_status != "STOPPED" or str(target_state.get("workflow_mode") or "team") != "team" or is_independent_task(target_state):
-                        raise ValueError("Restart team requires a stopped Team Task")
+                    if (
+                        (not stop_target_for_restart and target_status != "STOPPED")
+                        or str(target_state.get("workflow_mode") or "team") != "team"
+                        or is_independent_task(target_state)
+                    ):
+                        raise ValueError(
+                            "Restart team requires a non-DONE Team Task"
+                            if stop_target_for_restart
+                            else "Restart team requires a stopped Team Task"
+                        )
                     if any(item.get("replaces_task_id") == target_id for item in manifests):
                         raise ValueError("The team already has a replacement")
+                    effective_restart_mode = restart_mode or (
+                        "reuse_reports" if retained_report_references(target_state) else "fresh"
+                    )
+                    restart_initial_role, continuation = _restart_team_handoff(
+                        target_state,
+                        recovery_instruction,
+                        restart_mode=effective_restart_mode,
+                        reachable_roles=inherited_reachable_roles,
+                        default_start_role=default_start_role,
+                    )
+                else:
+                    continuation = replacement_continuation_text(target_state, recovery_instruction)
+                    restart_initial_role = None
                 task_text = effective_task_goal(target_state) if restart_team else continuation
                 known_ids = {str(item["task_id"]) for item in manifests}
                 replacement_id = generate_task_id(task_text)
@@ -5245,13 +5937,6 @@ class TaskStore(IndependentAgentStoreMixin):
                 now = utc_now()
                 repository_path = Path(target_state["repository"]).expanduser().resolve()
                 report_mode = str((target_state.get("options") or {}).get("report_mode") or "file") if restart_team else "file"
-                target_definitions = task_workflow_definitions(target_state, self.config)
-                inherited_initial_roles = tuple(
-                    target_state.get("initial_roles") or tuple(target_definitions)
-                )
-                inherited_reachable_roles = tuple(
-                    target_state.get("reachable_roles") or tuple(target_definitions)
-                )
                 inherited_workflow_agents = {
                     role: target_definitions[role] for role in inherited_reachable_roles
                 }
@@ -5322,10 +6007,47 @@ class TaskStore(IndependentAgentStoreMixin):
                         if target_state.get("context_policy") in {"fresh", "bootstrap"}
                         else None
                     ),
-                    initial_role=str(target_state.get("start_role") or inherited_initial_roles[0]) if restart_team else None,
+                    initial_role=restart_initial_role if restart_team else None,
+                    model_preference=(
+                        target_state.get("model_preference") if restart_team else None
+                    ),
+                    thinking_effort=(
+                        target_state.get("thinking_effort") if restart_team else None
+                    ),
+                    retrospective_opt_out=(
+                        bool((target_state.get("options") or {}).get("retrospective_opt_out"))
+                        if restart_team
+                        else False
+                    ),
                 )
                 if restart_team:
                     replacement_state["hops"][0]["handoff"] = continuation
+                updated_target: dict[str, Any] | None = None
+                if stop_target_for_restart:
+                    updated_target = self._build_restarted_target_state(
+                        target_state,
+                        default_start_role=default_start_role,
+                        has_active_writer=has_active_writer_for_restart,
+                        stop_reason=restart_stop_reason,
+                        command_id=restart_command_id,
+                        now=now,
+                    )
+                    if has_active_writer_for_restart:
+                        replacement_state["status"] = "WAITING"
+                        replacement_state["kanban_column"] = "WAITING"
+                        replacement_state["active_action"] = "waiting_predecessor_stop"
+                        replacement_state["waiting_code"] = "predecessor_stop"
+                        replacement_state["waiting_reason"] = (
+                            f"Waiting for restarted predecessor {target_id} writer release before starting."
+                        )
+                        replacement_state["waiting"] = {
+                            "reason": "predecessor_stop",
+                            "since": now,
+                            "waiting_on": [target_id],
+                            "stopped": [],
+                            "missing": [],
+                            "blocked_by_task_id": target_id,
+                        }
                 replacement_state["dependency_events"].append(
                     {
                         "at": now,
@@ -5337,6 +6059,9 @@ class TaskStore(IndependentAgentStoreMixin):
                     }
                 )
 
+                target_manifest_path = Path(
+                    str(target_state["manifest_path"])
+                ).expanduser().resolve()
                 updated_by_id: dict[str, dict[str, Any]] = {}
                 if rewire_children:
                     for item in manifests:
@@ -5373,6 +6098,8 @@ class TaskStore(IndependentAgentStoreMixin):
                 writes: dict[Path, dict[str, Any]] = {
                     replacement_path: replacement_state
                 }
+                if updated_target is not None:
+                    writes[target_manifest_path] = updated_target
                 for updated in updated_by_id.values():
                     writes[
                         Path(updated["manifest_path"])
@@ -5393,10 +6120,13 @@ class TaskStore(IndependentAgentStoreMixin):
                             f"{manifest_path}: {error}"
                         )
 
-                proposed: list[Mapping[str, Any]] = [
-                    updated_by_id.get(str(item["task_id"]), item)
-                    for item in manifests
-                ]
+                proposed: list[Mapping[str, Any]] = []
+                for item in manifests:
+                    item_id = str(item["task_id"])
+                    if updated_target is not None and item_id == target_id:
+                        proposed.append(updated_target)
+                    else:
+                        proposed.append(updated_by_id.get(item_id, item))
                 proposed.append(replacement_state)
                 for item in proposed:
                     validate_new_dependencies(
@@ -5447,6 +6177,9 @@ class TaskStore(IndependentAgentStoreMixin):
                             "kind": (
                                 "replacement"
                                 if manifest_path == replacement_path
+                                else "target"
+                                if updated_target is not None
+                                and manifest_path == target_manifest_path
                                 else "child"
                             ),
                             "task_id": str(writes[manifest_path]["task_id"]),
@@ -5512,7 +6245,9 @@ class TaskStore(IndependentAgentStoreMixin):
                         raise RuntimeError("Phase-4 journal disappeared before install")
                     journal = durable_journal
                     for manifest_path in sorted(writes, key=str):
+                        self._forget_manifest(manifest_path)
                         atomic_replace(staged[manifest_path], manifest_path)
+                        self._forget_manifest(manifest_path)
                         installed.append(manifest_path)
                         fsync_parent_directory(manifest_path)
                     atomic_replace(
@@ -5529,6 +6264,7 @@ class TaskStore(IndependentAgentStoreMixin):
                     rollback_error: BaseException | None = None
                     try:
                         for installed_path in reversed(installed):
+                            self._forget_manifest(installed_path)
                             self._restore_bytes(
                                 installed_path, originals[installed_path]
                             )
@@ -6210,6 +6946,13 @@ class TaskStore(IndependentAgentStoreMixin):
                 )
                 if not eligibility["eligible"]:
                     raise ValueError(str(eligibility["reason"] or f"{action} is not eligible."))
+                if action == "restart_role" and eligibility.get("requires_confirmation") and not confirmed:
+                    raise ValueError(
+                        str(
+                            eligibility.get("reason")
+                            or "Restart role across an active Send or STOPPED boundary requires confirmation."
+                        )
+                    )
         if action == "reconcile_presend_acquisition" and any(
             isinstance(item, Mapping) and item.get("action") == action
             for item in state.get("controls") or ()
@@ -6476,7 +7219,9 @@ class TaskStore(IndependentAgentStoreMixin):
             self._record_external_command(state, external_command_id)
             return state
 
-        return self.update(path, mutate)
+        return self.update(
+            path, mutate, allow_stopped_cleanup=(action == "clear_team")
+        )
 
     def reject_control(
         self,
@@ -6485,6 +7230,7 @@ class TaskStore(IndependentAgentStoreMixin):
         reason: str,
         *,
         action: str | None = None,
+        allow_stopped_cleanup: bool = False,
     ) -> dict[str, Any]:
         control_id = int(control_id)
         reason = sanitize_text(reason, max_chars=2000).strip()
@@ -6516,4 +7262,6 @@ class TaskStore(IndependentAgentStoreMixin):
                 control["applied_at"] = utc_now()
             return state
 
-        return self.update(path, mutate)
+        return self.update(
+            path, mutate, allow_stopped_cleanup=allow_stopped_cleanup
+        )

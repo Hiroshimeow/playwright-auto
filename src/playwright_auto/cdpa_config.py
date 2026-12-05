@@ -3,11 +3,24 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from .chatgpt_model_gate import (
+    DEFAULT_MODEL_CATALOG,
+    DEFAULT_MODEL_PREFERENCE,
+    DEFAULT_THINKING_EFFORT,
+    ModelSpec,
+    normalize_model_preference,
+    normalize_thinking_effort,
+    parse_model_catalog,
+)
+from .cdpa_retrospective import (
+    DEFAULT_EVOLUTION_INTERVAL_MINUTES,
+    DEFAULT_FEEDBACK_REPORT_REL,
+)
 from .connection import normalize_cdp_endpoint
 from .cdpa_endpoints import endpoint_config_seeds
 
@@ -43,6 +56,8 @@ def _positive(value: Any, name: str, *, integer: bool = False) -> float | int:
         parsed = int(value) if integer else float(value)
     except (TypeError, ValueError) as exc:
         raise CDPAConfigError(f"{name} must be numeric") from exc
+    if not math.isfinite(parsed):
+        raise CDPAConfigError(f"{name} must be finite")
     if parsed <= 0:
         raise CDPAConfigError(f"{name} must be positive")
     return parsed
@@ -153,6 +168,17 @@ class CDPAConfig:
     delay_maximum_seconds: float
     delay_multipliers: Mapping[str, float]
     browser_endpoints: tuple[Mapping[str, Any], ...] = ()
+    model_catalog: Mapping[str, ModelSpec] = field(
+        default_factory=lambda: dict(DEFAULT_MODEL_CATALOG)
+    )
+    default_model: str = DEFAULT_MODEL_PREFERENCE
+    default_thinking_effort: str = DEFAULT_THINKING_EFFORT
+    reset_after_completed_turns: int = 7
+    retrospective_enabled: bool = False
+    retrospective_feedback_path: Path = Path(DEFAULT_FEEDBACK_REPORT_REL)
+    evolution_enabled: bool = False
+    evolution_interval_minutes: float = DEFAULT_EVOLUTION_INTERVAL_MINUTES
+    evolution_browser_endpoint_id: str | None = None
 
 
 def load_cdpa_config(
@@ -218,6 +244,7 @@ def load_cdpa_config(
     independent_agents = _mapping(
         root_value.get("independent_agents", {}), "independent_agents"
     )
+    retrospective = _mapping(root_value.get("retrospective", {}), "retrospective")
     worker = _mapping(root_value.get("worker"), "worker")
     delays = _mapping(root_value.get("delays"), "delays")
     multipliers = _mapping(delays.get("multipliers", {}), "delays.multipliers")
@@ -284,6 +311,47 @@ def load_cdpa_config(
         _resolve(root, value, "repositories.allowed_roots") for value in allowed_raw
     )
 
+    try:
+        model_catalog = parse_model_catalog(browser.get("model_catalog"))
+        default_model = normalize_model_preference(
+            browser.get("default_model"),
+            catalog=model_catalog,
+        )
+        default_thinking_effort = normalize_thinking_effort(
+            browser.get("default_thinking_effort")
+        )
+        if default_thinking_effort not in model_catalog[default_model].allowed_efforts:
+            raise ValueError(
+                f"default thinking effort {default_thinking_effort!r} is unavailable "
+                f"for model {default_model!r}"
+            )
+    except ValueError as exc:
+        raise CDPAConfigError(str(exc)) from exc
+    reset_after_completed_turns = int(
+        _positive(
+            browser.get("reset_after_completed_turns", 7),
+            "browser.reset_after_completed_turns",
+            integer=True,
+        )
+    )
+    if not 6 <= reset_after_completed_turns <= 8:
+        raise CDPAConfigError("browser.reset_after_completed_turns must be between 6 and 8")
+    retrospective_enabled = bool(retrospective.get("enabled", False))
+    retrospective_feedback_path = _resolve(
+        root,
+        retrospective.get("feedback_report_path", DEFAULT_FEEDBACK_REPORT_REL),
+        "retrospective.feedback_report_path",
+    )
+    evolution_enabled = bool(retrospective.get("evolution_enabled", False))
+    evolution_interval_minutes = float(
+        _positive(
+            retrospective.get("evolution_interval_minutes", DEFAULT_EVOLUTION_INTERVAL_MINUTES),
+            "retrospective.evolution_interval_minutes",
+        )
+    )
+    raw_evo_ep = retrospective.get("evolution_browser_endpoint_id")
+    evolution_browser_endpoint_id = str(raw_evo_ep).strip() or None if raw_evo_ep is not None else None
+
     return CDPAConfig(
         repository_root=root,
         config_path=config_path,
@@ -349,4 +417,13 @@ def load_cdpa_config(
         delay_minimum_seconds=minimum,
         delay_maximum_seconds=maximum,
         delay_multipliers=delay_multipliers,
+        model_catalog=model_catalog,
+        default_model=default_model,
+        default_thinking_effort=default_thinking_effort,
+        reset_after_completed_turns=reset_after_completed_turns,
+        retrospective_enabled=retrospective_enabled,
+        retrospective_feedback_path=retrospective_feedback_path,
+        evolution_enabled=evolution_enabled,
+        evolution_interval_minutes=evolution_interval_minutes,
+        evolution_browser_endpoint_id=evolution_browser_endpoint_id,
     )

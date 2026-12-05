@@ -736,7 +736,11 @@ def workflow_control_eligibility(
     status = str(state.get("status") or "").upper()
     active_role = str(state.get("active_role") or "").upper() or None
     roles = state.get("roles") if isinstance(state.get("roles"), Mapping) else {}
-    fallback_role = next(iter(roles)) if len(roles) == 1 else "PLAN"
+    fallback_role = (
+        next(iter(roles))
+        if len(roles) == 1
+        else ("PLAN" if "PLAN" in roles else next(iter(roles), "PLAN"))
+    )
     selected_role = str(role or active_role or fallback_role).upper()
     role_exists = selected_role in roles
     hop: Mapping[str, Any] | None = None
@@ -762,9 +766,9 @@ def workflow_control_eligibility(
     if normalized_action == "restart_team":
         if str(state.get("workflow_mode") or "team") != "team":
             return no("Restart team applies to Team Tasks.")
-        return yes() if status in {"BLOCKED", "PAUSED", "STOPPED"} else no(
-            "Restart team requires a blocked, paused, or stopped team."
-        )
+        if status == "DONE":
+            return no("Completed work cannot restart this team.")
+        return yes()
 
     if normalized_action == "change_role_url":
         if status not in {"BLOCKED", "PAUSED", "INBOX"} or not role_exists:
@@ -783,8 +787,9 @@ def workflow_control_eligibility(
         if status == "WAITING" and str(state.get("waiting_code") or "") in {
             "dependencies",
             "dependency_waiting",
+            "predecessor_stop",
         }:
-            return no("Resume cannot bypass unfinished dependencies.")
+            return no("Resume cannot bypass unfinished dependencies or predecessor Stop release.")
         if status == "WAITING" and str(state.get("waiting_code") or "") == "async_callback":
             return no("Resume cannot bypass a registered async callback; the callback wakes the same role.")
         if status in {"BLOCKED", "PAUSED"} and block_code == "ROUTE_VALIDATION_EXHAUSTED":
@@ -815,13 +820,46 @@ def workflow_control_eligibility(
         if not bool(state.get("block_retryable")):
             return no("This block is not retryable; use its stated recovery action.")
         return yes()
-    if normalized_action in {"restart_role", "new_chat"}:
+    if normalized_action == "restart_role":
+        if status == "DONE":
+            return no("Completed work cannot replace its role context.")
+        cleanup = state.get("cleanup") if isinstance(state.get("cleanup"), Mapping) else {}
+        if status == "STOPPED" and str(cleanup.get("state") or "").upper() == "CLEARING":
+            return no("Cannot restart a role while team cleanup is still clearing.")
+        if not role_exists:
+            return no("The selected workflow role does not exist for this task.")
+        if renewal_blocked:
+            return no("Restart role cannot bypass an execution-renewal boundary; Resume is required.")
+        sending_crossed = hop_state == "sending" and isinstance(hop, Mapping) and (
+            hop.get("receipt") is not None
+            or hop.get("message_identity") is not None
+            or hop.get("send_attempt_id") is not None
+        )
+        needs_confirm = bool(
+            status == "STOPPED"
+            or hop_state in {"sent", "waiting"}
+            or sending_crossed
+        )
+        confirm_reason = (
+            "Task is STOPPED. Reopen this role in a new chat using its latest arriving report?"
+            if status == "STOPPED"
+            else (
+                "Current turn may already have been sent. Abandon it and restart this role in a new chat using its latest arriving report?"
+                if needs_confirm
+                else None
+            )
+        )
+        return {
+            "eligible": True,
+            "reason": confirm_reason,
+            "role": selected_role,
+            "requires_confirmation": needs_confirm,
+        }
+    if normalized_action == "new_chat":
         if status in _WORKFLOW_TERMINAL:
             return no("Terminal work cannot replace its role context.")
         if not role_exists:
             return no("The selected workflow role does not exist for this task.")
-        if renewal_blocked and normalized_action == "restart_role":
-            return no("Restart role cannot bypass an execution-renewal boundary; Resume is required.")
         if hop_state in _WORKFLOW_IN_FLIGHT:
             return no("This control cannot cross an in-flight or accepted Send boundary; use Resume.")
         return yes()

@@ -717,6 +717,51 @@ def test_archive_worktree_control_finishes_prepared_removal_after_restart_and_re
     assert _git(control, "rev-parse", preservation_ref) == head
 
 
+@pytest.mark.parametrize("legacy_restart", [False, True])
+def test_cleanup_stops_active_hop_and_preserves_saved_context(tmp_path, legacy_restart):
+    config, store, state, worker = setup_task(tmp_path, task_id="task-cleanup-active")
+    path = Path(state["manifest_path"])
+    state = store.request_control(path, "clear_team", confirmed=True)
+    control = state["controls"][-1]
+    hop_id = state["active_hop_id"]
+    original_status = state["status"]
+    state["stop_reason"] = "previous operator reason"
+    if legacy_restart:
+        # Older CLEARING records can still have a live hop and no phase.
+        state["cleanup"].update(state="CLEARING", status_before="PAUSED", control_id=control["control_id"])
+        control["status"] = "cleanup_pending"
+    state = store.save(path, state)
+    if not legacy_restart:
+        assert worker._start_cleanup(state, control=state["controls"][-1], target_tabs=1, manifest_path=path)
+        committed = store.load(path)
+        assert committed["status"] == "STOPPED"
+        assert committed["cleanup"]["phase"] == "stop_pending"
+        assert committed["controls"][-1]["status"] == "cleanup_pending"
+
+    restarted = CDPAWorker(config, store=store)
+    actions = FakeActions()
+    assert asyncio.run(restarted._continue_cleanup(store.load(path), actions, path))
+
+    saved = store.load(path)
+    assert saved["status"] == saved["terminal_state"] == "STOPPED"
+    assert saved["kanban_column"] == "DONE_STOPPED"
+    assert saved["active_role"] is None and saved["active_hop_id"] is None
+    assert saved["stop_reason"] == ("previous operator reason" if legacy_restart else "team cleared")
+    hop = next(hop for hop in saved["hops"] if hop["hop_id"] == hop_id)
+    assert hop["state"] == "abandoned"
+    assert hop["abandon_reason"] == ("team cleanup resumed" if legacy_restart else "team cleanup started")
+    assert hop["timestamps"]["abandoned_at"] == saved["stopped_at"]
+    cleanup = saved["cleanup"]
+    assert cleanup["status_before"] == ("PAUSED" if legacy_restart else original_status)
+    assert cleanup["active_role"] == "PLAN" and cleanup["active_hop_id"] == hop_id
+    assert cleanup["state"] == "CLEARED" and cleanup["verified_empty_at"]
+    clear = saved["controls"][-1]
+    assert clear["control_id"] == cleanup["control_id"] == control["control_id"]
+    assert clear["status"] == "applied" and clear["result"]["closed_tabs"] == 1
+    assert actions.located_roles == ["PLAN"] and actions.stop_calls == 1
+    assert actions.closed_teams == 1 and actions.preflight_calls == 2
+
+
 def test_identical_cleanup_failure_is_gated_between_actual_attempts(
     tmp_path: Path,
     monkeypatch,
@@ -942,6 +987,26 @@ def test_normal_cleanup_still_requires_close_then_zero_match_verification(tmp_pa
     assert saved["cleanup"]["verified_empty_at"]
     assert saved["cleanup"]["retry_suppressed"] is False
     assert saved["cleanup"]["failure_fingerprint"] is None
+
+
+def test_cleanup_restarts_at_verification_without_closing_again(tmp_path: Path):
+    config, store, state, _worker = setup_task(tmp_path, task_id="task-cleanup-verify-restart")
+    state = _persist_removed_endpoint_cleanup(store, state)
+    path = Path(state["manifest_path"])
+    state["cleanup"].update(phase="verify_pending", target_tabs=2, closed_tabs=2)
+    store.save(path, state)
+    actions = FakeActions()
+    actions.pages.clear()
+    worker = CDPAWorker(config, store=store)
+
+    assert asyncio.run(worker._continue_cleanup(store.load(path), actions, path))
+
+    saved = store.load(path)
+    assert saved["cleanup"]["state"] == "CLEARED" and saved["cleanup"]["verified_empty_at"]
+    assert saved["cleanup"]["closed_tabs"] == 2
+    assert asyncio.run(worker._continue_cleanup(store.load(path), actions, path))
+    assert store.load(path) == saved
+    assert actions.preflight_calls == 1 and actions.closed_teams == actions.stop_calls == 0
 
 
 def test_explicit_clear_team_retries_suppressed_cleanup_once(tmp_path: Path):
@@ -1859,6 +1924,121 @@ def test_normal_workflow_send_preserves_late_operator_input(tmp_path, draft, att
     assert client.set_calls == client.send_calls == []
 
 
+def test_routed_handoff_clears_target_composer_before_fill_and_send(tmp_path):
+    from dataclasses import replace
+
+    _, store, state, worker = setup_task(tmp_path)
+    state["roles"]["PLAN"]["page_id"] = "page-PLAN"
+    state["roles"]["PLAN"]["page_url"] = "https://chatgpt.com/c/cdpa-send"
+    state["roles"]["PLAN"]["conversation_generation"] = 1
+    hop = worker._append_hop(
+        state,
+        source_role="DEV",
+        target_role="PLAN",
+        handoff=".plan/dev_turn1.md",
+        kind="handoff",
+    )
+    state["active_hop_id"] = hop["hop_id"]
+    state["active_role"] = "PLAN"
+    handoff_file = tmp_path / ".plan" / "dev_turn1.md"
+    handoff_file.parent.mkdir(parents=True, exist_ok=True)
+    handoff_file.write_text("# DEV report\n", encoding="utf-8")
+
+    acquire_clean_flags = []
+
+    class ClearingClient(RecordingCDPASendClient):
+        def __init__(self, *, task_id, team):
+            super().__init__(task_id=task_id, team=team)
+            self.events = []
+            self.clear_calls = []
+
+        async def clear(self, *, force=False, **_kwargs):
+            self.events.append("clear")
+            self.clear_calls.append(force)
+            self.current = replace(self.current, composer_text="", state=ChatGPTState.WAITING_PROMPT)
+
+        async def set_text(self, text):
+            self.events.append("set_text")
+            await super().set_text(text)
+
+        async def send(self, text, **kwargs):
+            self.events.append("send")
+            return await super().send(text, **kwargs)
+
+    client = ClearingClient(task_id=state["task_id"], team=state["team"])
+
+    class RoutedActions(RecordingCDPASendActions):
+        async def acquire(self, _state, role, *, clean_for_send=False):
+            acquire_clean_flags.append((role, clean_for_send))
+            return AcquiredRole(
+                client=self.client,
+                page_id="page-PLAN",
+                url="https://chatgpt.com/c/cdpa-send",
+                created=False,
+                new_chat=False,
+            )
+
+    asyncio.run(worker._pre_send(state, hop, RoutedActions(client)))
+    assert acquire_clean_flags == [("PLAN", True)]
+
+    client.current = replace(
+        client.current,
+        composer_text="stale target draft from earlier interaction",
+        state=ChatGPTState.DRAFT,
+    )
+    asyncio.run(worker._sending(state, hop, RoutedActions(client)))
+
+    record = RequestLedger(hop["ledger_path"]).get(hop["request_id"])
+    assert client.clear_calls == [True]
+    assert client.events == ["clear", "set_text", "send"]
+    assert client.set_calls == [record.rendered_prompt]
+    assert len(client.send_calls) == 1
+    assert record is not None and record.status is RequestStatus.SENT and record.attempts == 1
+    assert hop["state"] == "sent"
+
+
+def test_solo_resume_preserves_manual_draft_without_clean_on_acquire(tmp_path):
+    from dataclasses import replace
+
+    _, _store, state, worker = setup_task(tmp_path)
+    state["workflow_mode"] = "solo"
+    state["context_policy"] = "reuse"
+    state["roles"]["PLAN"]["page_id"] = "page-PLAN"
+    state["roles"]["PLAN"]["page_url"] = "https://chatgpt.com/c/cdpa-send"
+    state["roles"]["PLAN"]["conversation_generation"] = 1
+    hop = _active_hop(state)
+    hop["kind"] = "solo_resume"
+    hop["source_role"] = None
+
+    acquire_clean_flags = []
+    client = RecordingCDPASendClient(task_id=state["task_id"], team=state["team"])
+    client.current = replace(
+        client.current,
+        composer_text="operator draft to keep",
+        state=ChatGPTState.DRAFT,
+    )
+
+    class SoloActions(RecordingCDPASendActions):
+        async def acquire(self, _state, role, *, clean_for_send=False):
+            acquire_clean_flags.append((role, clean_for_send))
+            return AcquiredRole(
+                client=self.client,
+                page_id="page-PLAN",
+                url="https://chatgpt.com/c/cdpa-send",
+                created=False,
+                new_chat=False,
+            )
+
+    asyncio.run(worker._pre_send(state, hop, SoloActions(client)))
+
+    assert acquire_clean_flags == [("PLAN", False)]
+    assert hop["wait"]["manual_draft_present"] is True
+    assert state["active_action"] == "queued"
+    assert client.current.composer_text == "operator draft to keep"
+    store_record = RequestLedger(hop["ledger_path"]).peek(hop["request_id"])
+    assert store_record is None
+
+
 def test_reused_cdpa_role_persistent_empty_history_blocks_retryably_preboundary(
     tmp_path: Path,
 ):
@@ -1984,6 +2164,112 @@ def test_missing_local_file_report_preserves_route_and_queues_report_repair(tmp_
     assert repair["route"] == "DEV"
     assert _active_hop(state)["target_role"] == "DEV"
     assert _active_hop(state)["kind"] == "handoff"
+
+
+def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Path):
+    from datetime import timedelta
+    from playwright_auto.role_runtime.model import Action
+
+    _store, state, worker, _path, hop, receipt, _sent_at = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-delayed-local-report"
+    )
+    handoff = str(hop["expected_report_path"])
+    reply = json.dumps({"route": "DEV", "handoff": handoff})
+    current = replace(
+        send_snapshot(
+            messages=(
+                MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ()),
+                MessageSnapshot("assistant", "a-delayed", "ta-delayed", reply, ("copy",)),
+            ),
+            task_id=state["task_id"],
+            team=state["team"],
+        ),
+        url=f"https://chatgpt.com/c/{receipt.conversation_id or 'cdpa-send'}",
+        page_id=receipt.binding.page_id,
+        page_role=receipt.binding.role,
+    )
+    acquired = AcquiredRole(
+        client=SimpleNamespace(
+            clear_page_response_state=lambda: None,
+            page_observation=lambda: {},
+        ),
+        page_id=receipt.binding.page_id,
+        url=current.url,
+        created=False,
+        new_chat=False,
+    )
+    first_probe = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert (first_probe.action, first_probe.reason) == (Action.WAIT, "result_stability")
+    hop["wait"]["result_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat()
+
+    settling = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert (settling.action, settling.reason) == (Action.WAIT, "report_file_settling")
+    assert _active_hop(state)["hop_id"] == hop["hop_id"]
+    assert hop["wait"].get("report_file_settling_since")
+
+    report = tmp_path / handoff
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("# PLAN report\n\nDelayed MCP flush completed.\n", encoding="utf-8")
+
+    accepted = asyncio.run(worker.role_controller.run(
+        worker, state, hop, acquired, FakeActions(), snapshot=current, wait_ms=0,
+    ))
+    assert accepted.action is Action.ACCEPT
+    assert "report_file_settling_since" not in hop["wait"]
+    assert hop["state"] == "responded"
+    worker._responded(state, hop)
+    assert _active_hop(state)["target_role"] == "DEV"
+    assert _active_hop(state)["kind"] == "handoff"
+
+    # When the report never arrives even after report_settle_seconds, report_repair still runs.
+    expired_root = tmp_path / "expired"
+    expired_root.mkdir()
+    _s2, state2, worker2, _p2, hop2, receipt2, _ = _prepare_sent_waiting_task(
+        expired_root, task_id="task-expired-local-report"
+    )
+    handoff2 = str(hop2["expected_report_path"])
+    reply2 = json.dumps({"route": "DEV", "handoff": handoff2})
+    current2 = replace(
+        current,
+        page_id=receipt2.binding.page_id,
+        page_role=receipt2.binding.role,
+        page_task_id=state2["task_id"],
+        page_team=state2["team"],
+        messages=(
+            MessageSnapshot("user", receipt2.user_message_id, receipt2.user_turn_id, receipt2.prompt, ()),
+            MessageSnapshot("assistant", "a-expired", "ta-expired", reply2, ("copy",)),
+        ),
+    )
+    acquired2 = AcquiredRole(
+        client=SimpleNamespace(clear_page_response_state=lambda: None, page_observation=lambda: {}),
+        page_id=receipt2.binding.page_id,
+        url=current2.url,
+        created=False,
+        new_chat=False,
+    )
+    first_probe2 = asyncio.run(worker2.role_controller.run(
+        worker2, state2, hop2, acquired2, FakeActions(), snapshot=current2, wait_ms=0,
+    ))
+    assert (first_probe2.action, first_probe2.reason) == (Action.WAIT, "result_stability")
+    hop2["wait"]["result_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat()
+    hop2["wait"]["report_file_settling_since"] = (datetime.now(timezone.utc) - timedelta(seconds=11)).isoformat()
+
+    expired = asyncio.run(worker2.role_controller.run(
+        worker2, state2, hop2, acquired2, FakeActions(), snapshot=current2, wait_ms=0,
+    ))
+    assert expired.action is Action.ACCEPT
+    assert hop2["state"] == "responded"
+    worker2._responded(state2, hop2)
+    repair2 = _active_hop(state2)
+    assert repair2["kind"] == "report_repair"
+    assert repair2["target_role"] == "PLAN"
+    asyncio.run(worker2._pre_send(state2, repair2, FakeActions()))
+    assert repair2["prompt"].startswith("CDPA_REPORT_REPAIR — Reason: report file is missing")
+    assert "FILESYSTEM_SCOPE:" not in repair2["prompt"]
 
 
 
@@ -3535,6 +3821,82 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
         else:
             assert _active_hop(resumed)["target_role"] == target
         assert ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("valid_after_edit", [False, True])
+def test_paused_resume_discards_drifted_held_report_then_rechecks_before_page(
+    tmp_path, monkeypatch, valid_after_edit,
+):
+    store, state, worker, path, hop, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="task-drifted-held-report",
+    )
+    state["status"] = "PAUSED"
+    state["controls"].append({
+        "action": "pause", "status": "applied", "control_id": 1,
+        "requested_at": (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat(),
+    })
+    store.save(path, state)
+    expected = hop["expected_report_path"]
+    report = tmp_path / expected
+    route = json.dumps({"route": "DEV", "handoff": expected})
+    footer = f"CDPA-RESULT {hop['report_result']['key']}: {route}\n"
+    report.write_text(f"# Completed after pause\n\n{footer}", encoding="utf-8")
+    ledger = Path(hop["ledger_path"])
+    ledger_before = ledger.read_bytes()
+    held = asyncio.run(worker._observe_due_report(path))
+    assert _active_hop(held)["report_result"]["late_route"] == "DEV"
+    assert all(_active_hop(held)[key] for key in ("report_path", "report_sha256", "report_size"))
+    original_read = worker._read_completed_report_result
+    operations = []
+
+    def read_report(*args, **kwargs):
+        operations.append("report")
+        return original_read(*args, **kwargs)
+
+    async def locate(*_args):
+        operations.append("page")
+        raise RoleOwnershipError("fixture: exact saved page is unavailable")
+
+    actions = SimpleNamespace(locate_owned=AsyncMock(side_effect=locate), send=AsyncMock())
+    monkeypatch.setattr(worker, "_read_completed_report_result", read_report)
+    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args: actions)
+    with report.open("a", encoding="utf-8") as stream:
+        stream.write("\n# Edited after observation\n")
+        if valid_after_edit:
+            stream.write(f"\n{footer}")
+
+    queued = store.request_resume(path, reason="recheck held report")
+    control = queued["controls"][-1]
+    assert worker_module._control_can_run_endpointless(queued, control)
+    resumed = asyncio.run(worker.advance(
+        path, None, scheduling_tasks=[queued],
+        expected_endpointless_control=(control["control_id"], "resume"),
+    ))
+    assert operations == ["report"]
+    assert resumed["controls"][-1]["status"] == "recovery_required"
+    assert resumed["controls"][-1]["result"]["reason_code"] == "held_report_unverified"
+    assert resumed["route_timeline"] == held["route_timeline"]
+    saved_hop = _active_hop(store.load(path))
+    assert saved_hop["state"] == "waiting"
+    assert not saved_hop["report_result"].get("late_route")
+    assert all(saved_hop.get(key) is None for key in ("report_path", "report_sha256", "report_size"))
+
+    operations.clear()
+    queued = store.request_resume(path, reason="resume the exact accepted turn")
+    assert not worker_module._control_can_run_endpointless(queued, queued["controls"][-1])
+    resumed = asyncio.run(worker.advance(path, object(), scheduling_tasks=[queued]))
+    if valid_after_edit:
+        assert operations == ["report"]
+        assert resumed["controls"][-1]["result"]["postcondition"] == "report_route_recovered"
+        routed = next(item for item in resumed["hops"] if item["hop_id"] == hop["hop_id"])
+        assert routed["report_sha256"] != _active_hop(held)["report_sha256"]
+        assert _active_hop(resumed)["target_role"] == "DEV"
+    else:
+        assert operations == ["report", "page"]
+        assert resumed["controls"][-1]["status"] == "recovery_required"
+        assert "exact saved page is unavailable" in resumed["controls"][-1]["result"]["reason"]
+    actions.send.assert_not_awaited()
+    assert ledger.read_bytes() == ledger_before
 
 
 @pytest.mark.parametrize("conversation_url,reopenable", [
@@ -7529,3 +7891,67 @@ def test_normal_cdpa_send_uses_single_attempt_no_recovery_reload(tmp_path: Path)
     assert client.send_recovery_reload == [False], (
         f"Normal CDPA send must use recovery_reload=False, got {client.send_recovery_reload}"
     )
+
+
+def test_auto_reset_counts_only_completed_turns_in_current_generation():
+    worker = object.__new__(CDPAWorker)
+    worker.config = SimpleNamespace(reset_after_completed_turns=7)
+    completed = [
+        {
+            "hop_id": i,
+            "target_role": "DEV",
+            "conversation_generation": 2,
+            "state": "routed",
+            "kind": "task",
+            "receipt": {"request_id": f"r{i}"},
+            "response": "ok",
+        }
+        for i in range(1, 8)
+    ]
+    state = {
+        "roles": {"DEV": {"conversation_generation": 2, "reset_requested": False, "reset_applied_generation": 1}},
+        "hops": completed + [
+            {"hop_id": 8, "target_role": "DEV", "conversation_generation": 2, "state": "waiting", "kind": "task", "receipt": {}, "response": ""},
+            {"hop_id": 9, "target_role": "DEV", "conversation_generation": 1, "state": "routed", "kind": "task", "receipt": {"request_id": "old"}, "response": "old"},
+        ],
+    }
+
+    worker._maybe_request_turn_reset(state, completed[-1], "DEV")
+
+    assert state["roles"]["DEV"]["reset_requested"] is True
+    assert state["roles"]["DEV"]["reset_requested_generation"] == 2
+
+
+def test_auto_reset_never_arms_from_execution_recovery_and_restarts_per_generation():
+    worker = object.__new__(CDPAWorker)
+    worker.config = SimpleNamespace(reset_after_completed_turns=6)
+    state = {
+        "roles": {"DEV": {"conversation_generation": 3, "reset_requested": False, "reset_applied_generation": 3}},
+        "hops": [
+            {"hop_id": i, "target_role": "DEV", "conversation_generation": 3, "state": "routed", "kind": "task", "receipt": {"request_id": f"r{i}"}, "response": "ok"}
+            for i in range(1, 6)
+        ],
+    }
+    recovery = {"hop_id": 6, "target_role": "DEV", "conversation_generation": 3, "state": "routed", "kind": "execution_recovery", "recovery_of_request_id": "r0", "receipt": {"request_id": "rr"}, "response": "recovered"}
+    state["hops"].append(recovery)
+
+    worker._maybe_request_turn_reset(state, recovery, "DEV")
+    assert state["roles"]["DEV"]["reset_requested"] is False
+
+    sixth = {"hop_id": 7, "target_role": "DEV", "conversation_generation": 3, "state": "routed", "kind": "task", "receipt": {"request_id": "r7"}, "response": "ok"}
+    state["hops"].append(sixth)
+    worker._maybe_request_turn_reset(state, sixth, "DEV")
+    assert state["roles"]["DEV"]["reset_requested"] is True
+
+
+def test_auto_reset_completed_turn_counter_excludes_repair_hops():
+    worker = object.__new__(CDPAWorker)
+    state = {
+        "hops": [
+            {"target_role": "DEV", "conversation_generation": 1, "state": "routed", "kind": "handoff", "receipt": {"request_id": "ok"}, "response": "ok"},
+            {"target_role": "DEV", "conversation_generation": 1, "state": "routed", "kind": "route_repair", "receipt": {"request_id": "repair"}, "response": "repair"},
+            {"target_role": "DEV", "conversation_generation": 1, "state": "routed", "kind": "report_repair", "receipt": {"request_id": "report"}, "response": "report"},
+            {"target_role": "DEV", "conversation_generation": 1, "state": "routed", "kind": "role_restart", "receipt": {"request_id": "restart"}, "response": "restart"},
+        ]
+    }
+    assert worker._completed_role_turns_in_generation(state, "DEV", 1) == 1

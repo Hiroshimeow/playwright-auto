@@ -834,7 +834,7 @@ def test_solo_exact_route_with_missing_report_uses_report_repair(tmp_path: Path)
     assert repair["locked_route"] == "DONE"
     asyncio.run(worker._pre_send(state, repair, FakeActions()))
     assert repair["expected_report_path"] == expected
-    assert "Repair only the report contract" in repair["prompt"]
+    assert "Repair only the report artifact" in repair["prompt"]
     (tmp_path / expected).write_text("# Recovered report\n", encoding="utf-8")
     repair.update(state="responded", response=response)
 

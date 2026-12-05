@@ -135,10 +135,21 @@ def _facts(observation: Mapping[str, Any]) -> dict[str, Any]:
     return combined
 
 
+def _int_fact(facts: Mapping[str, Any], key: str) -> int | None:
+    try:
+        return int(facts.get(key))
+    except (TypeError, ValueError):
+        return None
+
+
 def propose(observation: Mapping[str, Any]) -> dict[str, Any]:
     obs = validate_document("observation", observation)
     facts = _facts(obs)
     accepted_boundary = facts.get("send_state") in {"accepted", "ambiguous"}
+    stall_observations = _int_fact(facts, "same_state_observations")
+    durable_progress_events = _int_fact(facts, "durable_progress_events")
+    typed_incident_class = str(obs.get("incident_class") or "").strip().lower()
+    typed_incident_safe = bool(re.fullmatch(r"[a-z][a-z0-9_]{2,48}", typed_incident_class))
     throttle = (
         facts.get("send_state") == "pre_send"
         and facts.get("allocation") == "fresh"
@@ -150,10 +161,31 @@ def propose(observation: Mapping[str, Any]) -> dict[str, Any]:
         candidate_class = "recovery_without_replay"
         diagnosis = "Accepted or ambiguous Send requires exact execution recovery without replay."
         effects = ["preserve_execution_identity", "forbid_replay"]
+    elif facts.get("cross_endpoint_recovery") is True:
+        candidate_class = "cross_endpoint_recovery_sync"
+        diagnosis = "Cross-endpoint recovery requires durable identity synchronization before continuation."
+        effects = ["preserve_execution_identity", "single_writer", "forbid_replay"]
+    elif (
+        facts.get("stall_detected") is True
+        and stall_observations is not None
+        and stall_observations >= 2
+        and durable_progress_events == 0
+    ):
+        candidate_class = "durable_stall_recovery"
+        diagnosis = "Repeated durable no-progress evidence justifies typed stall recovery."
+        effects = ["classify_durable_stall", "preserve_request_identity"]
+    elif facts.get("prompt_budget_pressure") is True:
+        candidate_class = "prompt_budget_pressure"
+        diagnosis = "Measured prompt-budget pressure requires trimming optional context without dropping protocol evidence."
+        effects = ["preserve_required_protocol", "trim_optional_context"]
     elif throttle:
         candidate_class = "typed_acquisition_throttle"
         diagnosis = "Fresh allocation hit an explicit provider challenge while an existing page remained ready."
         effects = ["classify_fresh_acquisition_challenge", "enter_existing_cooldown_contract"]
+    elif typed_incident_safe and typed_incident_class != "browser_acquisition":
+        candidate_class = f"incident_{typed_incident_class}"
+        diagnosis = f"Typed incident evidence should remain classified as {typed_incident_class}."
+        effects = ["preserve_typed_incident_evidence"]
     else:
         candidate_class = "unclassified_timeout"
         diagnosis = "Evidence does not justify mapping a generic timeout to throttle."
@@ -378,7 +410,8 @@ class LabStore:
 
     def _transition(
         self, version_id: str, *, expected_generation: int, reason: str,
-        action: str, fail_at: str | None = None
+        action: str, approved_evaluation_sha256: str | None = None,
+        fail_at: str | None = None
     ) -> dict[str, Any]:
         with exclusive_file_lock(self.lock_path):
             self._reconcile_locked()
@@ -391,6 +424,11 @@ class LabStore:
             evaluation = self._read("evaluations", evaluation_id, "evaluation")
             if evaluation["verdict"] != "PASS" or evaluation["sha256"] != version["evaluation_sha256"]:
                 raise EvolutionError("version is not backed by exact PASS evaluation")
+            if action == "promote":
+                if not approved_evaluation_sha256:
+                    raise EvolutionError("explicit evolution-lab gate approval is required for promotion")
+                if approved_evaluation_sha256 != evaluation["sha256"]:
+                    raise EvolutionError("evolution-lab approval evaluation mismatch")
             decision_id = uuid.uuid4().hex
             pointer = make_document({
                 "schema_version": 1,
@@ -423,8 +461,23 @@ class LabStore:
             self.put("history", f"{decision_id}.committed", self._committed(prepared))
             return pointer
 
-    def promote(self, version_id: str, *, expected_generation: int, reason: str, fail_at: str | None = None) -> dict[str, Any]:
-        return self._transition(version_id, expected_generation=expected_generation, reason=reason, action="promote", fail_at=fail_at)
+    def promote(
+        self,
+        version_id: str,
+        *,
+        expected_generation: int,
+        reason: str,
+        approved_evaluation_sha256: str | None = None,
+        fail_at: str | None = None,
+    ) -> dict[str, Any]:
+        return self._transition(
+            version_id,
+            expected_generation=expected_generation,
+            reason=reason,
+            action="promote",
+            approved_evaluation_sha256=approved_evaluation_sha256,
+            fail_at=fail_at,
+        )
 
     def rollback(self, version_id: str, *, expected_generation: int, reason: str, fail_at: str | None = None) -> dict[str, Any]:
         return self._transition(version_id, expected_generation=expected_generation, reason=reason, action="rollback", fail_at=fail_at)

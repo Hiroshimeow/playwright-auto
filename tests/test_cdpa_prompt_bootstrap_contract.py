@@ -129,6 +129,8 @@ def test_runtime_role_prompts_keep_only_identity_skill_and_route_contract(prompt
 
     assert "Use DONE only as the authorized closing_role" in prompts["PLAN"]
     assert "Route completed work to REVIEW" in prompts["DEV"]
+    assert "Each claimed completed acceptance item needs inspected source/artifact evidence or an executed proving check/result." in prompts["DEV"]
+    assert "Never claim an uninspected item completed/passed" in prompts["DEV"]
     assert "blocking defects to DEV" in prompts["REVIEW"]
     assert "implementation failures to DEV" in prompts["TEST"]
     assert "implementation defects to DEV" in prompts["AUDIT"]
@@ -170,6 +172,8 @@ def test_effective_workflow_role_contract_and_frozen_snapshot(tmp_path: Path, mo
         assert "resume condition" in prompt
         assert "task/workspace identity, all required acceptance, and artifacts are verified" in prompt
         assert "no known in-scope failure remaining" in prompt
+        assert "written report exists" in prompt
+        assert "new CDPA team spawned and confirmed running" in prompt
         assert "new evidence, a changed approach, or a concrete corrective action" in prompt
         assert "COMPLETE/FIX" not in prompt
         assert "PRESERVE" not in prompt

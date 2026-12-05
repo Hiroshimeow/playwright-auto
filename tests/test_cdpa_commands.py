@@ -93,8 +93,9 @@ def test_workflow_control_matrix_projects_positive_and_negative_durable_admissio
     assert matrix["pause"]["eligible"] is True
     assert matrix["resume"]["eligible"] is True
     assert matrix["retry"]["eligible"] is False
-    assert matrix["restart_role"]["eligible"] is False
-    assert "Send boundary" in matrix["restart_role"]["reason"]
+    assert matrix["restart_role"]["eligible"] is True
+    assert matrix["restart_role"]["requires_confirmation"] is True
+    assert "already have been sent" in matrix["restart_role"]["reason"]
     assert matrix["new_chat"]["eligible"] is False
     assert matrix["open_tab"]["eligible"] is True
     assert matrix["reconcile_presend_acquisition"]["eligible"] is False

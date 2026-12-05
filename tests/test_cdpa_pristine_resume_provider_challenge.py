@@ -6,7 +6,12 @@ import copy
 import pytest
 
 from playwright_auto.chatgpt_errors import ProviderChallengeError
-from test_operator_resume_recovery import _prepare_operator_new_chat_pristine_sending
+from test_operator_resume_recovery import (
+    _active_hop,
+    _prepare_lost_sending_record,
+    _prepare_operator_new_chat_pristine_sending,
+    _resume_writer_attempt,
+)
 
 
 @pytest.mark.parametrize("stage", ["fresh_chat", "restart", "new_chat"])
@@ -69,18 +74,30 @@ def test_pristine_resume_keeps_provider_challenge_and_never_sends(tmp_path, stag
     assert ledger.path.read_bytes() == before_ledger
 
 
-def test_lost_sending_provider_challenge_preserves_exact_nonacceptance(tmp_path):
-    from test_operator_resume_recovery import _prepare_lost_sending_record
-
-    _store, state, worker, _path, hop, ledger, _donor, _binding, _baseline = (
-        _prepare_lost_sending_record(
-            tmp_path, task_id="provider-challenge-lost-sending",
-            error=(
-                "ComposerConflictError: composer changed or became unavailable "
-                "inside the atomic send boundary"
-            ),
-        )
+@pytest.fixture
+def lost_sending_record(tmp_path):
+    return _prepare_lost_sending_record(
+        tmp_path, task_id="provider-challenge-lost-sending",
+        error=(
+            "ComposerConflictError: composer changed or became unavailable "
+            "inside the atomic send boundary"
+        ),
     )
+
+
+def test_lost_sending_provider_challenge_preserves_exact_nonacceptance(lost_sending_record):
+    store, state, worker, path, hop, ledger, _donor, binding, _baseline = lost_sending_record
+    writer, lease, attempt_id, _ = _resume_writer_attempt(
+        worker, state, hop, binding.page_id, "intent_recorded", provisional=True,
+    )
+    binding_id = lease["binding_id"]
+    state["roles"]["PLAN"]["conversation_binding_id"] = binding_id
+    hop.update(
+        conversation_binding_id=binding_id, send_attempt_id=attempt_id,
+        writer_lease_epoch=lease["lease_epoch"],
+    )
+    state = store.save(path, state)
+    hop = _active_hop(state)
     before_ledger = ledger.path.read_bytes()
     before_role = copy.deepcopy(state["roles"]["PLAN"])
     before_hop = copy.deepcopy(hop)
@@ -91,7 +108,8 @@ def test_lost_sending_provider_challenge_preserves_exact_nonacceptance(tmp_path)
             calls.append("locate")
             return None
 
-        async def fresh_chat(self, *_args, **_kwargs):
+        async def fresh_chat(self, *_args, preserve_previous_context, **_kwargs):
+            assert preserve_previous_context is True
             calls.append("fresh_chat")
             raise ProviderChallengeError("Cloudflare challenge blocked fresh ChatGPT page readiness")
 
@@ -119,3 +137,38 @@ def test_lost_sending_provider_challenge_preserves_exact_nonacceptance(tmp_path)
     assert hop["prompt_sha256"] == before_hop["prompt_sha256"]
     assert state["roles"]["PLAN"] == before_role
     assert ledger.path.read_bytes() == before_ledger
+    assert writer.db.get_command(attempt_id)["payload"]["send_attempt"]["state"] == "reconciled_absent"
+    assert writer.get_binding(binding_id)["binding_status"] == "sealed"
+
+
+def test_lost_sending_without_gate_c_intent_holds_and_preserves_both_stores(lost_sending_record):
+    _store, state, worker, _path, hop, ledger, _donor, _binding, _baseline = lost_sending_record
+    db = worker.runtime_db
+    db.ensure_schema()
+    assert db.get_command_by_idempotency_key(f"browser-send:{hop['request_id']}") is None
+    before_ledger = ledger.path.read_bytes()
+    with db.connection() as connection:
+        before_writer_store = tuple(connection.iterdump())
+    calls = []
+
+    class Actions:
+        async def locate_owned(self, *_args, **_kwargs):
+            calls.append("locate")
+            return None
+
+        async def fresh_chat(self, *_args, **_kwargs):
+            pytest.fail("Fresh acquisition requires an exact Gate C intent")
+
+        async def send(self, *_args, **_kwargs):
+            pytest.fail("Missing Gate C intent must never cross Send")
+
+    control = state["controls"][-1]
+    asyncio.run(worker._recover_resume_sending(state, hop, control, Actions()))
+
+    assert calls == ["locate"]
+    assert control["status"] == "recovery_required"
+    assert control["result"]["reason_code"] == "SEND_ATTEMPT_INVALID"
+    assert state["status"] == "BLOCKED"
+    assert ledger.path.read_bytes() == before_ledger
+    with db.connection() as connection:
+        assert tuple(connection.iterdump()) == before_writer_store

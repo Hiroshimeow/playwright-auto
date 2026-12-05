@@ -305,6 +305,7 @@ def test_pristine_stop_needs_no_browser_and_survives_reload_and_replacement_retr
             request_id=original_hop['request_id'],
         )
     actions = StopActions(missing=True)
+    assert not worker._has_pending_stop_writer(state)
     stopped = stop(store, state, worker, actions)
     assert stopped['cleanup']['state'] == 'STOP_RELEASED'
     assert stopped['hops'][0] == original_hop
@@ -325,7 +326,7 @@ def test_pristine_stop_needs_no_browser_and_survives_reload_and_replacement_retr
     assert first['replacement']['task_id'] == second['replacement']['task_id']
 
 
-def test_restart_team_stops_first_and_replays_to_the_same_fresh_team(tmp_path):
+def test_restart_team_spawns_first_stops_parent_and_replays_to_same_fresh_team(tmp_path):
     from test_cdpa_temporary_workflow import _temporary_task
 
     store, state, worker = _temporary_task(tmp_path, task_id="restart-exact-team")
@@ -343,25 +344,18 @@ def test_restart_team_stops_first_and_replays_to_the_same_fresh_team(tmp_path):
     def enqueue(key, version=None):
         return worker.runtime_db.enqueue_command(
             command_id=key, idempotency_key=key, kind="task_control", task_id=state["task_id"],
-            payload={"action": "restart_team", "confirmed": True}, expected_task_version=version,
+            payload={"action": "restart_team", "confirmed": True, "restart_team_mode": "fresh"},
+            expected_task_version=version,
         )
 
     first = enqueue("restart-first")
-    applied = worker.dispatch_command_once()
-    requested = store.load(path)
-    assert requested["status"] == "BLOCKED"
-    assert requested["controls"] and requested["controls"][-1]["action"] == "stop", applied
-    assert not any(item.get("replaces_task_id") == state["task_id"] for item in store.discover())
-    worker.runtime_db.requeue_running_commands()
     result = worker.dispatch_command_once()
-    assert result["status"] == "running", result
-    asyncio.run(worker._apply_control(requested, StopActions(missing=True), path))
+    assert result["status"] == "applied", result
     stopped = store.load(path)
     assert stopped["status"] == "STOPPED"
-    worker._sync_control_commands(stopped)
-    result = worker.runtime_db.get_command(first["command_id"])
-    assert result["status"] == "applied", result
+    assert stopped["cleanup"]["state"] == "STOP_RELEASED"
     successor = store.load_task_id(result["result"]["task_id"])
+    assert successor["status"] == "INBOX"
     assert successor["team"] != state["team"]
     for field in ("task_text", "repository", "browser_endpoint_id", "conversation_mode", "initial_roles"):
         assert successor[field] == state[field]
@@ -673,6 +667,7 @@ def test_stop_checks_unbound_secondary_role_with_durable_evidence(
             self.stopped_roles.append(current.page_role)
             return await super().stop_if_active(acquired)
 
+    pending = worker._has_pending_stop_writer(state)
     actions = SecondaryRoleActions()
     stopped = stop(store, state, worker, actions)
     assert stopped['status'] == 'STOPPED'
@@ -687,8 +682,8 @@ def test_stop_checks_unbound_secondary_role_with_durable_evidence(
             'foreign': 'ownership changed',
         }[secondary]
         assert expected_error in stopped['cleanup']['last_error']
-    assert 'DEV' in actions.located_roles
-    assert 'REVIEW' not in actions.located_roles  # Declared but never executed.
+    assert sorted(actions.located_roles) == (['DEV'] if coverage == 'sealed' else ['DEV', 'PLAN'])
+    assert pending == bool(actions.located_roles)
     if secondary == 'foreign':
         assert state['roles']['DEV']['physical_role'] not in actions.stopped_roles
     assert stopped['hops'] == hops_before
@@ -831,3 +826,86 @@ def test_stop_released_never_idle_closes_but_subsequent_explicit_clear_works(tmp
     assert cleared['controls'][-1]['status'] == 'applied'
     assert cleared['cleanup']['closed_tabs'] == 1
     assert actions.foreign_pages == ['foreign-page']
+
+
+@pytest.mark.parametrize('case', ['closed_temporary', 'target_still_open', 'browser_restarted', 'persistent_closed'])
+def test_stop_seals_temporary_binding_only_when_live_browser_proves_target_closed(tmp_path, case):
+    _, store, state, worker = setup_task(
+        tmp_path, conversation_mode='persistent' if case == 'persistent_closed' else 'temporary',
+    )
+    endpoint_id = state['browser_endpoint_id']
+    endpoint = store.endpoints.get(endpoint_id)
+    cdp_url = endpoint['cdp_url']
+    expected_physical = 'devtools:browser-expected'
+    live_physical = 'devtools:browser-restarted' if case == 'browser_restarted' else expected_physical
+    target_id = 'temp-target-1'
+
+    class _Session:
+        async def send(self, method, params=None):
+            assert method == 'Target.getTargets'
+            return {
+                'targetInfos': (
+                    [{'targetId': target_id, 'type': 'page', 'url': 'https://chatgpt.com/?temporary-chat=true'}]
+                    if case == 'target_still_open'
+                    else [{'targetId': 'other-tab', 'type': 'page', 'url': 'https://example.com'}]
+                )
+            }
+
+        async def detach(self):
+            return None
+
+    class _Browser:
+        def is_connected(self):
+            return True
+
+        async def new_browser_cdp_session(self):
+            return _Session()
+
+    class _Context:
+        def __init__(self):
+            self.pages = []
+            self.browser = _Browser()
+
+    class _Pool:
+        def __init__(self):
+            self.contexts = {endpoint_id: _Context()}
+
+        @staticmethod
+        def _physical_identity(version, _cdp):
+            return 'devtools:' + str(version['webSocketDebuggerUrl']).rsplit('/', 1)[-1]
+
+        def snapshot(self, **_kwargs):
+            return {'endpoints': [{
+                'endpoint_id': endpoint_id, 'health': 'online', 'physical_browser_id': expected_physical,
+            }]}
+
+        async def version_probe(self, _address):
+            return {'webSocketDebuggerUrl': f'ws://127.0.0.1:9222/devtools/browser/{live_physical.removeprefix("devtools:")}'}
+
+    worker._endpoint_pool = _Pool()
+    writers = ConversationWriterLease(worker.runtime_db)
+    writers.bind(
+        binding_id='temp-binding', provider_id='chatgpt_web', endpoint_id=endpoint_id,
+        endpoint_cdp_url=cdp_url, physical_browser_id=expected_physical,
+        page_target_identity=target_id,
+        conversation_url=(
+            'https://chatgpt.com/' if case == 'persistent_closed'
+            else 'https://chatgpt.com/?temporary-chat=true'
+        ),
+        verified_new_chat=True, task_id=state['task_id'], role_key='PLAN',
+        temporary_chat=(case != 'persistent_closed'),
+        temporary_document_id=None if case == 'persistent_closed' else 'doc-1',
+    )
+    writers.acquire('temp-binding')
+    actions = StopActions(missing=True)
+    stopped = stop(store, state, worker, actions)
+    assert stopped['status'] == 'STOPPED'
+    if case == 'closed_temporary':
+        assert stopped['cleanup']['state'] == 'STOP_RELEASED'
+        assert stopped['cleanup']['phase'] == 'writer_released'
+        assert stopped['cleanup']['released_bindings'] == ['temp-binding']
+        assert writers.get_binding('temp-binding')['binding_status'] == 'sealed'
+    else:
+        assert stopped['cleanup']['state'] == 'CLEARING'
+        assert stopped['cleanup']['phase'] == 'writer_stop_pending'
+        assert writers.get_binding('temp-binding')['binding_status'] != 'sealed'

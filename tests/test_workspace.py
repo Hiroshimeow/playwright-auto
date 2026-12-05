@@ -401,7 +401,7 @@ def test_open_role_observes_expected_document_after_aborted_navigation(monkeypat
 
 
 @pytest.mark.parametrize("evidence", [True, False, "diagnostic_error", "diagnostic_timeout"])
-def test_open_role_unchanged_url_challenge_evidence(monkeypatch, evidence):
+def test_open_role_unchanged_url_challenge_evidence(monkeypatch, evidence, fast_readiness):
     class RootPage(ChallengePage):
         async def goto(self, url, **_options):
             self.url = url
@@ -427,11 +427,92 @@ def test_open_role_unchanged_url_challenge_evidence(monkeypatch, evidence):
         monkeypatch.setattr(asyncio, "wait_for", bounded_wait_for)
     expected = ProviderChallengeError if evidence is True else TimeoutError
     with pytest.raises(expected, match="Cloudflare challenge" if evidence is True else "composer absent") as failure:
-        asyncio.run(ws.open_role(context, "PLAN"))
+        asyncio.run(ws.open_role(context, "PLAN", timeout_ms=50))
     assert context.page.closed is True
     assert ws.active_roles == ()
     if evidence is not True:
         assert type(failure.value).__name__ == "FreshPageReadinessTimeout"
+
+
+@pytest.fixture
+def fast_readiness(monkeypatch):
+    monkeypatch.setattr(workspace_module, "FRESH_PAGE_READINESS_MS", 50)
+    monkeypatch.setattr(workspace_module, "FRESH_PAGE_POLL_SECONDS", 0.01)
+
+
+def _never_ready_page(url, *, evaluate=None):
+    wait_calls = []
+
+    class NeverReadyLocator(ChallengeLocator):
+        async def wait_for(self, **options):
+            wait_calls.append(options["timeout"])
+            raise TimeoutError("composer absent")
+
+    class Page(ChallengePage):
+        async def goto(self, _url, **_options):
+            self.url = url
+
+        def locator(self, _selector):
+            return NeverReadyLocator()
+
+        async def evaluate(self, script):
+            if evaluate is None:
+                return False
+            return evaluate(script)
+
+    context = ChallengeContext()
+    context.page = Page()
+    return context, wait_calls
+
+
+def test_open_role_detects_challenge_on_first_poll_without_waiting_for_composer():
+    context, wait_calls = _never_ready_page(
+        "https://chatgpt.com/", evaluate=lambda script: "_cf_chl_opt" in script
+    )
+    import time
+
+    started = time.monotonic()
+    with pytest.raises(ProviderChallengeError, match="Cloudflare challenge"):
+        asyncio.run(ChatGPTWorkspace().open_role(context, "PLAN"))
+    assert time.monotonic() - started < 5
+    assert wait_calls == [500]  # single bounded 500ms poll, never the 45000ms wait
+    assert context.page.closed is True
+
+
+@pytest.mark.parametrize("evidence", ["auth_url", "login_button"])
+def test_open_role_detects_login_promptly_and_closes_page(evidence):
+    from playwright_auto.chatgpt_errors import FreshPageLoginRequiredError
+
+    if evidence == "auth_url":
+        context, wait_calls = _never_ready_page("https://auth.openai.com/log-in")
+    else:
+        context, wait_calls = _never_ready_page(
+            "https://chatgpt.com/", evaluate=lambda script: "login-button" in script
+        )
+    with pytest.raises(FreshPageLoginRequiredError, match="requires sign-in"):
+        asyncio.run(ChatGPTWorkspace().open_role(context, "PLAN"))
+    assert not issubclass(FreshPageLoginRequiredError, TimeoutError)
+    assert wait_calls == [500]  # single bounded 500ms poll, never the 45000ms wait
+    assert context.page.closed is True
+
+
+def test_open_role_login_evaluate_failure_is_not_evidence(fast_readiness):
+    def boom(_script):
+        raise RuntimeError("renderer unavailable")
+
+    context, wait_calls = _never_ready_page("https://chatgpt.com/", evaluate=boom)
+    with pytest.raises(workspace_module.FreshPageReadinessTimeout):
+        asyncio.run(ChatGPTWorkspace().open_role(context, "PLAN", timeout_ms=50))
+    assert len(wait_calls) >= 2
+    assert context.page.closed is True
+
+
+def test_open_role_readiness_timeout_after_polling_deadline(fast_readiness):
+    context, wait_calls = _never_ready_page("https://chatgpt.com/")
+    with pytest.raises(workspace_module.FreshPageReadinessTimeout, match="composer absent"):
+        asyncio.run(ChatGPTWorkspace().open_role(context, "PLAN", timeout_ms=50))
+    assert wait_calls and max(wait_calls) <= 500
+    assert context.page.closed is True
 
 
 def test_open_role_binding_failure_is_not_reclassified_as_cloudflare(monkeypatch):

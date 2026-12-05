@@ -20,7 +20,38 @@
   ],
   "browser": {
     "cdp_url": "http://127.0.0.1:9222",
-    "workspace_timeout_seconds": 15
+    "workspace_timeout_seconds": 15,
+    "model_catalog": {
+      "5.6": {
+        "aliases": ["5.6", "gpt-5.6", "gpt5.6", "5.6 sol", "gpt-5.6 sol"],
+        "exact_title_patterns": ["^(?:gpt-5\\.6(?:\\s|$)|5\\.6$)"],
+        "loose_title_patterns": ["\\bgpt-5\\.6\\b"],
+        "parsed_matches": [["5.6", null]],
+        "fallback_key": "latest",
+        "allowed_efforts": ["xhigh", "high", "pro"]
+      },
+      "latest": {
+        "aliases": ["latest"],
+        "exact_title_patterns": ["^latest$"],
+        "parsed_matches": [[null, null], ["6", "Pro"]],
+        "allowed_efforts": ["xhigh", "high", "pro"]
+      },
+      "6.2": {
+        "aliases": ["6.2", "gpt-6.2", "gpt6.2"],
+        "exact_title_patterns": ["^gpt-6\\.2(?:\\s|$)"],
+        "parsed_matches": [["6.2", null]],
+        "allowed_efforts": ["xhigh", "high", "pro"]
+      },
+      "6": {
+        "aliases": ["6", "gpt-6", "gpt6"],
+        "exact_title_patterns": ["^gpt-6(?:\\s|$)"],
+        "parsed_matches": [["6", null]],
+        "allowed_efforts": ["xhigh", "high", "pro"]
+      }
+    },
+    "default_model": "5.6",
+    "default_thinking_effort": "xhigh",
+    "reset_after_completed_turns": 7
   },
   "dashboard": {
     "url": "http://127.0.0.1:9224",
@@ -47,6 +78,12 @@
     "seed_builtins": true,
     "activation_enabled": false,
     "idle_close_seconds": 60
+  },
+  "retrospective": {
+    "enabled": false,
+    "feedback_report_path": ".plan/cdpa-improvement-feedback.md",
+    "evolution_enabled": false,
+    "evolution_interval_minutes": 180
   },
   "cleanup": {
     "terminal_idle_seconds": 300

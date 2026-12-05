@@ -1,53 +1,96 @@
-﻿---
+---
 name: cdpa-self-repair
-description: Guide G6 CDPA Solo workers and Pi coordinator through one small code repair, verified handoff, automatic continuation, and safe blocked-task recovery.
+description: Guide G6 CDPA Solo workers through bounded code repair and verified handoff, and guide the G6 Pi coordinator through runtime recovery, browser challenge recovery, and advisory Opus review.
 ---
 
 # CDPA Self Repair on G6
 
-## Startup (mandatory once per new task)
-1. Confirm host DESKTOP-B5E4IUE, repo E:\git-project\cdpa and branch rebuild/runtime-v2-r11. Never use FJP.
-2. Read AGENTS.md, .agents/skills/hcu-work/SKILL.md, .agents/rules/project.md, docs/REBUILD_CONTRACT.md, docs/CURRENT_VERIFIED_STATE.md and specs/003-team-only-dom-runtime/tasks.md. Run hcuw fingerprint .; reconcile drift via hcu-rules if needed.
-3. Read workflows/self-repair/GOAL_CHECKLIST.md, REPAIR_HISTORY.md, MISSION.md, PROGRESS.md and current task slice in workflows/self-repair/slices.json. For any new defect, search REPAIR_HISTORY for the same symptom/root cause before editing; compare exact source, Git diff, earlier test and latest runtime receipts. Append a dated repair entry after a verified fix.
-4. Check CDPA /health, /api/tasks, pinned browser endpoint and exact conversation ownership. Never interpret queued as accepted Send.
+## Scope & Global Invariants (All Roles)
+- **Host & Repo:** Confirm host `DESKTOP-B5E4IUE`, repo `E:\git-project\cdpa`, and active campaign branch defined in `workflows/self-evolution/GOAL_AND_RULES.md` (currently `rebuild/runtime-v2-r11`).
+- **FJP Boundary:** G6 is the sole code, task, and browser execution host. Never execute code, tasks, or browsers on FJP. The only permitted FJP use is read-only M365 Opus advisory review (see Part 2).
+- **Single Coordinator:** The long-lived, single-owner Pi process (`workflows/self-evolution/run_pi.py`) owns all scheduling, spawning, and runtime recovery under `workflows/self-evolution/GOAL_AND_RULES.md`. Legacy Windows tasks (`CDPA-Pi-SelfRepair-G6`, `CDPA-G6-HealthWatchdog`) are obsolete and must remain disabled/removed.
+- **Exactly-Once Send:** Reuse the single CDPA command ledger, provider controller, state store, and scheduler. Never interpret `queued` as an accepted Send, never replay an accepted/in-flight Send, never F5 Temporary Chat, never steal focus, and never mutate non-owned tabs.
+- **Release Gate:** Full release stays `NOT_ACCEPTED` until backed by real CDP proof.
 
-## Mandatory model gate for EVERY newly spawned Solo
-- Target ChatGPT reasoning effort HIGH or EXTRA HIGH (prefer EXTRA HIGH when available). Before any new Send, inspect the actual selected model/effort in the owned browser session, choose an allowed level if needed, then independently verify the displayed choice. Do this BEFORE filling the composer.
-- Do not treat `--thinking high`, a model name in the prompt, or a default profile as proof that the ChatGPT UI is in High/Extra High. If the UI cannot prove an allowed effort, fail closed before Send and report `model_verification_blocked` with evidence. Existing accepted/in-flight Send must never be replayed just to change the model.
-- After runtime reload, reconcile task state, conversation identity, Send ledger and model evidence before any next task dispatch. Model check applies separately to every new task, not only at campaign startup.
-- **Independent model evidence:** `/api/tasks` may not expose selected effort. Read `.runtime/action-events.jsonl`, filter `action=model_gate`, `phase=verified` and the **exact task_id**; verify High or Extra High occurred BEFORE the same task's `send:click` and that task/team/session ownership is unchanged. Read the live *owned* tab's visible `Select ChatGPT model` button when independent UI evidence is required. Never infer model from other tabs or from unit-test events with null task ID. For slice 08 also examine `.runtime/self-repair/08-real-browser-model-attestation.json` and verify it against raw events rather than treating it alone as proof.
+---
 
-## Work contract
-- Implement one bounded slice only. No broad rewrite, reset, stash, clean, branch switch, unrelated changes or touching another computer.
-- Reuse one CDPA command ledger, provider controller, state store and scheduler. Never duplicate Send, F5 Temporary Chat, steal focus or mutate non-owned tabs.
-- Write a JSON receipt at workflows/self-repair/receipts/<slice-id>.json, containing slice_id, task_id, status PASS or BLOCKED, git_before, git_after, changed_files, tests, evidence and next_action.
-- Tests must actually run. An unverified change is BLOCKED, not PASS. Do not falsely mark full release accepted.
-- **Multi-Send test runtime:** `_run_automated_send` deliberately spaces Send operations by 10 seconds. Four Send calls in one test legitimately take 30+ seconds. Use a retained process and read its terminal exit code, not a short (28-second) shell execution; a tool timeout is UNKNOWN, **not** proof of deadlock. Never remove Send spacing or weaken exactly-once safety to make a test fast.
-- A local Pi supervisor owns all scheduling and spawning. Do not spawn another task yourself.
-- On blocking ambiguity (lost-ack Send, identity mismatch, auth or challenge) do not blindly retry. Record exact evidence and leave safe recovery to Pi.
+# Part 1: Solo Worker Contract
 
-## Recovery precedence — explicit G6 operator directive (2026-10-27)
-- **Top priority: reload G6 CDPA runtime** when it is stale, has source drift, or a task hangs. Stop the affected Solo via the exact CDPA API if it responds, then reload the CDPA API/dashboard/worker immediately without waiting for ChatGPT tabs. Browser profiles on 9202/9212 are independent; do not restart them as part of a CDPA runtime reload.
-- After restart, read `.runtime/self-repair/state.json`, `PROGRESS.md`, every relevant task receipt and the command ledger. Keep accepted Send provenance; never resend the previous turn just because a worker restarted.
-- Re-run health/worker/endpoint checks. Resume an eligible same task only when safe; otherwise treat the stopped task as a historical code-only result if receipt-backed, create **one fresh Solo for the next slice** and make it read this skill before working. Release stays NOT_ACCEPTED until real CDP proof.
-- If a Solo edits runtime source and creates SOURCE_DRIFT, reload again on G6 before dispatching another Solo. Do not wait two hours for a hanging UI; promptly recover the controller, with minimal changes and without overengineering.
-- **Self-evolution campaign override (2026-11-07):** The Windows tasks `CDPA-Pi-SelfRepair-G6` and `CDPA-G6-HealthWatchdog` are obsolete and must remain disabled/removed. The long-lived, single-owner Pi process in `workflows/self-evolution/run_pi.py` coordinates dispatch and CDPA runtime recovery through existing interfaces; it must not create another scheduler or replay an accepted Send. Source-drift reload operates on CDPA runtime only, not Chrome. See `workflows/self-evolution/GOAL_AND_RULES.md` for the binding campaign contract and single-instance launch procedure.
+> **Role boundary:** A Solo worker executes **one bounded slice only**. Do NOT spawn tasks, reload CDPA runtime, restart browsers, or modify Pi scheduling—escalate blockers to Pi with exact evidence.
 
-## Independent M365 Opus review for medium/large defects (advisory, not a new gate)
+## 1. Startup (once per new task)
+1. Confirm host, repo, and active branch; run `hcuw fingerprint .` and reconcile drift via `hcu-rules` if needed.
+2. **Mandatory reads:**
+   - `workflows/self-evolution/GOAL_AND_RULES.md` (binding campaign contract)
+   - `docs/CURRENT_VERIFIED_STATE.md`
+   - Current task slice in `workflows/self-repair/slices.json`
+   - Latest entries in `workflows/self-repair/PROGRESS.md`
+3. **On-demand reads (read/search only what applies to the current slice):**
+   - `AGENTS.md`, `.agents/skills/hcu-work/SKILL.md`, `.agents/rules/project.md` (when touching conventions/tooling)
+   - `docs/REBUILD_CONTRACT.md`, `specs/003-team-only-dom-runtime/tasks.md`, `workflows/self-repair/GOAL_CHECKLIST.md`, `workflows/self-repair/MISSION.md` (when touching contract or milestone boundaries)
+   - Search `workflows/self-repair/REPAIR_HISTORY.md` for matching symptom/root cause before editing any new defect; compare exact source, Git diff, earlier tests, and latest runtime receipts.
+4. Check CDPA `/health`, `/api/tasks`, pinned browser endpoint, and exact conversation ownership.
 
-- Fix small independently reproduced defects directly on G6 with failing-first tests; do not delay for a routine review. For medium/large structural or repeated incidents, use M365 Opus on FJP **for review only**; G6 remains the sole code/task writer.
-- **Before Round 1:** give Opus a concrete evidence packet, not a short status summary. Include task ID/team/phase, G6 commit/branch/dirty diff, exact relevant source code and call chain, failing test(s) with actual failure/exit code, observed vs expected DOM and ledger events, previous fixes in REPAIR_HISTORY, release constraints, competing hypotheses, and redacted paths/links to further evidence. Never send secrets, passwords, cookies or tokens.
-- Require Opus to separate `OBSERVED` from `HYPOTHESIS`, identify one smallest existing code owner, the falsifiable test, regression risk and remaining unknowns. **If evidence is insufficient, Opus must explicitly return `NEED_EVIDENCE` with specific questions / filenames / lines / log intervals; it must not guess or force a recommendation.**
-- **Debate:** verify Opus's claims against the G6 repo and run targeted tests. Send its unanswered questions and concrete counterexamples back in Round 2 (or later), preserving the same issue and full previous decision trail. Continue only while material evidence or design disagreement remains. End after one round only if evidence is complete and both sides already converge; otherwise require explicit agreement or an honest unresolved conclusion. No automatic adoption of a lone Opus response, additional auth/Allow gates or duplicate control layers.
-- Store dated round summaries, `NEED_EVIDENCE` requests, agreed owner/fix/tests, rejected alternatives and G6 verification in REPAIR_HISTORY (and FJP M365 prompt/response files). Apply/verify the agreed minimal fix on G6 through existing controller only, then reload if worker source changed and check real task/accepted-Send ledgers.
+## 2. Mandatory Model Gate (every newly spawned Solo)
+- Target ChatGPT reasoning effort **HIGH** or **EXTRA HIGH** (prefer **EXTRA HIGH** when available). Applies independently to every new task and after any runtime reload.
+- Before filling the composer or triggering any new Send: inspect the live selected model/effort in the owned browser session, switch to an allowed level if needed, and independently verify the displayed choice.
+- Do not treat `--thinking high`, a model name in the prompt, or a default profile as proof. If the UI cannot prove an allowed effort, fail closed before Send and report `model_verification_blocked` with evidence. Never replay an existing accepted/in-flight Send just to change the model.
+- **Independent evidence check:** Because `/api/tasks` may not expose selected effort, read `.runtime/action-events.jsonl`, filter `action=model_gate`, `phase=verified`, and the **exact `task_id`**. Confirm HIGH or EXTRA HIGH was verified *before* that task's `send:click` with unchanged task/team/session ownership. When independent UI proof is required, read the live owned tab's visible `Select ChatGPT model` button. Never infer model from other tabs or unit-test events with `null` task ID. Cross-check any slice-specific attestation file required by `slices.json` (e.g., `.runtime/self-repair/08-real-browser-model-attestation.json` for slice 08) against raw events rather than treating it as standalone proof.
 
-## Final response
-Conclude with exact receipt location, changed files, test evidence and route DONE only when accepted. Keep the conversation short; the next task always rereads this skill.
+## 3. Execution, Testing & Receipt
+- **Bounded scope:** Implement one slice only. No broad rewrites, `git reset`, `stash`, `clean`, branch switches, or unrelated edits.
+- **Real test execution:** Tests must actually run. An unverified change is `BLOCKED`, never `PASS`.
+- **Multi-Send test runtime:** `_run_automated_send` intentionally spaces Send operations by 10 seconds (e.g., 4 Sends legitimately take 30+ seconds). Run long tests in a retained process and read the terminal exit code rather than using short shell timeouts. A tool timeout is `UNKNOWN`, not proof of deadlock. Never remove Send spacing or weaken exactly-once safety to speed up tests.
+- **Blocking ambiguity:** On lost-ack Send, identity mismatch, auth failure, or `provider_challenge`, do not blindly retry. Record exact evidence and exit `BLOCKED` for Pi recovery.
+- **JSON Receipt:** Write `workflows/self-repair/receipts/<slice-id>.json` with:
+  `slice_id`, `task_id`, `status` (`PASS` | `BLOCKED`), `git_before`, `git_after`, `changed_files`, `tests`, `evidence`, `next_action`.
+- After a verified fix, append a dated entry to `workflows/self-repair/REPAIR_HISTORY.md`.
 
-## G6 provider_challenge recovery (2026-10-27)
-- Only G6 may recover browsers. 9202 is HCU profile (E:\mauto_playwright\profiles\hcu_chatgpt). 9212 is a distinct Susan profile. Never move an accepted Send between accounts.
-- If Solo is BLOCKED by provider_challenge, inspect the accepted-Send ledger first; never blindly resend, reload Temporary Chat, or bypass provider protection.
-- Before restarting 9202, save its normal tab URLs and any unsent composer drafts under .runtime/self-repair. Check active ownership and Temporary Chat; if ambiguous, stop for reconciliation. Pause Pi Windows scheduler.
-- Close only the owned 9202 Thorium browser gracefully with CDP Browser.close. Relaunch via C:\Users\admin\Desktop\9202_PLUSHCU.bat. Confirm a new ChatGPT tab has a visible composer; an initial HTTP 400 can be transient.
-- Restore saved normal URLs as background tabs, without F5 or Send. Preserve draft backup. Validate 9212 separately, using its own profile and endpoint.
-- Re-enable scheduler and record restart attempts. The previous Solo remains BLOCKED; use a uniquely identified new recovery Solo only after proving no competing writer. Apply bounded retries, not an infinite restart loop.
+## 4. Final Response (Solo)
+Keep it concise (the next task always rereads this skill). Report:
+1. Exact receipt path
+2. Changed files
+3. Test evidence (commands + exit codes)
+4. Route `DONE` only when verified and accepted; otherwise route `BLOCKED` with blocker evidence.
+
+---
+
+# Part 2: Pi Coordinator & G6 Operator Runbooks
+
+> **Role boundary:** Executed **only** by `workflows/self-evolution/run_pi.py` or a G6 operator—never by a Solo worker.
+
+## 1. Runtime Reload & Recovery Precedence
+- **Top priority:** Reload G6 CDPA runtime immediately when stale, on `SOURCE_DRIFT`, or when a task hangs (do not wait hours on a hung UI).
+- Stop the affected Solo via the exact CDPA API if responsive, then reload the CDPA API/dashboard/worker without waiting for ChatGPT tabs.
+- **Browser isolation:** Browser profiles on `9202` and `9212` are independent—do **not** restart them during a CDPA runtime reload.
+- **Post-reload reconciliation:**
+  1. Read `.runtime/self-repair/state.json`, `PROGRESS.md`, relevant receipts, and the command ledger. Preserve accepted Send provenance; never resend a prior turn because a worker restarted.
+  2. Re-run health, worker, and endpoint checks.
+  3. Resume the same task **only** if safe (no lost-ack/ambiguous Send, intact conversation ownership, clean runtime state). Otherwise mark the stopped task as a historical code-only result (if receipt-backed) and spawn **one fresh Solo** for the next slice, instructing it to read this skill.
+  4. If a Solo edits runtime source and introduces `SOURCE_DRIFT`, reload CDPA runtime again on G6 before dispatching the next Solo.
+
+## 2. G6 `provider_challenge` Browser Recovery
+- **Account separation:** Only G6 may recover browsers. `9202` is the HCU profile (`E:\mauto_playwright\profiles\hcu_chatgpt`); `9212` is the distinct Susan profile. Never move an accepted Send between accounts.
+- **Pre-restart safety:**
+  1. Inspect the accepted-Send ledger first. Never blindly resend, reload Temporary Chat, or attempt to bypass provider protection.
+  2. Save normal tab URLs and any unsent composer drafts under `.runtime/self-repair/`.
+  3. Verify active ownership and Temporary Chat state; if ambiguous, stop for manual reconciliation.
+  4. Pause new dispatch in `run_pi.py` (do **not** touch obsolete Windows Scheduled Tasks).
+- **Restart sequence (`9202`):**
+  1. Close only the owned `9202` Thorium instance gracefully via CDP `Browser.close` and confirm the process has exited before relaunching.
+  2. Relaunch via the configured profile script (`C:\Users\admin\Desktop\9202_PLUSHCU.bat`).
+  3. Confirm a new ChatGPT tab shows a visible composer (an initial HTTP 400 can be transient).
+  4. Restore saved normal URLs as background tabs without F5 or Send; keep the draft backup intact.
+  5. Validate `9212` separately against its own profile and endpoint.
+- **Post-recovery dispatch:**
+  - Resume dispatch in `run_pi.py` and log the restart attempt.
+  - Leave the failed Solo as `BLOCKED`. Spawn a uniquely identified recovery Solo only after proving no competing writer exists.
+  - Enforce bounded retries (**max 2 restart attempts** per incident unless overridden in `GOAL_AND_RULES.md`)—never loop infinitely.
+
+## 3. Independent M365 Opus Review (Advisory Only)
+- **When to use:** Fix small, independently reproduced defects directly on G6 with failing-first tests—do not block on review. Escalate to M365 Opus on FJP (read-only review) for structural changes (command ledger, scheduler, provider controller), multi-module defects, or issues that fail **>= 2** fix attempts.
+- **Round 1 Evidence Packet (no secrets, passwords, cookies, or tokens):**
+  Include task ID/team/phase, G6 commit/branch/dirty diff, exact source code and call chain, failing test(s) with actual output/exit code, observed vs. expected DOM and ledger events, relevant `REPAIR_HISTORY.md` entries, release constraints, competing hypotheses, and redacted paths/links.
+- **Required Opus Output:** Separate `OBSERVED` from `HYPOTHESIS`; name one smallest existing code owner, one falsifiable test, regression risks, and remaining unknowns. If evidence is insufficient, Opus must return `NEED_EVIDENCE` with exact questions/files/lines/log intervals instead of guessing.
+- **Verification & Debate:** Verify every Opus claim against the G6 repo and targeted tests. Send unanswered questions and concrete counterexamples in Round 2+ while preserving the full decision trail. Stop after Round 1 only if evidence is complete and both sides converge; otherwise continue until explicit agreement or an honest unresolved conclusion. Never auto-adopt a lone Opus reply, add extra auth/Allow gates, or introduce duplicate control layers.
+- **Record & Apply:** Log dated round summaries, `NEED_EVIDENCE` items, agreed owner/fix/tests, rejected alternatives, and G6 verification in `REPAIR_HISTORY.md` (and FJP M365 prompt/response files). Apply and verify the minimal fix on G6 through the existing controller, reload runtime if worker source changed, and verify real task/accepted-Send ledgers.

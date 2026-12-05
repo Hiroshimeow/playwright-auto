@@ -1497,7 +1497,7 @@ def test_safe_restore_rejects_send_boundary_race_at_persistence(
 
     original_update_for_control = store.update_for_control
 
-    def cross_send_boundary(path, action, mutator):
+    def cross_send_boundary(path, action, mutator, **kwargs):
         if action == "safe_restore":
             def mark_message_identity(current: dict) -> dict:
                 active_hop_id = current["active_hop_id"]
@@ -1508,7 +1508,7 @@ def test_safe_restore_rejects_send_boundary_race_at_persistence(
                 return current
 
             store.update(path, mark_message_identity)
-        return original_update_for_control(path, action, mutator)
+        return original_update_for_control(path, action, mutator, **kwargs)
 
     monkeypatch.setattr(store, "update_for_control", cross_send_boundary)
     assert asyncio.run(

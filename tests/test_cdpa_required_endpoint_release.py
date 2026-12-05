@@ -154,7 +154,7 @@ def test_release_required_browser_endpoint_rechecks_locked_current_send_boundary
     original_update_for_control = store.update_for_control
     raced = False
 
-    def race_before_locked_persist(path, action, mutator):
+    def race_before_locked_persist(path, action, mutator, **kwargs):
         nonlocal raced
         if not raced and action == ACTION:
             raced = True
@@ -166,7 +166,7 @@ def test_release_required_browser_endpoint_rechecks_locked_current_send_boundary
                 return current
 
             store.update(path, cross_send_boundary)
-        return original_update_for_control(path, action, mutator)
+        return original_update_for_control(path, action, mutator, **kwargs)
 
     monkeypatch.setattr(store, "update_for_control", race_before_locked_persist)
 

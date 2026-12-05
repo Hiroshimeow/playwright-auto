@@ -142,6 +142,7 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         recovery_reload: bool = True,
         preserve_manual_input: bool = False,
         require_existing_conversation_baseline: bool = False,
+        prepare_send_intent: Callable[[Any], None] | None = None,
         after_send_click: Callable[[], None] | None = None,
         response_timeout_ms: int | None = None,
         stable_ms: int = 1_000,
@@ -174,6 +175,7 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         self.require_existing_conversation_baseline = bool(
             require_existing_conversation_baseline
         )
+        self.prepare_send_intent = prepare_send_intent
         self.after_send_click = after_send_click
         self.response_timeout_ms = response_timeout_ms
         self.stable_ms = stable_ms
@@ -643,9 +645,15 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         validated_upload_receipt = (
             _validate_upload_receipt(record, identities) if identities else None
         )
+        if getattr(context.client, "model_effort_gate_required", False):
+            verify_model = getattr(context.client, "verify_model_effort", None)
+            if callable(verify_model):
+                await verify_model()
         baseline = capture_message_baseline(
             before_send.messages, before_send.logical_turn_ids
         )
+        if self.prepare_send_intent is not None:
+            self.prepare_send_intent(before_send)
         record = ledger.update(
             record.request_id,
             status=RequestStatus.SENDING,

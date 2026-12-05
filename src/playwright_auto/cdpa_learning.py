@@ -9,7 +9,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Sequence, TextIO
+from typing import Any, Mapping, Sequence, TextIO
 
 from .cdpa_independent import MAX_TRIGGER_LEARNING_BYTES, trigger_learning_path
 from .cdpa_safety import sanitize_text
@@ -69,6 +69,188 @@ class LearningEditEvidence:
     path: str
     sha256: str
     size: int
+
+
+@dataclass(frozen=True)
+class LearningSignal:
+    kind: str
+    role: str | None
+    incident_class: str | None
+    lesson: str
+    facts: Mapping[str, Any]
+
+
+_SIGNAL_KINDS = frozenset({
+    "incident", "role_lesson", "stall", "prompt_budget", "cross_endpoint_sync"
+})
+_ROLE_KEY = re.compile(r"^[A-Z][A-Z0-9_-]{1,15}$")
+_INCIDENT_CLASS = re.compile(r"^[a-z][a-z0-9_]{2,48}$")
+
+
+def normalize_learning_signal(
+    kind: str,
+    *,
+    role: str | None = None,
+    incident_class: str | None = None,
+    facts: Mapping[str, Any] | None = None,
+) -> LearningSignal:
+    signal_kind = str(kind or "").strip().lower()
+    if signal_kind not in _SIGNAL_KINDS:
+        raise LearningEditError(f"unsupported learning signal {signal_kind!r}")
+    role_key = str(role or "").strip().upper() or None
+    if role_key is not None and not _ROLE_KEY.fullmatch(role_key):
+        raise LearningEditError("learning signal role must be a stable role key")
+    incident = str(incident_class or "").strip().lower() or None
+    if incident is not None and not _INCIDENT_CLASS.fullmatch(incident):
+        raise LearningEditError("learning signal incident class must be stable")
+    data = dict(facts or {})
+
+    safe_facts: dict[str, Any] = {}
+    if signal_kind == "incident":
+        if incident is None:
+            raise LearningEditError("incident learning signal requires incident_class")
+        lesson = f"- Incident class {incident}: preserve typed evidence and fail closed before retrying."
+    elif signal_kind == "role_lesson":
+        if role_key is None:
+            raise LearningEditError("role-specific learning signal requires role")
+        detail = " ".join(str(data.get("lesson") or "").split())
+        if not detail:
+            raise LearningEditError("role-specific learning signal requires a reusable lesson")
+        lesson = f"- {role_key}: {detail}"
+    elif signal_kind == "stall":
+        if role_key is None:
+            raise LearningEditError("stall learning signal requires role")
+        try:
+            observations = int(data["same_state_observations"])
+            progress_events = int(
+                data.get("durable_progress_events", data.get("progress_events"))
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LearningEditError("stall learning requires durable progress evidence") from exc
+        if observations < 2 or progress_events != 0:
+            raise LearningEditError("stall learning requires repeated durable no-progress evidence")
+        safe_facts = {
+            "same_state_observations": observations,
+            "durable_progress_events": progress_events,
+        }
+        lesson = (
+            f"- {role_key}: after repeated durable no-progress observations, classify a stall "
+            "before retrying or routing."
+        )
+    elif signal_kind == "prompt_budget":
+        if role_key is None:
+            raise LearningEditError("prompt-budget learning signal requires role")
+        try:
+            current_chars = int(data.get("prompt_chars", data.get("current_chars")))
+            budget_chars = int(data.get("prompt_budget_chars", data.get("budget_chars")))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LearningEditError("prompt-budget learning requires measured character counts") from exc
+        if budget_chars <= 0 or current_chars < 0:
+            raise LearningEditError("prompt-budget learning requires valid measured character counts")
+        safe_facts = {"current_chars": current_chars, "budget_chars": budget_chars}
+        lesson = (
+            f"- {role_key}: under prompt-budget pressure, preserve required protocol and "
+            "evidence before trimming optional context."
+        )
+    else:
+        recovered = data.get("recovered", data.get("cross_endpoint_recovery"))
+        if recovered is not True:
+            raise LearningEditError("cross-endpoint learning requires verified recovery evidence")
+        safe_facts = {"recovered": True}
+        prefix = f"{role_key}: " if role_key else ""
+        lesson = (
+            f"- {prefix}after cross-endpoint recovery, synchronize durable request and conversation "
+            "identity before resuming; keep one writer and never replay Send."
+        )
+
+    _validate_sanitized_lesson(lesson)
+    return LearningSignal(signal_kind, role_key, incident, lesson, safe_facts)
+
+
+def learning_signals_from_runtime_facts(
+    facts: Mapping[str, Any],
+    *,
+    role: str | None = None,
+    incident_class: str | None = None,
+) -> tuple[LearningSignal, ...]:
+    data = dict(facts or {})
+    signals: list[LearningSignal] = []
+    if incident_class:
+        signals.append(
+            normalize_learning_signal(
+                "incident", role=role, incident_class=incident_class, facts={}
+            )
+        )
+    if str(data.get("role_lesson") or "").strip():
+        signals.append(
+            normalize_learning_signal(
+                "role_lesson",
+                role=role,
+                facts={"lesson": data["role_lesson"]},
+            )
+        )
+    if data.get("stall_detected") is True:
+        signals.append(
+            normalize_learning_signal(
+                "stall",
+                role=role,
+                facts={
+                    "same_state_observations": data.get("same_state_observations"),
+                    "durable_progress_events": data.get("durable_progress_events"),
+                },
+            )
+        )
+    if data.get("prompt_budget_pressure") is True:
+        signals.append(
+            normalize_learning_signal(
+                "prompt_budget",
+                role=role,
+                facts={
+                    "prompt_chars": data.get("prompt_chars"),
+                    "prompt_budget_chars": data.get("prompt_budget_chars"),
+                },
+            )
+        )
+    if data.get("cross_endpoint_recovery") is True:
+        signals.append(
+            normalize_learning_signal(
+                "cross_endpoint_sync",
+                role=role,
+                facts={"cross_endpoint_recovery": True},
+            )
+        )
+    return tuple(signals)
+
+
+def update_learning_signal(
+    repository: str | Path,
+    signal: LearningSignal,
+    *,
+    anchor: str = "## Dashboard and operations",
+) -> LearningEditEvidence | None:
+    if not isinstance(signal, LearningSignal):
+        raise LearningEditError("learning signal must be normalized before mutation")
+    _validate_sanitized_lesson(signal.lesson)
+    root, target, _lock = _repository_paths(repository)
+    current = target.read_text(encoding="utf-8")
+    normalized_lesson = " ".join(signal.lesson.removeprefix("- ").split()).casefold()
+    if normalized_lesson in _normalized_bullets(current):
+        return None
+    new_text = f"{anchor}\n\n{signal.lesson}"
+    try:
+        return update_learning(
+            root,
+            disposition="ADDED",
+            old_text=anchor,
+            new_text=new_text,
+        )
+    except LearningEditError as exc:
+        if "duplicate" not in str(exc) and "exact target" not in str(exc):
+            raise
+        latest = target.read_text(encoding="utf-8")
+        if normalized_lesson in _normalized_bullets(latest):
+            return None
+        raise
 
 
 def _repository_paths(repository: str | Path) -> tuple[Path, Path, Path]:

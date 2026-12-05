@@ -93,12 +93,17 @@ class PromptBuilder:
         return guide
 
     @staticmethod
-    def _report_section(workspace: str, path: str, result_key: str | None) -> str:
+    def _report_destination(workspace: str, report_path: str) -> str:
         path_type = PureWindowsPath if PureWindowsPath(workspace).drive else PurePosixPath
+        return str(path_type(workspace) / report_path)
+
+    @staticmethod
+    def _report_section(workspace: str, path: str, result_key: str | None) -> str:
+        destination = PromptBuilder._report_destination(workspace, path)
         section = (
             "REPORT\n"
             f"Before replying, write a non-empty report to exactly: {path}\n"
-            f"Absolute destination: {path_type(workspace) / path}"
+            f"Absolute destination: {destination}"
         )
         if result_key:
             section += "\n" + PromptBuilder._report_footer_instruction(result_key)
@@ -114,8 +119,7 @@ class PromptBuilder:
 
     @staticmethod
     def filesystem_scope(workspace: str, report_path: str) -> str:
-        path_type = PureWindowsPath if PureWindowsPath(workspace).drive else PurePosixPath
-        destination = path_type(workspace) / report_path
+        destination = PromptBuilder._report_destination(workspace, report_path)
         return (
             f"FILESYSTEM_SCOPE: Resolve relative paths under {workspace}, not its parent or Git's top-level directory.\n"
             f"Absolute report destination: {destination}\n"
@@ -145,6 +149,7 @@ class PromptBuilder:
             + " If the same issue returns, state what changed or what action or decision could move it forward."
             + " route_seq counts past role transitions; max_routes is historical metadata, not an enforced cap."
             + " Do not hand off or stop solely because these counts meet."
+            + " Confirm the exact report exists on disk before closure; if work or checklist items remain, spawn a new CDPA team and confirm it is running before choosing DONE."
         )
         if normalized == "PLAN":
             directive += " When assigning work, give the next role an implementable scope and explicit acceptance checks."
@@ -440,6 +445,7 @@ class PromptBuilder:
         allowed_routes: Sequence[str] | None = None,
         report_verified: bool = False,
         report_result_key: str | None = None,
+        workspace: str | None = None,
     ) -> str:
         if not str(validation_error).strip():
             raise ValueError("repair requires a validation error")
@@ -456,30 +462,32 @@ class PromptBuilder:
             allowed_routes,
             expected_report_path=exact_report,
         )
+        workspace_text = str(workspace or "").strip()
+        destination_line = (
+            f"Destination: {self._report_destination(workspace_text, exact_report)} (workspace: {workspace_text})\n"
+            if workspace_text and not report_verified else ""
+        )
         return (
             f"You are {str(physical_role).strip()} repairing the route response for "
             f"{str(team).strip()} | {str(task_id).strip()}.\n"
             f"Turn: {int(turn)}\n"
             f"Validation error: {error}\n"
-            f"Expected report path: {exact_report}\n\n"
+            f"Expected report path: {exact_report}\n"
+            + destination_line
+            + "\n"
             + (
                 "The worker verified the report at the exact path. Return the corrected route only.\n\n"
                 if report_verified else
                 "Continue from the existing workspace/report state. Do not redo completed "
-                "substantive work or irreversible actions. Ensure the report exists and is "
-                "non-empty at the exact expected path, then return the corrected route only.\n\n"
+                "work or irreversible actions. Ensure a non-empty report exists at the exact path, "
+                "then return the corrected route only.\n\n"
             )
             + (
-                "Preserve valid findings and correct the report's final route line. "
-                + self._report_footer_instruction(report_result_key) + "\n\n"
+                self._report_footer_instruction(report_result_key) + "\n\n"
                 if report_result_key else ""
             )
             + guide
-            + "\nRules:\n"
-            "- Output exactly one JSON object and nothing else.\n"
-            "- The object must contain exactly the two string keys route and handoff.\n"
-            f"- handoff must equal exactly: {exact_report}\n"
-            "- No markdown fence, prose, explanation, report body, test metadata, or extra keys."
+            + f"\nOutput exactly one JSON object and nothing else. No markdown fence, prose, or extra keys; handoff must equal {exact_report}."
         )
 
     def report_repair(
@@ -493,6 +501,7 @@ class PromptBuilder:
         handoff: str,
         validation_error: str,
         report_result_key: str | None = None,
+        workspace: str | None = None,
     ) -> str:
         locked_route = str(route).strip().upper()
         locked_handoff = str(handoff).strip()
@@ -500,29 +509,24 @@ class PromptBuilder:
         if not locked_route or not locked_handoff or not error:
             raise ValueError("report repair requires locked route, handoff, and validation error")
         # A report repair fixes the artifact; it cannot revise the accepted route.
-        route_context = (
-            f"The prior route was {locked_route}; the route is locked for this report-only repair.\n"
-        )
-        route_instruction = f"Preserve route {locked_route} after repairing the artifact.\n"
-        response_instruction = (
-            "After the file exists and is non-empty, respond with exactly one JSON object. "
-            f"Keep the handoff path exact and return route {locked_route}.\n"
-        )
         route_json = json.dumps({"route": locked_route, "handoff": locked_handoff}, separators=(",", ":"))
+        workspace_text = str(workspace or "").strip()
+        destination_line = (
+            f"Destination: {self._report_destination(workspace_text, locked_handoff)} "
+            f"(resolve relative paths under {workspace_text})\n"
+            if workspace_text else ""
+        )
         final_line = (
-            f"Once the report is complete, put this exact final line in the file:\n"
-            f"{REPORT_RESULT_LABEL} {report_result_key}: {route_json}\n"
+            f"Final line in the file:\n{REPORT_RESULT_LABEL} {report_result_key}: {route_json}\n"
             if report_result_key else ""
         )
         return (
-            "CDPA_REPORT_REPAIR\n"
-            + route_context
-            + "Repair only the report contract from work/evidence already completed; do not invent evidence or redo substantive workflow.\n"
-            + f"Write the complete role report to exactly: {locked_handoff}\n"
-            + f"Artifact validation error: {error}\n"
-            + route_instruction
-            + "A transient tool/device/browser disconnect is not a PAUSE condition; retry boundedly or route onward when the prerequisite is available.\n"
+            f"CDPA_REPORT_REPAIR — Reason: {error}\n"
+            f"The prior route was {locked_route}; the route is locked for this report-only repair.\n"
+            f"Artifact validation error: {error}\n"
+            f"Write the complete role report to exactly: {locked_handoff}\n"
+            + destination_line
+            + "Repair only the report artifact from already-completed work/evidence; do not invent evidence or redo substantive workflow.\n"
             + final_line
-            + response_instruction
-            + f"Example shape: {route_json}"
+            + f"After the file exists and is non-empty, reply with only: {route_json}"
         ).strip()

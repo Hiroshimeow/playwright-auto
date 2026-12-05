@@ -12,6 +12,8 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from .chatgpt_backend import (
     _STREAM_STATUS_CACHE_LIMIT,
     _backend_context_state,
@@ -61,6 +63,11 @@ from .chatgpt_response_projection import (
     RESPONSE_PROJECTION_JS,
     RETRY_RESOLVER_JS,
 )
+from .chatgpt_model_gate import (
+    DEFAULT_MODEL_PREFERENCE,
+    DEFAULT_THINKING_EFFORT,
+    ensure_model_and_effort_locked as _ensure_model_and_effort_locked,
+)
 from .chatgpt_models import (
     ChatGPTSnapshot,
     ChatGPTState,
@@ -97,6 +104,7 @@ from .chatgpt_models import (
     unique_new_user_message,
     validate_page_role,
 )
+from .dom_heal import resolve_chatgpt_selector
 from .observability import record_page_action
 from .role_indicator import WINDOW_NAME_PREFIX, ensure_role_indicator
 from .role_runtime.signals import (
@@ -703,9 +711,10 @@ async def set_composer_text(page: Any, text: str, timeout_ms: int = 5_000) -> No
 
 async def open_new_chat(page: Any, timeout_ms: int = 8_000) -> str:
     """Open a new chat using the live DOM, with direct navigation as fallback."""
+    temporary = "temporary-chat=true" in str(getattr(page, "url", "") or "")
     await action_delay(page, "new_chat", NAVIGATION_DELAY_MULTIPLIER)
     await record_page_action(page, "new_chat", "click")
-    clicked = await page.evaluate(
+    clicked = False if temporary else await page.evaluate(
         """selector => {
           const candidates = [...document.querySelectorAll(selector)];
           const target = candidates.find((element) => {
@@ -719,6 +728,21 @@ async def open_new_chat(page: Any, timeout_ms: int = 8_000) -> str:
         }""",
         SELECTORS["new_chat"],
     )
+    if not temporary and not clicked:
+        try:
+            healed = await resolve_chatgpt_selector(page, "new_chat", SELECTORS["new_chat"])
+            if healed != SELECTORS["new_chat"]:
+                clicked = await page.evaluate(
+                    """selector => {
+                      const target = document.querySelector(selector);
+                      if (!target) return false;
+                      target.click();
+                      return true;
+                    }""",
+                    healed,
+                )
+        except (LookupError, ValueError, TypeError):
+            clicked = False
     if clicked:
         try:
             await page.wait_for_function(
@@ -734,7 +758,8 @@ async def open_new_chat(page: Any, timeout_ms: int = 8_000) -> str:
         except Exception:
             pass
 
-    await page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
+    target_url = "https://chatgpt.com/?temporary-chat=true" if temporary else "https://chatgpt.com/"
+    await page.goto(target_url, wait_until="domcontentloaded")
     await page.wait_for_function(
         """() => Boolean((__CDPA_COMPOSER_RESOLVER__)().element)"""
         .replace('__CDPA_COMPOSER_RESOLVER__', _COMPOSER_RESOLVER_JS),
@@ -1402,8 +1427,14 @@ async def delete_current_chat(page: Any, timeout_ms: int = 15_000) -> str:
 
 async def stop_response(page: Any, timeout_ms: int = 5_000) -> str:
     await record_page_action(page, "stop", "click")
-    stop = page.locator(SELECTORS["stop"])
-    await stop.wait_for(state="visible", timeout=timeout_ms)
+    selector = SELECTORS["stop"]
+    stop = page.locator(selector)
+    try:
+        await stop.wait_for(state="visible", timeout=timeout_ms)
+    except (TimeoutError, PlaywrightTimeoutError):
+        selector = await resolve_chatgpt_selector(page, "stop", selector)
+        stop = page.locator(selector)
+        await stop.wait_for(state="visible", timeout=timeout_ms)
     clicked = await page.evaluate(
         """selector => {
           const button = document.querySelector(selector);
@@ -1411,8 +1442,22 @@ async def stop_response(page: Any, timeout_ms: int = 5_000) -> str:
           button.click();
           return true;
         }""",
-        SELECTORS["stop"],
+        selector,
     )
+    if not clicked and selector == SELECTORS["stop"]:
+        try:
+            selector = await resolve_chatgpt_selector(page, "stop", selector)
+            clicked = await page.evaluate(
+                """selector => {
+                  const button = document.querySelector(selector);
+                  if (!button) return false;
+                  button.click();
+                  return true;
+                }""",
+                selector,
+            )
+        except (LookupError, ValueError, TypeError):
+            clicked = False
     if not clicked:
         raise RuntimeError("visible Stop button disappeared before DOM click")
     await page.wait_for_function(
@@ -1420,7 +1465,7 @@ async def stop_response(page: Any, timeout_ms: int = 5_000) -> str:
           const button = document.querySelector(selector);
           return !button || !(button.offsetWidth || button.offsetHeight || button.getClientRects().length);
         }""",
-        arg=SELECTORS["stop"],
+        arg=selector,
         timeout=timeout_ms,
     )
     await record_page_action(page, "stop", "complete", detail="dom")
@@ -2409,6 +2454,10 @@ class ChatGPTPage:
         self.timeout_ms = timeout_ms
         self.binding: PageBinding | None = None
         self.model_effort_gate_required = False
+        self.model_catalog = None
+        self.target_model = DEFAULT_MODEL_PREFERENCE
+        self.target_effort = DEFAULT_THINKING_EFFORT
+        self._fallback_model_active = False
         self.temporary_chat = False
         self._owned_composer_text: str | None = None
         self._frontend_identity_task: asyncio.Future[dict[str, str] | None] | None = None
@@ -3785,94 +3834,26 @@ class ChatGPTPage:
         return snapshot
 
     async def verify_model_effort(self) -> str | None:
-        """Read the required model effort on the owned tab without changing it."""
+        """Read the required model/effort on the owned tab without changing it."""
         async with self.mutation_guard():
             snapshot = await self.assert_ownership()
             return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=False)
 
+    async def ensure_model_effort(self) -> str | None:
+        """Ensure required model/effort (or Free Think toggle) on an empty owned tab."""
+        async with self.mutation_guard():
+            snapshot = await self.assert_ownership()
+            return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=True)
+
     async def _ensure_selfrepair_model_effort_locked(
         self, snapshot: ChatGPTSnapshot, *, allow_change: bool = True
     ) -> str | None:
-        """Verify High/Extra High or Pro on this exact G6 Solo page before editing/Send.
-
-        Fail closed when the model picker is missing or ambiguous. No model
-        change after a composer draft or an accepted Send.
-        """
-        if not self.model_effort_gate_required:
-            return None
-
-        picker = self.page.get_by_role("button", name="Select ChatGPT model")
-
-        async def read_effort() -> str | None:
-            try:
-                if await picker.count() != 1 or not await picker.is_visible():
-                    return None
-                text = " ".join((await picker.inner_text()).split())
-            except Exception:
-                return None
-            # The compact picker drops the legacy "Thinking effort" prefix.
-            # Match the whole label so an unknown option ending in "High" cannot pass.
-            match = re.fullmatch(
-                r"(?:Thinking effort )?(?:[0-9]+(?:\.[0-9]+)* )?(Extra High|High|Pro|Medium|Low)",
-                text,
-            )
-            if match is None:
-                return None
-            effort = match[1]
-            return "below_high" if effort in {"Medium", "Low"} else effort
-
-        effort = await read_effort()
-        if effort in {"High", "Extra High", "Pro"}:
-            await record_page_action(self.page, "model_gate", "verified", detail=effort)
-            return effort
-        if effort != "below_high" or not allow_change:
-            raise ModelVerificationError(
-                "model_verification_blocked: exact task tab does not show High/Extra High/Pro"
-            )
-        if str(getattr(snapshot, "composer_text", "") or "").strip() or getattr(
-            snapshot, "attachment_markers", ()
-        ):
-            raise ModelVerificationError(
-                "model_verification_blocked: cannot switch model with a composer draft"
-            )
-
-        # The supported G6 UI has a visible Power menu and a five-position
-        # effort slider. Only the owned page may be changed; reverify after it.
-        stage = "open model picker"
-        try:
-            power = self.page.locator('[role="menuitem"][aria-label="Power"]')
-            slider = power.locator('[role="slider"]')
-            for _ in range(3):
-                stage = "open model picker"
-                await picker.click()
-                if await power.count() != 1:
-                    raise ModelVerificationError("model_verification_blocked: Power menu unavailable")
-                if await slider.count() != 1:
-                    await power.press("Escape")
-                    raise ModelVerificationError("model_verification_blocked: Effort slider unavailable")
-                stage = "change effort and close model picker"
-                await power.press("ArrowRight")
-                # On the compact UI the open picker displays only "Thinking effort".
-                await power.press("Escape")
-                await asyncio.sleep(0.25)
-                effort = await read_effort()
-                if effort != "below_high":
-                    break
-            if effort not in {"High", "Extra High", "Pro"}:
-                raise ModelVerificationError("model_verification_blocked: High selection not observable")
-            stage = "verify owned page after model selection"
-            after = await self.assert_ownership()
-            for name in ("page_id", "page_role", "page_team", "page_task_id"):
-                if getattr(after, name, None) != getattr(snapshot, name, None):
-                    raise PageOwnershipError("owned page identity changed during model selection")
-        except (ModelVerificationError, PageOwnershipError, TaskBindingError):
-            raise
-        except Exception as exc:
-            raise ModelVerificationError(
-                f"model_verification_blocked: could not {stage} ({type(exc).__name__})"
-            ) from exc
-        await record_page_action(self.page, "model_gate", "verified", detail=effort)
-        return effort
+        """Enforce Free Think toggle or Paid model/thinking-effort on this exact tab."""
+        return await _ensure_model_and_effort_locked(
+            self,
+            snapshot,
+            allow_change=allow_change,
+        )
 
     async def set_text(
         self,

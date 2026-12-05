@@ -34,7 +34,7 @@ from playwright_auto.chatgpt import (
 from playwright_auto.dashboard_api import DashboardAPI
 from playwright_auto.hcuw_runtime.api_server import RuntimeApiServer
 from playwright_auto.hcuw_runtime.legacy_audit import LegacyObservationAudit
-from playwright_auto.role_runtime import Action, RoleController
+from playwright_auto.role_runtime import Action, Policy, RoleController
 from role_runtime_test_support import RoleRuntimeTestWorker
 from test_cdpa_core import write_config
 from test_operational_contract import snapshot
@@ -189,7 +189,14 @@ def test_t040_allow_continues_same_wait_and_is_never_a_route_terminal_or_provide
     client = _ObservedClient()
     state, hop, worker, acquired, recorded = _fake_environment(client)
     receipt_before = copy.deepcopy(hop["receipt"])
-    result = _run(RoleController(), worker, state, hop, acquired, snapshot(mcp_permission_allow_count=1, mcp_permission_surface_key="test-call"))
+    perm_snapshot = snapshot(mcp_permission_allow_count=1, mcp_permission_surface_key="test-call")
+    observing = _run(RoleController(), worker, state, hop, acquired, perm_snapshot)
+    assert (observing.action, observing.reason) == (Action.WAIT, "mcp_allow_observing")
+    assert state["active_action"] == "wait_mcp_allow_observing"
+    assert client.allow_calls == []
+
+    hop["wait"]["mcp_allow_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=3.1)).isoformat()
+    result = _run(RoleController(), worker, state, hop, acquired, perm_snapshot)
 
     assert result.action is Action.ALLOW
     assert client.allow_calls == [("task-1", "team-1")]
@@ -215,20 +222,21 @@ def test_t040_allow_with_operator_draft_is_deferred_without_click_and_retried_la
     client = _ObservedClient()
     client.allow_error = ComposerConflictError("MCP Allow deferred by manual draft or attachments")
     state, hop, worker, acquired, recorded = _fake_environment(client)
+    controller = RoleController(Policy(allow_stable_seconds=0))
     current = snapshot(mcp_permission_allow_count=1, mcp_permission_surface_key="test-call", composer_text="operator draft")
 
-    result = _run(RoleController(), worker, state, hop, acquired, current)
+    result = _run(controller, worker, state, hop, acquired, current)
     assert result.reason == "mcp_allow_composer_conflict"
     assert state["active_action"] == "wait_mcp_allow_composer_conflict"
     assert hop["wait"]["mcp_allow_last"]["result"] == "composer_conflict"
     assert "mcp_allow_clicked_target" not in hop["wait"]
     events = len(state["control_events"])
 
-    _run(RoleController(), worker, state, hop, acquired, current)
+    _run(controller, worker, state, hop, acquired, current)
     assert len(state["control_events"]) == events  # unchanged deferral is not re-logged
 
     client.allow_error = None
-    clicked = _run(RoleController(), worker, state, hop, acquired, snapshot(mcp_permission_allow_count=1, mcp_permission_surface_key="test-call"))
+    clicked = _run(controller, worker, state, hop, acquired, snapshot(mcp_permission_allow_count=1, mcp_permission_surface_key="test-call"))
     assert clicked.action is Action.ALLOW
     # Manual composer evidence is handled before the irreversible Allow intent;
     # deferred checks must not touch the browser or consume a click.
@@ -699,7 +707,7 @@ def test_t044_projection_exposes_phase15_control_and_wait_evidence(tmp_path):
     hop = next(item for item in state["hops"] if item["hop_id"] == state["active_hop_id"])
     client = _ObservedClient()
     acquired = SimpleNamespace(client=client, page_id="page-1")
-    _run(RoleController(), worker, state, hop, acquired, snapshot(
+    _run(RoleController(Policy(allow_stable_seconds=0)), worker, state, hop, acquired, snapshot(
         mcp_permission_allow_count=1, mcp_permission_surface_key="one-tool-call"
     ))
     hop["wait"]["retry_seen_at"] = (datetime.now(timezone.utc) - timedelta(seconds=6)).isoformat()
