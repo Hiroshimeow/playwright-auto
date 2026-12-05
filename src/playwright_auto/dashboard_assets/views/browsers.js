@@ -198,7 +198,11 @@ function addBrowserForm(endpoints) {
   select.append(new Option("External / attach only", "external"), new Option("Managed local", "managed-local"));
   mode.append(select);
   fields.append(mode, inputField("max_active_tabs", "Max active tabs", 2, {type: "number", min: 1}));
-  fields.append(inputField("rate_limit_scope", "Rate-limit scope", ""));
+  fields.append(
+    inputField("rate_limit_scope", "Rate-limit scope", ""),
+    inputField("model_preference", "Preferred model", ""),
+    inputField("model_fallback", "Model fallback (name or provider_default)", ""),
+  );
 
   const managed = document.createElement("div");
   managed.className = "browser-managed-fields";
@@ -239,6 +243,7 @@ export function renderBrowserManager(root, state) {
     endpoint.auth_state || endpoint.auth, endpoint.capacity, endpoint.active_count,
     endpoint.max_active_tabs, endpoint.cooldown, endpoint.draining,
     endpoint.is_default, endpoint.temporary_default, endpoint.rate_limit_scope,
+    endpoint.model_preference, endpoint.model_fallback,
     endpoint.management_mode, endpoint.managed_running, endpoint.process_error,
     endpoint.running_executions,
   ]));
@@ -305,6 +310,8 @@ export function renderBrowserManager(root, state) {
       inputField("label", "Label", endpoint.label || ""),
       inputField("max_active_tabs", "Max active tabs", endpoint.max_active_tabs || 2, {type: "number", min: 1}),
       inputField("rate_limit_scope", "Rate-limit scope", endpoint.rate_limit_scope || ""),
+      inputField("model_preference", "Preferred model", endpoint.model_preference || ""),
+      inputField("model_fallback", "Model fallback (name or provider_default)", endpoint.model_fallback || ""),
       checkbox("is_default", "Pool default", endpoint.is_default),
       checkbox("temporary_default", "Temporary by default", endpoint.temporary_default),
     );

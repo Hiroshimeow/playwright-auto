@@ -26,7 +26,9 @@ from .cdpa_bootstraps import (
 from .cdpa_commands import RepairRequest
 from .cdpa_config import CDPAConfig, declared_repository_from_task, load_cdpa_config
 from .cdpa_conversations import ConversationLeaseError, ConversationWriterLease, canonical_conversation
-from .cdpa_endpoints import BrowserEndpointRegistry
+from .cdpa_endpoints import (
+    ENDPOINT_MODEL_FIELDS, BrowserEndpointRegistry, normalize_endpoint_model_settings,
+)
 from .cdpa_identity import generate_idempotent_task_id, validate_task_id
 from .cdpa_materials import (
     MaterialRefError,
@@ -689,11 +691,17 @@ class DashboardAPI:
         except ValueError as exc:
             raise APIError(400, "invalid_request", str(exc)) from exc
 
+    def _endpoint_model_settings(self, raw: Mapping[str, Any]) -> dict[str, str | None]:
+        try:
+            return normalize_endpoint_model_settings(raw, self.config.model_catalog)
+        except ValueError as exc:
+            raise APIError(400, "invalid_request", str(exc)) from exc
+
     def normalize_browser_endpoint_add(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         allowed = {
             "address", "label", "temporary_default", "management_mode",
             "profile_path", "executable_path", "rate_limit_scope",
-            "max_active_tabs", "clone_from_endpoint_id", "start",
+            "max_active_tabs", "clone_from_endpoint_id", "start", *ENDPOINT_MODEL_FIELDS,
         }
         unknown = set(raw) - allowed
         if unknown:
@@ -701,7 +709,7 @@ class DashboardAPI:
         address = raw.get("address")
         if not isinstance(address, str) or not address.strip():
             raise APIError(400, "invalid_request", "address must be a non-empty string")
-        payload: dict[str, Any] = {"address": address.strip()}
+        payload: dict[str, Any] = {"address": address.strip(), **self._endpoint_model_settings(raw)}
         mode = raw.get("management_mode", "external")
         if mode not in {"external", "managed-local"}:
             raise APIError(400, "invalid_request", "management_mode must be external or managed-local")
@@ -734,12 +742,15 @@ class DashboardAPI:
     def normalize_browser_endpoint_update(self, endpoint_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         allowed = {
             "cdp_url", "label", "is_default", "temporary_default",
-            "rate_limit_scope", "max_active_tabs", "draining",
+            "rate_limit_scope", "max_active_tabs", "draining", *ENDPOINT_MODEL_FIELDS,
         }
         unknown = set(raw) - allowed
         if unknown or not raw:
             raise APIError(400, "invalid_request", "browser settings contain unsupported or empty fields")
-        payload: dict[str, Any] = {"endpoint_id": self._browser_endpoint_id(endpoint_id)}
+        payload: dict[str, Any] = {
+            "endpoint_id": self._browser_endpoint_id(endpoint_id),
+            **self._endpoint_model_settings(raw),
+        }
         for name in ("cdp_url", "label", "rate_limit_scope"):
             if name in raw:
                 value = raw.get(name)

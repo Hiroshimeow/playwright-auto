@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .chatgpt_errors import ModelVerificationError, PageOwnershipError
+from .chatgpt_models import ChatGPTState
 
 DEFAULT_MODEL_PREFERENCE = "5.6"
 FALLBACK_MODEL_NAME = "Latest"
@@ -1832,6 +1833,11 @@ async def ensure_model_and_effort_locked(
     allow_change: bool = True,
 ) -> str | None:
     """Verify or configure model/thinking effort for Free Think or Paid picker UIs."""
+    allow_change = (
+        allow_change
+        and not getattr(snapshot, "stop_visible", False)
+        and getattr(snapshot, "state", None) is not ChatGPTState.RESPONDING
+    )
     if not getattr(client, "model_effort_gate_required", False):
         # Gate not required: never touch the paid picker or fail closed on absence,
         # but opportunistically enable the Free-tier Think pill when it is the only control.
@@ -1850,7 +1856,7 @@ async def ensure_model_and_effort_locked(
             client, snapshot, optional_info, allow_change=allow_change
         )
 
-    picker =client.page.get_by_role("button", name="Select ChatGPT model")
+    picker = client.page.get_by_role("button", name="Select ChatGPT model")
     picker_count = await picker.count()
     free_info = await _inspect_free_think(client.page) if picker_count == 0 else None
     if (
@@ -1884,6 +1890,12 @@ async def ensure_model_and_effort_locked(
     if free_info is None:
         free_info = await _inspect_free_think(client.page)
     if free_info is not None and int(free_info.get("count") or 0) > 0:
+        if not getattr(client, "allow_free_model_default", True):
+            raise ModelVerificationError(
+                "model_verification_blocked: model picker unavailable for this endpoint's model policy",
+                reason_code="model_unavailable",
+                retryable=False,
+            )
         return await _ensure_free_think_locked(
             client, snapshot, free_info, allow_change=allow_change
         )

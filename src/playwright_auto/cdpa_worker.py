@@ -53,7 +53,7 @@ from .cdpa_config import CDPAConfig, load_cdpa_config, remote_repository_from_ta
 from .cdpa_dependencies import terminal_event_from_state
 from .cdpa_browser_projection import build_browser_projection
 from .cdpa_endpoint_pool import EndpointPool
-from .cdpa_endpoints import normalize_endpoint_record
+from .cdpa_endpoints import PROVIDER_DEFAULT_MODEL, normalize_endpoint_record
 from .cdpa_managed_browser import ManagedBrowserLifecycle
 from .cdpa_materials import register_material
 from .cdpa_provider_runtime import (
@@ -2702,6 +2702,31 @@ class CDPAWorker:
             return None
         return paths
 
+    def _configure_acquired_model(
+        self, state: Mapping[str, Any], role: str, client: Any,
+    ) -> None:
+        client.model_effort_gate_required = bool(self.config.model_effort_gate_required)
+        catalog = self.config.model_catalog
+        endpoint_id = self._execution_endpoint_id(state, role) if client.model_effort_gate_required else None
+        endpoint = self.store.endpoints.get(endpoint_id) if endpoint_id else {}
+        preferred = endpoint.get("model_preference")
+        fallback = endpoint.get("model_fallback")
+        target = str(state.get("model_preference") or preferred or self.config.default_model)
+        client.allow_free_model_default = not (preferred or fallback) or fallback == PROVIDER_DEFAULT_MODEL
+        if preferred or fallback:
+            alternative = "latest" if fallback == PROVIDER_DEFAULT_MODEL else fallback
+            if alternative == target or alternative not in catalog:
+                alternative = None
+            catalog = dict(catalog)
+            catalog[target] = replace(catalog[target], fallback_key=alternative)
+            if alternative is not None:
+                # This endpoint has one fallback, even if the catalog defines a chain.
+                catalog[alternative] = replace(catalog[alternative], fallback_key=None)
+        client.model_catalog = catalog
+        client.target_model = target
+        client.target_effort = str(state.get("thinking_effort") or self.config.default_thinking_effort)
+        client.temporary_chat = state.get("conversation_mode") == "temporary"
+
     def _record_acquired(
         self,
         state: dict[str, Any],
@@ -2709,15 +2734,7 @@ class CDPAWorker:
         acquired: AcquiredRole,
     ) -> None:
         record = state["roles"][logical_role]
-        acquired.client.model_effort_gate_required = bool(self.config.model_effort_gate_required)
-        acquired.client.model_catalog = self.config.model_catalog
-        acquired.client.target_model = str(
-            state.get("model_preference") or self.config.default_model
-        )
-        acquired.client.target_effort = str(
-            state.get("thinking_effort") or self.config.default_thinking_effort
-        )
-        acquired.client.temporary_chat = state.get("conversation_mode") == "temporary"
+        self._configure_acquired_model(state, logical_role, acquired.client)
         changed = (
             acquired.created
             or acquired.new_chat
@@ -16466,11 +16483,7 @@ class CDPAWorker:
             if acquired is None:
                 return finish_retro("skipped", error="PLAN tab unavailable after DONE")
 
-            acquired.client.model_effort_gate_required = bool(self.config.model_effort_gate_required)
-            acquired.client.model_catalog = self.config.model_catalog
-            acquired.client.target_model = str(state.get("model_preference") or self.config.default_model)
-            acquired.client.target_effort = str(state.get("thinking_effort") or self.config.default_thinking_effort)
-            acquired.client.temporary_chat = state.get("conversation_mode") == "temporary"
+            self._configure_acquired_model(state, "PLAN", acquired.client)
 
             snapshot = await acquired.client.assert_ownership()
             if retro_status == "pending":
@@ -18437,12 +18450,14 @@ class CDPAWorker:
                 finalized.append(endpoint_id)
         return finalized
 
-    @staticmethod
-    def _browser_endpoint_add_settings(payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    def _browser_endpoint_add_settings(self, payload: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         address = normalize_cdp_endpoint(str(payload.get("address") or ""))
         settings = {key: value for key, value in payload.items()
                     if key not in {"address", "clone_from_endpoint_id", "start"}}
-        normalize_endpoint_record({**settings, "cdp_url": address}, endpoint_id="admission-validation")
+        normalize_endpoint_record(
+            {**settings, "cdp_url": address},
+            endpoint_id="admission-validation", catalog=self.config.model_catalog,
+        )
         if settings.get("management_mode", "external") == "external" and any(
             key in payload for key in ("profile_path", "executable_path", "clone_from_endpoint_id", "start")
         ):

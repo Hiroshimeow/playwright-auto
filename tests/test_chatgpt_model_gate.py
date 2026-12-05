@@ -943,3 +943,86 @@ def test_reset_after_completed_turns_config_is_bounded_to_six_through_eight(tmp_
     cfg_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(CDPAConfigError, match="between 6 and 8"):
         load_cdpa_config(cfg_path, repository_root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("preference", "fallback", "available", "selected"),
+    [
+        ("6", None, [("Latest", True), ("GPT-6", False)], "GPT-6"),
+        ("6", "5.6", [("Latest", True), ("GPT-5.6 Sol", False)], "GPT-5.6 Sol"),
+        ("6", "provider_default", [("Latest", True), ("GPT-5.6 Sol", False)], "Latest"),
+        (None, None, [("Latest", True), ("GPT-5.6 Sol", False)], "unavailable"),
+    ],
+)
+def test_endpoint_model_policy_uses_owned_picker(
+    tmp_path, preference, fallback, available, selected
+):
+    from test_cdpa_core import write_config
+
+    config_path = write_config(tmp_path)
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    raw["browser"]["default_model"] = "5.6" if preference else "6"
+    raw["browser"]["model_effort_gate_required"] = True
+    config_path.write_text(json.dumps(raw), encoding="utf-8")
+    config = load_cdpa_config(config_path, repository_root=tmp_path)
+    store = TaskStore(config)
+    endpoint = store.endpoints.add("http://127.0.0.1:9223")
+    payload = DashboardAPI(config).normalize_browser_endpoint_update(
+        endpoint["endpoint_id"],
+        {"model_preference": preference, "model_fallback": fallback},
+    )
+    worker = CDPAWorker(config, store=store)
+    worker._apply_browser_endpoint_update(payload)
+    state = store.create_task(
+        "endpoint policy",
+        browser_endpoint_id=endpoint["endpoint_id"],
+        roles=("PLAN",),
+        workflow_mode="solo",
+    )
+    page = FakePaidPage(
+        "Medium",
+        available_models=[
+            ModelRadioOption(index, label, checked=checked, disabled=False)
+            for index, (label, checked) in enumerate(available)
+        ],
+    )
+    client = ChatGPTPage(page)
+    worker._record_acquired(
+        state, "PLAN", AcquiredRole(client, "page-1", "https://chatgpt.com/", True, True)
+    )
+    snapshot = owned()
+    client.assert_ownership = AsyncMockOwnership(snapshot)
+    if selected == "unavailable":
+        with pytest.raises(UnsafePageStateError, match="unavailable"):
+            asyncio.run(client._ensure_selfrepair_model_effort_locked(snapshot))
+        assert page.model_select_clicks == 0
+        return
+    assert asyncio.run(client._ensure_selfrepair_model_effort_locked(snapshot)) == "Extra High"
+    assert page.selected_model_name == selected
+    clicks = page.model_select_clicks
+    prepared = owned(text="prepared prompt")
+    assert asyncio.run(
+        client._ensure_selfrepair_model_effort_locked(prepared, allow_change=False)
+    ) == "Extra High"
+    assert page.model_select_clicks == clicks
+    assert config.model_catalog["6"].fallback_key is None
+
+
+def test_endpoint_provider_default_preserves_free_think_and_never_changes_read_only_turn():
+    page = FakeFreeThinkPage(pressed="false")
+    client = ChatGPTPage(page)
+    client.model_effort_gate_required = True
+    client.target_model = "6"
+    client.allow_free_model_default = True
+    snapshot = owned()
+    client.assert_ownership = AsyncMockOwnership(snapshot)
+    with pytest.raises(UnsafePageStateError):
+        asyncio.run(client._ensure_selfrepair_model_effort_locked(snapshot, allow_change=False))
+    assert page.think_clicks == 0
+    snapshot.stop_visible = True
+    with pytest.raises(UnsafePageStateError):
+        asyncio.run(client._ensure_selfrepair_model_effort_locked(snapshot))
+    assert page.think_clicks == 0
+    snapshot.stop_visible = False
+    assert asyncio.run(client._ensure_selfrepair_model_effort_locked(snapshot)) == "Think"
+    assert page.think_clicks == 1

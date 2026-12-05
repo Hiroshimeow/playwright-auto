@@ -3446,10 +3446,7 @@ class TaskStore(IndependentAgentStoreMixin):
                 else {}
             ),
             "conversation_mode": mode,
-            "model_preference": normalize_model_preference(
-                model_preference if model_preference is not None else self.config.default_model,
-                catalog=self.config.model_catalog,
-            ),
+            "model_preference": model_preference,
             "thinking_effort": normalize_thinking_effort(
                 thinking_effort if thinking_effort is not None else self.config.default_thinking_effort
             ),
@@ -3707,9 +3704,9 @@ class TaskStore(IndependentAgentStoreMixin):
             raise ValueError("temporary must be a boolean")
         if conversation_mode is not None and conversation_mode not in {"persistent", "temporary"}:
             raise ValueError("conversation_mode must be persistent or temporary")
-        normalized_model_preference = normalize_model_preference(
-            model_preference if model_preference is not None else self.config.default_model,
-            catalog=self.config.model_catalog,
+        normalized_model_preference = (
+            normalize_model_preference(model_preference, catalog=self.config.model_catalog)
+            if model_preference is not None else None
         )
         normalized_thinking_effort = normalize_thinking_effort(
             thinking_effort if thinking_effort is not None else self.config.default_thinking_effort

@@ -9,26 +9,52 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .chatgpt_model_gate import ModelSpec, normalize_model_preference
 from .connection import is_local_cdp_endpoint, normalize_cdp_endpoint
 from .file_lock import exclusive_file_lock, fsync_parent_directory
+
+PROVIDER_DEFAULT_MODEL = "provider_default"
+ENDPOINT_MODEL_FIELDS = ("model_preference", "model_fallback")
 
 _ENDPOINT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 _ENDPOINT_FIELDS = frozenset({
     "endpoint_id", "cdp_url", "label", "is_default", "temporary_default",
     "management_mode", "profile_path", "executable_path", "rate_limit_scope",
-    "max_active_tabs", "draining", "removed",
+    "max_active_tabs", "draining", "removed", *ENDPOINT_MODEL_FIELDS,
     # Accepted only so older registry records remain readable; ignored below.
     "tool_capabilities", "tool_capabilities_configured", "tool_capability_bindings",
 })
 
 
-def normalize_endpoint_record(raw: Mapping[str, Any], *, endpoint_id: str) -> dict[str, Any]:
+def normalize_endpoint_model_settings(
+    raw: Mapping[str, Any], catalog: Mapping[str, ModelSpec] | None
+) -> dict[str, str | None]:
+    settings: dict[str, str | None] = {}
+    for name in ENDPOINT_MODEL_FIELDS:
+        if name not in raw:
+            continue
+        value = raw[name]
+        if value is None:
+            settings[name] = None
+        elif not isinstance(value, str) or not value.strip():
+            raise ValueError(f"browser {name} must be a non-empty model name or null")
+        elif name == "model_fallback" and value.strip() == PROVIDER_DEFAULT_MODEL:
+            settings[name] = PROVIDER_DEFAULT_MODEL
+        else:
+            settings[name] = normalize_model_preference(value, catalog=catalog)
+    return settings
+
+
+def normalize_endpoint_record(
+    raw: Mapping[str, Any], *, endpoint_id: str, catalog: Mapping[str, ModelSpec] | None = None
+) -> dict[str, Any]:
     if not isinstance(raw, Mapping) or set(raw) - _ENDPOINT_FIELDS:
         raise ValueError("browser endpoint contains unsupported fields")
     if not isinstance(endpoint_id, str) or not _ENDPOINT_ID.fullmatch(endpoint_id):
         raise ValueError("invalid browser endpoint_id")
     address = normalize_cdp_endpoint(raw.get("cdp_url"))
     result: dict[str, Any] = {"endpoint_id": endpoint_id, "cdp_url": address}
+    result.update(normalize_endpoint_model_settings(raw, catalog))
     for name in ("is_default", "temporary_default", "draining", "removed"):
         value = raw.get(name, False)
         if type(value) is not bool:
@@ -75,7 +101,9 @@ def normalize_endpoint_record(raw: Mapping[str, Any], *, endpoint_id: str) -> di
     return result
 
 
-def endpoint_config_seeds(browser: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+def endpoint_config_seeds(
+    browser: Mapping[str, Any], catalog: Mapping[str, ModelSpec] | None = None
+) -> tuple[dict[str, Any], ...]:
     """Validate seed configuration; generated identities are persisted by the registry."""
     raw = browser.get("endpoints")
     if raw is None:
@@ -92,7 +120,7 @@ def endpoint_config_seeds(browser: Mapping[str, Any]) -> tuple[dict[str, Any], .
         if not isinstance(value, Mapping):
             raise ValueError("browser endpoint must be an object")
         identity = value.get("endpoint_id", f"seed-{index}")
-        record = normalize_endpoint_record(value, endpoint_id=identity)
+        record = normalize_endpoint_record(value, endpoint_id=identity, catalog=catalog)
         if "endpoint_id" not in value:
             record.pop("endpoint_id")
             if "rate_limit_scope" not in value:
@@ -122,6 +150,7 @@ class BrowserEndpointRegistry:
 
     def __init__(self, config: Any) -> None:
         self.config = config
+        self.model_catalog = getattr(config, "model_catalog", None)
         self.path = config.repository_root / ".runtime" / "cdpa-browser-endpoints.json"
         self.lock_path = self.path.with_suffix(".json.lock")
 
@@ -130,7 +159,7 @@ class BrowserEndpointRegistry:
         entries = {}
         for seed in seeds:
             identity = seed.get("endpoint_id") or str(uuid4())
-            entries[identity] = normalize_endpoint_record(seed, endpoint_id=identity)
+            entries[identity] = normalize_endpoint_record(seed, endpoint_id=identity, catalog=self.model_catalog)
         old_address = normalize_cdp_endpoint(self.config.cdp_url)
         legacy = next((key for key, item in entries.items() if item["cdp_url"] == old_address), None)
         if legacy is None:
@@ -139,8 +168,7 @@ class BrowserEndpointRegistry:
             legacy = next((key for key, item in entries.items() if item["is_default"]), next(iter(entries)))
         return {"version": 1, "legacy_endpoint_id": legacy, "entries": entries}
 
-    @staticmethod
-    def _validate(raw: Any) -> dict[str, Any]:
+    def _validate(self, raw: Any) -> dict[str, Any]:
         if not isinstance(raw, dict) or set(raw) != {"version", "legacy_endpoint_id", "entries"}:
             raise ValueError("invalid browser endpoint registry")
         if type(raw["version"]) is not int or raw["version"] != 1 or not isinstance(raw["entries"], dict):
@@ -149,7 +177,7 @@ class BrowserEndpointRegistry:
         for identity, item in raw["entries"].items():
             if not isinstance(item, Mapping) or item.get("endpoint_id") != identity:
                 raise ValueError("browser endpoint key/identity mismatch")
-            entries[identity] = normalize_endpoint_record(item, endpoint_id=identity)
+            entries[identity] = normalize_endpoint_record(item, endpoint_id=identity, catalog=self.model_catalog)
         if raw["legacy_endpoint_id"] not in entries:
             raise ValueError("browser registry has lost its legacy binding")
         active = [item for item in entries.values() if not item["removed"]]
@@ -233,7 +261,7 @@ class BrowserEndpointRegistry:
                     )
                 candidate = normalize_endpoint_record(
                     {**duplicate, **settings, "cdp_url": normalized_address},
-                    endpoint_id=duplicate["endpoint_id"],
+                    endpoint_id=duplicate["endpoint_id"], catalog=self.model_catalog,
                 )
                 if candidate == duplicate:
                     return duplicate
@@ -249,7 +277,8 @@ class BrowserEndpointRegistry:
                 not any(item["is_default"] for item in catalog["entries"].values()),
             )
             item = normalize_endpoint_record(
-                {**settings, "cdp_url": normalized_address}, endpoint_id=identity
+                {**settings, "cdp_url": normalized_address}, endpoint_id=identity,
+                catalog=self.model_catalog,
             )
             if item["is_default"]:
                 for other in catalog["entries"].values():
@@ -270,7 +299,7 @@ class BrowserEndpointRegistry:
             if existing is None or existing["removed"]:
                 raise ValueError("unknown or removed browser endpoint")
             updated = normalize_endpoint_record(
-                {**existing, **changes}, endpoint_id=endpoint_id
+                {**existing, **changes}, endpoint_id=endpoint_id, catalog=self.model_catalog,
             )
             if updated == existing:
                 return existing

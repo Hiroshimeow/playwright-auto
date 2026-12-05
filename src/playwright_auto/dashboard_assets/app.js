@@ -6,7 +6,7 @@ import {
   detailCacheGet, detailCachePut, detailCacheInvalidate, pruneDetailCache,
 } from "./store.js?v=20260914-goal2-ops-v1";
 import {renderBoard, refreshElapsed} from "./views/board.js?v=cdpa-recovery-controls-v2";
-import {renderBrowserManager, renderBrowserScope, syncCreateBrowserOptions, creationUsesTemporary} from "./views/browsers.js?v=20260915-endpoint-all-v1";
+import {renderBrowserManager, renderBrowserScope, syncCreateBrowserOptions, creationUsesTemporary} from "./views/browsers.js?v=20261205-endpoint-model-v1";
 import {installSelectionResume, refreshTimelineTimes, renderTaskDetail, reportBody} from "./views/task_detail.js?v=cdpa-accepted-report-v1";
 import {renderHistory} from "./views/history.js";
 import {renderNotify, renderNotifyReport} from "./views/notify.js?v=cdpa-accepted-report-v1";
@@ -1883,6 +1883,10 @@ roots.browserManager.addEventListener("submit", async event => {
     const rateLimitScope = String(values.get("rate_limit_scope") || "").trim();
     if (label) body.label = label;
     if (rateLimitScope) body.rate_limit_scope = rateLimitScope;
+    for (const name of ["model_preference", "model_fallback"]) {
+      const value = String(values.get(name) || "").trim();
+      if (value) body[name] = value;
+    }
     if (mode === "managed-local") {
       body.profile_path = String(values.get("profile_path") || "").trim();
       const executablePath = String(values.get("executable_path") || "").trim();
@@ -1904,6 +1908,8 @@ roots.browserManager.addEventListener("submit", async event => {
   if (!endpointId) return;
   const body = {
     max_active_tabs: Number(values.get("max_active_tabs") || 2),
+    model_preference: String(values.get("model_preference") || "").trim() || null,
+    model_fallback: String(values.get("model_fallback") || "").trim() || null,
     ...(values.get("is_default") === "on" ? {is_default: true} : {}),
     temporary_default: values.get("temporary_default") === "on",
   };

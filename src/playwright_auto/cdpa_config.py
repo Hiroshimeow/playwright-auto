@@ -380,7 +380,7 @@ def load_cdpa_config(
         ),
         repository_allowed_roots=repository_allowed_roots,
         cdp_url=normalize_cdp_endpoint(str(browser.get("cdp_url", "http://127.0.0.1:9222"))),
-        browser_endpoints=endpoint_config_seeds(browser),
+        browser_endpoints=endpoint_config_seeds(browser, model_catalog),
         workspace_timeout_seconds=float(_positive(browser.get("workspace_timeout_seconds", 15), "browser.workspace_timeout_seconds")),
         model_effort_gate_required=bool(browser.get("model_effort_gate_required", False)),
         route_repair_attempts=int(_positive(repair.get("max_attempts", 3), "route_repair.max_attempts", integer=True)),
