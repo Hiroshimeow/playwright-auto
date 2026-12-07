@@ -167,20 +167,33 @@ def test_effective_workflow_role_contract_and_frozen_snapshot(tmp_path: Path, mo
     for role, definition in resolved.items():
         prompt = definition["system_prompt"]
         assert prompt == config.constructor_paths[role].read_text(encoding="utf-8").strip()
-        assert "specific external or manual prerequisite" in prompt
-        assert "checked alternatives" in prompt
-        assert "resume condition" in prompt
-        assert "task/workspace identity, all required acceptance, and artifacts are verified" in prompt
-        assert "no known in-scope failure remaining" in prompt
-        assert "written report exists" in prompt
-        assert "new CDPA team spawned and confirmed running" in prompt
+        if role == "DEV":
+            # SOLO DEV is a bounded worker: missing internal checkpoints must be
+            # completed, not routed to a fake PAUSE; a real external user gate remains.
+            assert "specific external or manual prerequisite needing HUMAN action" in prompt
+            assert "Missing TODO, report, commit" in prompt
+            assert "report-only repair lock or internal dependency is NEVER PAUSE" in prompt
+            assert "an explicit operator Resume".lower() in prompt.lower()
+            assert "one checkpoint Git commit per W" in prompt
+            assert "Keep unproven/unsafe acceptance gates OPEN/NO-GO" in prompt
+            assert "SOLO DONE certifies bounded work and reports, NOT global acceptance" in prompt
+            assert "Do not require SOLO to spawn teams" in prompt
+        else:
+            assert "specific external or manual prerequisite" in prompt
+            assert "checked alternatives" in prompt
+            assert "resume condition" in prompt
+            assert "task/workspace identity, all required acceptance, and artifacts are verified" in prompt
+            assert "no known in-scope failure remaining" in prompt
+            assert "written report exists" in prompt
+            assert "new CDPA team spawned and confirmed running" in prompt
         assert "new evidence, a changed approach, or a concrete corrective action" in prompt
         assert "COMPLETE/FIX" not in prompt
         assert "PRESERVE" not in prompt
         if role != "PLAN":
             assert "to PLAN when allowed" in prompt
             assert "otherwise route to an authorized role" in prompt
-            assert "no meaningful authorized action or handoff remains" in prompt
+            if role != "DEV":
+                assert "no meaningful authorized action or handoff remains" in prompt
         built = PromptBuilder(config).build(
             task_title="contract", task_id="task-contract", team="contract",
             logical_role=role, physical_role=role.lower(), turn=1,
