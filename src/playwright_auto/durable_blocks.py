@@ -645,10 +645,8 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         validated_upload_receipt = (
             _validate_upload_receipt(record, identities) if identities else None
         )
-        if getattr(context.client, "model_effort_gate_required", False):
-            verify_model = getattr(context.client, "verify_model_effort", None)
-            if callable(verify_model):
-                await verify_model()
+        # Model/Think selection belongs to the tab-open boundary. Do not
+        # re-open or verify the picker inside the durable Send boundary.
         baseline = capture_message_baseline(
             before_send.messages, before_send.logical_turn_ids
         )

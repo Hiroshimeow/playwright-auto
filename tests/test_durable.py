@@ -227,6 +227,37 @@ def test_response_timeout_is_not_threaded_into_send_acceptance(tmp_path):
     assert client.send_timeout_ms is None
 
 
+def test_durable_send_does_not_recheck_model_after_open(tmp_path):
+    class ModelGateClient(FakeDurableClient):
+        model_effort_gate_required = True
+
+        def __init__(self):
+            super().__init__()
+            self.verify_calls = 0
+
+        async def verify_model_effort(self):
+            self.verify_calls += 1
+            raise AssertionError("model selection must not run at the Send boundary")
+
+    client = ModelGateClient()
+    run_block(
+        DurableSendBlock(
+            "exact prepared request",
+            ledger_path=tmp_path / "model-gate-ledger.json",
+            request_id="model-gate-on-send",
+            wait_for_response=False,
+            max_attempts=1,
+        ),
+        client,
+    )
+    assert client.verify_calls == 0
+    assert len(client.send_calls) == 1
+    record = RequestLedger(tmp_path / "model-gate-ledger.json").get("model-gate-on-send")
+    assert record is not None
+    assert record.status is RequestStatus.SENT
+    assert record.attempts == 1
+
+
 def test_reused_conversation_waits_for_hydrated_baseline_before_sending(tmp_path):
     history = (
         MessageSnapshot("user", "u-old", "t-old", "older prompt", ()),
