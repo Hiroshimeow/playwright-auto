@@ -9639,10 +9639,22 @@ class CDPAWorker:
             return refuse("accepted_report_latest_turn_unverified", "The exact accepted request or page could not be verified.")
         messages = snapshot.messages
         latest_user = next((item for item in reversed(messages) if item.role == "user"), None)
+        latest_user_matches_receipt = bool(
+            latest_user is not None
+            and (
+                (receipt.user_message_id and latest_user.message_id == receipt.user_message_id)
+                or (receipt.user_turn_id and latest_user.turn_id == receipt.user_turn_id)
+                or (
+                    not receipt.user_turn_id
+                    and str(receipt.user_message_id or "").startswith("DOM:user:")
+                    and latest_user.turn_id == f"group:user:{latest_user.message_id}"
+                    and rendered_user_text_matches(latest_user.text, receipt.prompt)
+                )
+            )
+        )
         if (
             latest_user is None
-            or (receipt.user_message_id and latest_user.message_id != receipt.user_message_id)
-            or (receipt.user_turn_id and latest_user.turn_id != receipt.user_turn_id)
+            or not latest_user_matches_receipt
             or not receipt_user_message_seen(messages, receipt)
         ):
             return refuse("accepted_report_latest_turn_unverified", "The latest user turn is not uniquely bound to the accepted request.")

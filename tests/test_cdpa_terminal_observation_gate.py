@@ -303,6 +303,49 @@ def test_genuine_empty_accepted_frame_keeps_existing_timeout(case):
     case.assert_read_only(client)
 
 
+def _provisional_receipt_snapshot(case, *, append_later_user=False):
+    receipt = replace(case.receipt, user_message_id="DOM:user:0", user_turn_id=None)
+    user = MessageSnapshot(
+        "user", "3b06ee0d-017c-4ff2-ae87-addcc80b9569",
+        "group:user:3b06ee0d-017c-4ff2-ae87-addcc80b9569", receipt.prompt, (),
+    )
+    assistant = MessageSnapshot(
+        "assistant", "2785d065-47fb-4a22-afad-57ca62bca8c1",
+        "group:assistant:3b06ee0d-017c-4ff2-ae87-addcc80b9569", "", ("copy", "retry-menu"),
+    )
+    messages = [user, assistant]
+    if append_later_user:
+        messages.append(MessageSnapshot("user", "later-user", "group:user:later-user", "manual follow-up", ()))
+    state = copy.deepcopy(case.state)
+    hop = _active_hop(state)
+    hop["receipt"] = receipt.to_dict()
+    return receipt, state, hop, case.snapshot(tuple(messages))
+
+
+def test_idle_report_repair_accepts_provisional_user_id_after_chatgpt_saves_message(case, monkeypatch):
+    receipt, state, hop, snapshot = _provisional_receipt_snapshot(case)
+    monkeypatch.setattr(case.worker, "_accepted_blank_route_request", lambda state, hop: True)
+    client = case.client(snapshot, snapshot)
+    acquired = AcquiredRole(client, receipt.binding.page_id, URL, False, False)
+    assert case.worker._check_idle_report_repair(
+        state, hop, acquired, snapshot, block_on_failure=False,
+    ) is True
+    assert case.hop["receipt"] == case.receipt.to_dict()
+    case.assert_read_only(client)
+
+
+def test_idle_report_repair_rejects_newer_user_after_accepted_turn(case, monkeypatch):
+    receipt, state, hop, snapshot = _provisional_receipt_snapshot(case, append_later_user=True)
+    monkeypatch.setattr(case.worker, "_accepted_blank_route_request", lambda state, hop: True)
+    client = case.client(snapshot, snapshot)
+    acquired = AcquiredRole(client, receipt.binding.page_id, URL, False, False)
+    assert case.worker._check_idle_report_repair(
+        state, hop, acquired, snapshot, block_on_failure=False,
+    ) is False
+    assert case.hop["receipt"] == case.receipt.to_dict()
+    case.assert_read_only(client)
+
+
 def test_fresh_terminal_samples_once_then_validates_real_report_contract(case):
     text = case.report_response()
     full = case.current(text, actions=("copy",))
