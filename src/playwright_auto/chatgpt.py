@@ -3834,16 +3834,20 @@ class ChatGPTPage:
         return snapshot
 
     async def verify_model_effort(self) -> str | None:
-        """Read the required model/effort on the owned tab without changing it."""
+        """Reconcile an explicitly blocked tab; ordinary Send never rechecks."""
         async with self.mutation_guard():
             snapshot = await self.assert_ownership()
-            return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=False)
+            return await self._ensure_selfrepair_model_effort_locked(
+                snapshot, allow_change=False
+            )
 
     async def ensure_model_effort(self) -> str | None:
-        """Ensure required model/effort (or Free Think toggle) on an empty owned tab."""
+        """Choose the model once when the owned tab is opened, before composing."""
         async with self.mutation_guard():
             snapshot = await self.assert_ownership()
-            return await self._ensure_selfrepair_model_effort_locked(snapshot, allow_change=True)
+            return await self._ensure_selfrepair_model_effort_locked(
+                snapshot, allow_change=True
+            )
 
     async def _ensure_selfrepair_model_effort_locked(
         self, snapshot: ChatGPTSnapshot, *, allow_change: bool = True
@@ -3874,7 +3878,6 @@ class ChatGPTPage:
         timeout = timeout_ms or self.timeout_ms
         async with self.mutation_guard():
             snapshot = await self._interaction_snapshot(timeout_ms=timeout)
-            await self._ensure_selfrepair_model_effort_locked(snapshot)
             existing = snapshot.composer_text.strip()
             if existing and not visible_text_matches(existing, expected):
                 permitted = overwrite or (
@@ -4345,7 +4348,7 @@ class ChatGPTPage:
             self._assert_interaction_safe(
                 before, allow_attachments=expected_count > 0
             )
-            await self._ensure_selfrepair_model_effort_locked(before)
+            # Model is an open-tab concern; never check the model at Send.
             if (before.page_task_id is None) != (before.page_team is None):
                 raise TaskBindingError(
                     "task/team ownership evidence is incomplete before send"
@@ -4374,11 +4377,7 @@ class ChatGPTPage:
                         expected_attachment_names=expected_names,
                     )
                     pre_send = await self.assert_ownership()
-                    # Model may have changed while preparing the composer.
-                    # Verify again immediately before the single accepted Send.
-                    await self._ensure_selfrepair_model_effort_locked(
-                        pre_send, allow_change=False
-                    )
+                    # Recheck exact Send ownership and ledger, not the model picker.
                     baseline = capture_message_baseline(
                         pre_send.messages, pre_send.logical_turn_ids
                     )

@@ -82,7 +82,9 @@ _EFFORT_SLIDER_INDEX = {
 }
 
 _PICKER_LABEL_PATTERN = re.compile(
-    r"(?:Thinking effort )?(?:([0-9]+(?:\.[0-9]+)*) )?(Extra High|High|Pro|Medium|Low|Instant)"
+    r"(?:Thinking effort )?(?:(?:GPT[- ]?)?(6\.2|5\.6|6)(?: Sol| Thinking)? )?"
+    r"(Extra High|High|Pro|Medium|Low|Instant)",
+    re.IGNORECASE,
 )
 
 _INSPECT_FREE_THINK_JS = """() => {
@@ -438,12 +440,24 @@ def acceptable_effort_labels(effort_key: object | None) -> frozenset[str]:
 
 
 def parse_model_picker_label(text: str) -> ParsedPickerLabel | None:
-    """Parse a paid ChatGPT model-picker label into (model_version, effort)."""
+    """Read compact, expanded and GPT-prefixed model/effort labels."""
     normalized = " ".join(str(text or "").split())
     match = _PICKER_LABEL_PATTERN.fullmatch(normalized)
     if match is None:
         return None
-    return ParsedPickerLabel(model_version=match[1], effort=match[2])
+    effort = next(
+        (label for label in _EFFORT_SLIDER_INDEX if label.lower() == match[2].lower()),
+        match[2],
+    )
+    return ParsedPickerLabel(model_version=match[1], effort=effort)
+
+
+def _version_from_model_attr(value: object) -> str | None:
+    """The selected model label can be hidden while only effort is visible."""
+    normalized = str(value or "").strip().lower().replace("_", "-")
+    # Prefer the longest numeric version so GPT-6.2 is never mistaken for GPT-6.
+    match = re.search(r"(?<![a-z0-9])gpt[- ]?(5[-.]6|6[-.]2|6)(?![.\d])", normalized)
+    return match[1].replace("-", ".") if match else None
 
 
 def _parsed_matches_spec(parsed: ParsedPickerLabel, spec: ModelSpec) -> bool:
@@ -465,6 +479,10 @@ def _matches_model_preference(
     catalog: Mapping[str, ModelSpec] | None = None,
 ) -> bool:
     spec = _model_spec(model_preference, catalog)
+    if model_preference == "latest":
+        # Provider-default follows the currently selected version. A compact
+        # label need not expose which provider model Latest resolves to.
+        return True
     if _parsed_matches_spec(parsed, spec):
         return True
     if (fallback_latest_active or allow_latest_fallback) and spec.fallback_key:
@@ -621,11 +639,17 @@ async def _read_paid_picker_dom(
                 if info.get("count") != 1 or not info.get("visible"):
                     return None
                 parsed = parse_model_picker_label(str(info.get("text") or ""))
+                label_version = _version_from_model_attr(info.get("labelAttr"))
                 if parsed is None:
+                    # The page may render just the model name; an exact selected
+                    # effort attribute is stronger evidence than stale button copy.
+                    effort_attr = str(info.get("effortAttr") or "").strip().lower()
+                    effort = _EFFORT_LABELS.get(effort_attr)
+                    if label_version is not None and effort is not None:
+                        return ParsedPickerLabel(label_version, effort)
                     return None
-                label_attr = str(info.get("labelAttr") or "").strip().lower()
-                if parsed.model_version is None and label_attr.startswith("gpt-5-6"):
-                    return ParsedPickerLabel(model_version="5.6", effort=parsed.effort)
+                if parsed.model_version is None and label_version is not None:
+                    return ParsedPickerLabel(model_version=label_version, effort=parsed.effort)
                 return parsed
     return await _read_paid_picker(picker, timeout_ms=timeout_ms)
 
@@ -1183,9 +1207,10 @@ _DOM_DIRECT_SWITCH_JS = """async ({modelPreference, modelRules, targetEffort, ne
   };
   const parsePickerLabel = (text) => {
     const norm = (text || '').replace(/\\s+/g, ' ').trim();
-    const match = norm.match(/^(?:Thinking effort )?(?:([0-9]+(?:\\.[0-9]+)*) )?(Extra High|High|Pro|Medium|Low|Instant)$/);
+    const match = norm.match(/^(?:Thinking effort )?(?:(?:GPT[- ]?)?(6\\.2|5\\.6|6)(?: Sol| Thinking)? )?(Extra High|High|Pro|Medium|Low|Instant)$/i);
     if (!match) return null;
-    return {version: match[1] || null, effort: match[2]};
+    const effort = ({'extra high':'Extra High', high:'High', pro:'Pro', medium:'Medium', low:'Low', instant:'Instant'})[match[2].toLowerCase()];
+    return {version: match[1] || null, effort};
   };
   const parsedRuleMatches = (parsed, key) => {
     const rule = ruleFor(key);
@@ -1690,22 +1715,25 @@ async def _ensure_paid_picker_locked(
         )
         parsed = await _read_paid_picker_dom(client.page, picker, timeout_ms=read_timeout)
 
-    if parsed is not None:
-        if allow_change and not has_draft:
-            if parsed.effort == target_effort and _matches_target(parsed, allow_fallback=False):
-                detail = f"{parsed.model_version} {parsed.effort}" if parsed.model_version else parsed.effort
-                await _record_verified(client, detail)
-                return parsed.effort
-        elif parsed.effort in acceptable and _matches_target(parsed, allow_fallback=True):
-            detail = f"{parsed.model_version} {parsed.effort}" if parsed.model_version else parsed.effort
-            await _record_verified(client, detail)
-            return parsed.effort
+    if (
+        parsed is not None
+        and parsed.effort in acceptable
+        and _matches_target(parsed, allow_fallback=not allow_change)
+    ):
+        # Already correct or stronger than requested. Do not reopen a Radix
+        # picker merely to reproduce an exact label or downgrade effort.
+        detail = f"{parsed.model_version} {parsed.effort}" if parsed.model_version else parsed.effort
+        await _record_verified(client, detail)
+        return parsed.effort
 
-    if not allow_change or parsed is None:
+    if not allow_change:
         raise ModelVerificationError(
             f"model_verification_blocked: exact task tab does not show required {target_effort}",
-            retryable=allow_change,
+            retryable=False,
         )
+    # An unrecognized compact label is not proof that the model is wrong.
+    # On a newly opened clean tab, attempt to select it from the real picker
+    # instead of failing immediately on text parsing.
     if has_draft:
         raise ModelVerificationError(
             "model_verification_blocked: cannot switch model with a composer draft",
@@ -1890,12 +1918,9 @@ async def ensure_model_and_effort_locked(
     if free_info is None:
         free_info = await _inspect_free_think(client.page)
     if free_info is not None and int(free_info.get("count") or 0) > 0:
-        if not getattr(client, "allow_free_model_default", True):
-            raise ModelVerificationError(
-                "model_verification_blocked: model picker unavailable for this endpoint's model policy",
-                reason_code="model_unavailable",
-                retryable=False,
-            )
+        # A Free account has no paid model picker: its only meaningful
+        # capability is Think. Never compare paid model/effort labels to Free UI,
+        # even if a shared endpoint record still names a paid model.
         return await _ensure_free_think_locked(
             client, snapshot, free_info, allow_change=allow_change
         )

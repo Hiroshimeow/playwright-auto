@@ -2727,6 +2727,47 @@ class CDPAWorker:
         client.target_effort = str(state.get("thinking_effort") or self.config.default_thinking_effort)
         client.temporary_chat = state.get("conversation_mode") == "temporary"
 
+    @staticmethod
+    def _model_setup_key(client: Any, page_id: str) -> dict[str, Any]:
+        catalog = getattr(client, "model_catalog", None) or {}
+        model = str(getattr(client, "target_model", ""))
+        spec = catalog.get(model) if isinstance(catalog, Mapping) else None
+        return {
+            "page_id": str(page_id),
+            "model": model,
+            "effort": str(getattr(client, "target_effort", "")),
+            "fallback": getattr(spec, "fallback_key", None),
+            "allow_free_default": bool(getattr(client, "allow_free_model_default", False)),
+        }
+
+    async def _initialize_model_on_open(
+        self, state: dict[str, Any], role: str, acquired: AcquiredRole,
+    ) -> None:
+        """Select once on an owned tab, BEFORE composing; never recheck on Send."""
+        client = acquired.client
+        if not getattr(client, "model_effort_gate_required", False):
+            return
+        role_record = state["roles"][role]
+        key = self._model_setup_key(client, acquired.page_id)
+        reopened = bool(role_record.get("model_setup_pending", False))
+        if not (acquired.created or reopened):
+            # Routing to an already-online tab never probes or touches its picker.
+            if role_record.get("model_setup") != key:
+                role_record["model_setup"] = key
+                role_record["model_setup_provenance"] = "online_route_no_check"
+            return
+        if role_record.get("model_setup") == key:
+            return
+        ensure = getattr(client, "ensure_model_effort", None)
+        if not callable(ensure):
+            raise ModelVerificationError(
+                "model_verification_blocked: owned tab cannot initialize its model"
+            )
+        await ensure()
+        role_record["model_setup"] = key
+        role_record["model_setup_provenance"] = "selected_on_open"
+        role_record.pop("model_setup_pending", None)
+
     def _record_acquired(
         self,
         state: dict[str, Any],
@@ -2735,6 +2776,15 @@ class CDPAWorker:
     ) -> None:
         record = state["roles"][logical_role]
         self._configure_acquired_model(state, logical_role, acquired.client)
+        page_changed = bool(
+            record.get("page_id") and str(record["page_id"]) != str(acquired.page_id)
+        )
+        if acquired.created or page_changed:
+            # A newly opened/reopened *tab* needs setup; new chat on an
+            # already-online tab and ordinary role routes do not.
+            record.pop("model_setup", None)
+            record.pop("model_setup_provenance", None)
+            record["model_setup_pending"] = True
         changed = (
             acquired.created
             or acquired.new_chat
@@ -7545,6 +7595,16 @@ class CDPAWorker:
             self._record_acquired(state, role, acquired)
         if preparation_reason != "ready":
             return
+        # Initialize the picker on the opened tab, before building/filling a
+        # prompt. Subsequent Send operations only check the recorded setup.
+        try:
+            await self._initialize_model_on_open(state, role, acquired)
+        except ModelVerificationError as exc:
+            self._block(
+                state, sanitize_exception(exc),
+                code="model_verification_blocked", retryable=exc.retryable,
+            )
+            return
         role_record = state["roles"][role]
         generation = int(role_record.get("conversation_generation") or 0)
         if isinstance(independent, Mapping):
@@ -8643,6 +8703,23 @@ class CDPAWorker:
                     return
         else:
             await self._dismiss_known_rate_limit_on_existing(acquired)
+        # Legacy/resumed pre-boundary requests may not have passed the open-tab
+        # setup yet. Initialize once, never after an ambiguous/accepted Send.
+        if record is None or (
+            record.status in {RequestStatus.NEW, RequestStatus.PROMPT_SET}
+            or (
+                record.status is RequestStatus.SENDING
+                and not record.attempts and not record.receipt
+            )
+        ):
+            try:
+                await self._initialize_model_on_open(state, role, acquired)
+            except ModelVerificationError as exc:
+                self._block(
+                    state, sanitize_exception(exc),
+                    code="model_verification_blocked", retryable=exc.retryable,
+                )
+                return
         if is_independent_task(state):
             independent = state.get("independent")
             if not isinstance(independent, Mapping):
@@ -12892,11 +12969,10 @@ class CDPAWorker:
         hop["conversation_url"] = acquired.url
         before = self._resume_before(control) or {}
         if before.get("block_code") == "model_verification_blocked":
-            ensure_model = getattr(acquired.client, "ensure_model_effort", None)
-            if callable(ensure_model):
-                await ensure_model()
-            else:
-                await acquired.client.verify_model_effort()
+            self._configure_acquired_model(state, role, acquired.client)
+            # A truly reopened tab is initialized; an online route is adopted
+            # without touching the picker or the prepared composer draft.
+            await self._initialize_model_on_open(state, role, acquired)
         state["status"] = "RUNNING"
         state["kanban_column"] = _column_for(role)
         if refresh_stale_recovery_prompt:

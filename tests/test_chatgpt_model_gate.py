@@ -295,6 +295,62 @@ def test_requested_high_effort_accepts_56_high_without_click():
     assert page.clicks == page.arrows == 0
 
 
+def test_paid_correct_higher_effort_is_not_downgraded_or_reselected():
+    for target, current in (("high", "Extra High"), ("high", "Pro"), ("xhigh", "Pro")):
+        result, page, _ = probe(
+            FakePaidPage("5.6 " + current),
+            target_model="5.6", target_effort=target,
+        )
+        assert result == current
+        assert page.clicks == page.arrows == page.toggle_clicks == 0
+
+
+def test_compact_and_gpt_prefixed_model_labels_parse_consistently():
+    from playwright_auto.chatgpt_model_gate import (
+        parse_model_picker_label, _version_from_model_attr,
+    )
+    for label, model, effort in (
+        ("GPT-6.2 Extra High", "6.2", "Extra High"),
+        ("GPT-6 Pro", "6", "Pro"),
+        ("GPT-5.6 Sol High", "5.6", "High"),
+        ("Thinking effort GPT-6.2 Extra High", "6.2", "Extra High"),
+        ("Extra High", None, "Extra High"),
+    ):
+        parsed = parse_model_picker_label(label)
+        assert parsed is not None
+        assert (parsed.model_version, parsed.effort) == (model, effort)
+    for raw, expected in (
+        ("gpt-6-2", "6.2"), ("gpt-6.2", "6.2"),
+        ("gpt-6", "6"), ("gpt-5-6-sol", "5.6"),
+        ("unknown", None),
+    ):
+        assert _version_from_model_attr(raw) == expected
+    assert parse_model_picker_label("Not Extra High") is None
+
+
+def test_paid_picker_reads_selected_model_attribute_before_false_block():
+    from unittest.mock import AsyncMock
+    from playwright_auto.chatgpt_model_gate import _read_paid_picker_dom
+    page = FakePaidPage("Extra High")
+    page.evaluate = AsyncMock(return_value={
+        "count": 1, "visible": True, "text": "Extra High",
+        "labelAttr": "gpt-6-2", "effortAttr": "xhigh",
+    })
+    result = asyncio.run(
+        _read_paid_picker_dom(page, page.get_by_role("button", name="Select ChatGPT model"))
+    )
+    assert (result.model_version, result.effort) == ("6.2", "Extra High")
+    page.evaluate.return_value = {
+        "count": 1, "visible": True, "text": "GPT-6.2 Thinking",
+        "labelAttr": "gpt-6-2", "effortAttr": "high",
+    }
+    result = asyncio.run(
+        _read_paid_picker_dom(page, page.get_by_role("button", name="Select ChatGPT model"))
+    )
+    assert (result.model_version, result.effort) == ("6.2", "High")
+
+
+
 @pytest.mark.parametrize("effort", ["High", "Extra High", "Pro"])
 @pytest.mark.parametrize("version", ["", "5.6 "])
 def test_compact_picker_verifies_without_changing_model_at_send(effort, version):
@@ -328,16 +384,16 @@ def test_paid_picker_selects_56_and_xhigh_from_medium_latest_with_force_click():
     assert client._fallback_model_active is False
 
 
-def test_paid_picker_selects_requested_high_effort_even_from_xhigh():
+def test_paid_picker_preserves_existing_higher_effort():
     models = [
         ModelRadioOption(0, "Latest", checked=True, disabled=False),
         ModelRadioOption(1, "GPT-5.6 Sol\nLeaving on December 23", checked=False, disabled=False),
     ]
-    page = FakePaidPage("Extra High", available_models=models)
+    page = FakePaidPage("5.6 Extra High", available_models=models)
     result, page, _ = probe(page, target_model="5.6", target_effort="high")
-    assert result == "High"
-    assert page.model == "5.6 High"
-    assert page.arrows == 1
+    assert result == "Extra High"
+    assert page.model == "5.6 Extra High"
+    assert page.arrows == 0
 
 
 def test_paid_picker_falls_back_to_latest_when_56_absent_and_stays_valid_at_send():
@@ -368,6 +424,20 @@ class AsyncMockOwnership:
 
     async def __call__(self):
         return self._snapshot
+
+
+def test_unknown_compact_label_triggers_real_picker_instead_of_early_block():
+    models = [
+        ModelRadioOption(0, "Latest", checked=True, disabled=False),
+        ModelRadioOption(1, "GPT-5.6 Sol", checked=False, disabled=False),
+    ]
+    result, page, _ = probe(
+        FakePaidPage("Unknown UI", available_models=models),
+        target_model="5.6", target_effort="xhigh",
+    )
+    assert result == "Extra High"
+    assert page.model == "5.6 Extra High"
+    assert page.model_select_clicks == 1
 
 
 def test_explicit_nonfallback_model_fails_closed_when_missing():
@@ -445,6 +515,27 @@ def test_free_think_toggle_off_enables_think_automatically():
     assert result == "Think"
     assert page.pressed == "true"
     assert page.think_clicks == 1
+
+
+@pytest.mark.parametrize("pressed, clicks", [("false", 1), ("true", 0)])
+def test_free_think_only_endpoint_never_requires_paid_model_picker(pressed, clicks):
+    # G6 endpoint 9222 has only a Free Think toggle, but its saved endpoint
+    # preference can still be GPT-6 / xhigh from the generic config.
+    page = FakeFreeThinkPage(pressed=pressed)
+    client = ChatGPTPage(page)
+    client.model_effort_gate_required = True
+    client.target_model = "6"
+    client.target_effort = "xhigh"
+    client.allow_free_model_default = False
+    snapshot = owned()
+    client.assert_ownership = AsyncMockOwnership(snapshot)
+    result = asyncio.run(
+        client._ensure_selfrepair_model_effort_locked(snapshot, allow_change=True)
+    )
+    assert result == "Think"
+    assert page.think_clicks == clicks
+    assert page.pressed == "true"
+
 
 
 def test_free_think_toggle_disabled_or_draft_fails_closed():

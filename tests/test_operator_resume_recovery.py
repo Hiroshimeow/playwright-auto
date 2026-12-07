@@ -2112,7 +2112,7 @@ def test_resume_unresolved_native_branch_falls_back_to_role_restart_before_block
 
 
 @pytest.mark.parametrize("model_ready", [False, True])
-def test_resume_checks_model_before_declaring_a_blocked_request_ready(tmp_path: Path, model_ready):
+def test_resume_existing_online_tab_does_not_recheck_model(tmp_path: Path, model_ready):
     store, state, worker, path, hop, ledger, _ = _prepare_pristine_new_sending_record(
         tmp_path, task_id="task-resume-model-gate",
     )
@@ -2134,16 +2134,14 @@ def test_resume_checks_model_before_declaring_a_blocked_request_ready(tmp_path: 
     control = state["controls"][-1]
     asyncio.run(worker._recover_resume_control(state, control, actions))
 
-    client.verify_model_effort.assert_awaited_once()
+    # Whether the old picker would have succeeded is irrelevant: route to an
+    # online tab must not open or verify model at each Resume/Send.
+    client.verify_model_effort.assert_not_awaited()
     assert ledger.get(request_id) == record_before
     assert _active_hop(state)["request_id"] == request_id
-    if model_ready:
-        assert control["status"] == "applied"
-        assert state["status"] == "RUNNING"
-    else:
-        assert control["status"] == "recovery_required"
-        assert state["block_code"] == "model_verification_blocked"
-        assert state["status"] == "BLOCKED"
+    assert control["status"] == "applied"
+    assert state["status"] == "RUNNING"
+    assert state["block_code"] is None
 
 
 def test_resume_reacquires_lost_bootstrap_role_for_pristine_new_request(tmp_path: Path):
