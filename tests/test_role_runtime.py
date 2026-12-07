@@ -534,7 +534,7 @@ def test_bound_assistant_rejects_incompatible_reuse_of_persisted_message_node():
     assert result.reason == "incompatible_bound_assistant_identity"
 
 
-def test_duplicate_bound_assistant_message_identity_blocks_explicitly():
+def test_duplicate_bound_assistant_message_nodes_wait_for_stability_then_accept_latest():
     wait = {}
     first = snapshot(messages=(
         MessageSnapshot("user", "original-user", "original-turn", "original task", ()),
@@ -551,11 +551,13 @@ def test_duplicate_bound_assistant_message_identity_blocks_explicitly():
     ))
     result = step(duplicated, wait, 1)
 
-    assert result.action is Action.BLOCK
-    assert result.reason == "duplicate_bound_assistant_identity"
+    assert (result.action, result.reason) == (Action.WAIT, "result_stability")
+    stable = step(duplicated, wait, 6)
+    assert stable.action is Action.ACCEPT
+    assert stable.response.text == "two"
 
 
-def test_duplicate_bound_logical_turn_blocks_even_with_distinct_message_nodes():
+def test_duplicate_bound_logical_turn_waits_for_stability_then_accepts_latest():
     wait = {}
     first = snapshot(messages=(
         MessageSnapshot("user", "original-user", "original-turn", "original task", ()),
@@ -572,8 +574,10 @@ def test_duplicate_bound_logical_turn_blocks_even_with_distinct_message_nodes():
     ))
     result = step(duplicated, wait, 1)
 
-    assert result.action is Action.BLOCK
-    assert result.reason == "duplicate_bound_assistant_identity"
+    assert (result.action, result.reason) == (Action.WAIT, "result_stability")
+    stable = step(duplicated, wait, 6)
+    assert stable.action is Action.ACCEPT
+    assert stable.response.text == "two"
 
 
 def test_duplicate_receipt_user_identity_blocks():

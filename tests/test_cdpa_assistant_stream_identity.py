@@ -97,13 +97,43 @@ def test_virtualized_original_user_still_recognizes_new_human_steering():
     assert (answer, error) == (STEER_FINAL, None)
 
 
-def test_bound_duplicate_identity_is_still_rejected():
-    duplicate = MessageSnapshot("assistant", PART.message_id, PART.turn_id, "duplicate", ())
+def test_duplicate_dom_nodes_for_bound_message_choose_latest_without_blocking():
+    duplicate = MessageSnapshot("assistant", PART.message_id, PART.turn_id, "final", ())
     answer, error = bound_assistant_for_receipt(
         (USER, PART, duplicate), receipt(),
         assistant_message_id=PART.message_id,
         assistant_turn_id=PART.turn_id,
         allow_user_steering=True,
     )
+    assert (answer, error) == (duplicate, None)
+
+
+def test_multiple_substantive_nodes_in_bound_turn_choose_latest():
+    final = MessageSnapshot("assistant", "a-final-same-turn", PART.turn_id, "Final answer", ("copy-turn-action-button",))
+    answer, error = bound_assistant_for_receipt(
+        (USER, PART, final), receipt(),
+        assistant_message_id=PART.message_id,
+        assistant_turn_id=PART.turn_id,
+    )
+    assert (answer, error) == (final, None)
+
+
+def test_bound_message_identity_with_conflicting_turn_remains_blocked():
+    conflict = MessageSnapshot("assistant", PART.message_id, "other-turn", "foreign response", ())
+    answer, error = bound_assistant_for_receipt(
+        (USER, conflict), receipt(),
+        assistant_message_id=PART.message_id,
+        assistant_turn_id=PART.turn_id,
+    )
     assert answer is None
-    assert error == "duplicate_bound_assistant_identity"
+    assert error == "incompatible_bound_assistant_identity"
+
+
+def test_bound_message_without_turn_accepts_duplicate_render_nodes():
+    first = MessageSnapshot("assistant", PART.message_id, "", "partial", ())
+    final = MessageSnapshot("assistant", PART.message_id, "", "final", ())
+    answer, error = bound_assistant_for_receipt(
+        (USER, first, final), receipt(),
+        assistant_message_id=PART.message_id,
+    )
+    assert (answer, error) == (final, None)

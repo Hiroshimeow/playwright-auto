@@ -612,50 +612,46 @@ def bound_assistant_for_receipt(
                     candidates[-1],
                 ), None
 
-    # After the first exact U->A bind, persisted assistant identity is the
-    # operation authority. The receipt user may be virtualized out, and a
-    # renderer remount may replace message nodes while preserving the logical
-    # turn. Later conversation turns therefore do not participate in rebinding.
+    # The persisted identity is a logical assistant turn. ChatGPT may render
+    # several substantive assistant nodes in that same turn (stream chunks,
+    # analysis/final segments, remounts). They are not duplicate Sends.
     if bound_turn_id:
         exact_message_matches = [
-            message
-            for message in messages
+            message for message in messages
             if message.role == "assistant"
             and bound_message_id
             and message.message_id == bound_message_id
         ]
-        if len(exact_message_matches) > 1:
-            return None, "duplicate_bound_assistant_identity"
-        if exact_message_matches and exact_message_matches[0].turn_id != bound_turn_id:
+        if any(
+            message.turn_id and message.turn_id != bound_turn_id
+            for message in exact_message_matches
+        ):
             return None, "incompatible_bound_assistant_identity"
 
         matches = [
-            message
-            for message in messages
+            message for message in messages
             if message.role == "assistant" and message.turn_id == bound_turn_id
+        ]
+        if not matches:
+            return (exact_message_matches[-1], None) if exact_message_matches else (None, None)
+        substantive = [
+            message for message in matches
+            if message.text.strip() or message.image_count or message.actions
+        ]
+        return (substantive[-1] if substantive else matches[-1]), None
+
+    if bound_message_id:
+        matches = [
+            message for message in messages
+            if message.role == "assistant" and message.message_id == bound_message_id
         ]
         if not matches:
             return None, None
         substantive = [
-            message
-            for message in matches
+            message for message in matches
             if message.text.strip() or message.image_count or message.actions
         ]
-        if len(substantive) > 1:
-            return None, "duplicate_bound_assistant_identity"
-        if substantive:
-            return substantive[0], None
-        return matches[-1], None
-
-    if bound_message_id:
-        matches = [
-            message
-            for message in messages
-            if message.role == "assistant" and message.message_id == bound_message_id
-        ]
-        if len(matches) > 1:
-            return None, "duplicate_bound_assistant_identity"
-        return (matches[0], None) if matches else (None, None)
+        return (substantive[-1] if substantive else matches[-1]), None
 
     # Initial binding still requires the exact accepted user to be rendered.
     user_matches = _receipt_user_matches(messages, receipt)
