@@ -82,7 +82,8 @@
   "repositories": {
     "allowed_roots": [
       "E:\\git-project",
-      "E:\\FPT"
+      "E:\\FPT",
+      "C:\\Users\\DuongNH66\\Desktop\\git\\cdpa-develop"
     ]
   }
 }
