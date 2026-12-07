@@ -568,10 +568,10 @@ def bound_assistant_for_receipt(
         if len(user_matches) > 1:
             return None, "duplicate_receipt_user_identity"
         anchor_index = user_matches[0] if user_matches else None
+        steered = False
         if anchor_index is None:
-            # The accepted user can be virtualized out after a rerender. A user
-            # that is not part of the pre-Send baseline is then an operator
-            # continuation and becomes the new response anchor.
+            # The accepted user may disappear on a rerender. A post-Send
+            # human message becomes the new anchor without altering the receipt.
             post_baseline_users = [
                 index
                 for index, message in enumerate(messages)
@@ -585,36 +585,32 @@ def bound_assistant_for_receipt(
             ]
             if post_baseline_users:
                 anchor_index = post_baseline_users[-1]
+                steered = True
         if anchor_index is not None:
-            first_identity = ""
-            candidates: list[MessageSnapshot] = []
-            for message in messages[anchor_index + 1 :]:
-                if message.role == "user":
-                    # User input inside an active task is valid steering. Follow
-                    # the latest human turn instead of treating it as ownership
-                    # loss, while keeping the original Send receipt immutable.
-                    first_identity = ""
-                    candidates = []
-                    continue
-                if message.role != "assistant":
-                    continue
-                identity = message.turn_id or message.message_id
-                if (
-                    identity in receipt.baseline.assistant_turn_ids
-                    or identity in receipt.baseline.logical_turn_ids
-                ):
-                    continue
-                if not first_identity:
-                    first_identity = identity
-                elif identity != first_identity:
-                    return None, "conflicting_unbound_assistant_identity"
-                candidates.append(message)
-            if not candidates:
-                return None, None
-            return next(
-                (message for message in reversed(candidates) if message.text.strip()),
-                candidates[-1],
-            ), None
+            # A later human turn explicitly steers the in-progress task.
+            # Otherwise preserve an already-bound assistant response instead
+            # of rebinding it to a different DOM node during streaming.
+            for index in range(anchor_index + 1, len(messages)):
+                if messages[index].role == "user":
+                    anchor_index = index
+                    steered = True
+            if steered or not (bound_turn_id or bound_message_id):
+                candidates = [
+                    message for message in messages[anchor_index + 1 :]
+                    if message.role == "assistant"
+                    and (message.turn_id or message.message_id)
+                    not in receipt.baseline.assistant_turn_ids
+                    and (message.turn_id or message.message_id)
+                    not in receipt.baseline.logical_turn_ids
+                ]
+                if not candidates:
+                    return None, None
+                # Multiple DOM/turn nodes may represent the same streaming
+                # response. They are not evidence of a second Send.
+                return next(
+                    (message for message in reversed(candidates) if message.text.strip()),
+                    candidates[-1],
+                ), None
 
     # After the first exact U->A bind, persisted assistant identity is the
     # operation authority. The receipt user may be virtualized out, and a
@@ -668,11 +664,10 @@ def bound_assistant_for_receipt(
     if not user_matches:
         return None, None
 
-    first_identity = ""
     candidates: list[MessageSnapshot] = []
     for message in messages[user_matches[0] + 1 :]:
         if message.role == "user":
-            if not first_identity:
+            if not candidates:
                 return None, "foreign_user_before_bound_assistant"
             break
         if message.role != "assistant":
@@ -683,10 +678,6 @@ def bound_assistant_for_receipt(
             or identity in receipt.baseline.logical_turn_ids
         ):
             continue
-        if not first_identity:
-            first_identity = identity
-        elif identity != first_identity:
-            return None, "conflicting_unbound_assistant_identity"
         candidates.append(message)
 
     if not candidates:
