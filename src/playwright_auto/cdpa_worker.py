@@ -2758,6 +2758,21 @@ class CDPAWorker:
             return
         if role_record.get("model_setup") == key:
             return
+        # A recovered tab may already contain an accepted or prepared user
+        # draft. It is no longer a blank opening surface. Never open a model
+        # menu over that content: normal Send provenance handles the draft.
+        inspect_owned = getattr(client, "assert_ownership", None)
+        if callable(inspect_owned):
+            snapshot = await inspect_owned()
+            if (
+                str(getattr(snapshot, "composer_text", "") or "").strip()
+                or bool(getattr(snapshot, "attachment_markers", ()))
+                or bool(getattr(snapshot, "stop_visible", False))
+            ):
+                role_record["model_setup"] = key
+                role_record["model_setup_provenance"] = "online_content_no_check"
+                role_record.pop("model_setup_pending", None)
+                return
         ensure = getattr(client, "ensure_model_effort", None)
         if not callable(ensure):
             raise ModelVerificationError(

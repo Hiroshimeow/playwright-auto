@@ -131,6 +131,24 @@ def test_new_tab_reinitializes_but_new_chat_on_online_tab_does_not(tmp_path):
     assert state["roles"]["PLAN"]["model_setup_provenance"] == "selected_on_open"
 
 
+def test_reopened_tab_with_prepared_draft_never_opens_model_menu(tmp_path):
+    worker, state = worker_and_state(tmp_path)
+    # The previous worker left a draft in this owned tab. Resume may reopen
+    # its browser wrapper, but changing a model now risks losing that draft.
+    page = acquired("tab-with-draft", created=True, ready=False)
+    page.client.assert_ownership = AsyncMock(return_value=SimpleNamespace(
+        composer_text="exact prepared task prompt",
+        attachment_markers=(),
+        stop_visible=False,
+    ))
+    worker._record_acquired(state, "PLAN", page)
+    asyncio.run(worker._initialize_model_on_open(state, "PLAN", page))
+    page.client.assert_ownership.assert_awaited_once()
+    page.client.ensure_model_effort.assert_not_awaited()
+    assert state["roles"]["PLAN"]["model_setup_provenance"] == "online_content_no_check"
+    assert "model_setup_pending" not in state["roles"]["PLAN"]
+
+
 def test_failure_before_prompt_never_marks_model_as_ready(tmp_path):
     worker, state = worker_and_state(tmp_path)
     bad = acquired("tab-1", ready=False)
