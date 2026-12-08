@@ -20,7 +20,7 @@
   ],
   "browser": {
     "cdp_url": "http://127.0.0.1:9222",
-    "workspace_timeout_seconds": 15,
+    "workspace_timeout_seconds": 60,
     "model_effort_gate_required": true,
     "default_model": "6",
     "default_thinking_effort": "xhigh"
