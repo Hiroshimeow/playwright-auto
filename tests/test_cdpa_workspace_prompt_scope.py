@@ -12,7 +12,7 @@ def test_nested_workspace_report_does_not_resolve_from_parent_git_root(tmp_path)
     kwargs.update(workspace=str(nested), expected_report_path=".plan/alpha/PLAN_turn1_task-1.md")
     prompt = PromptBuilder(config).build(**kwargs).text
     assert str(nested / ".plan/alpha/PLAN_turn1_task-1.md") in prompt
-    assert f"Workspace: {nested} (resolve relative report paths here)" in prompt
+    assert f"Work dir: {nested}" in prompt
 
 
 def test_remote_windows_workspace_report_is_unambiguous_on_any_worker_host(tmp_path):
@@ -21,6 +21,22 @@ def test_remote_windows_workspace_report_is_unambiguous_on_any_worker_host(tmp_p
     kwargs.update(workspace=r"E:\work\nested", expected_report_path=".plan/alpha/PLAN_turn1_task-1.md")
     prompt = PromptBuilder(config).build(**kwargs).text
     assert str(PureWindowsPath(r"E:\work\nested\.plan\alpha\PLAN_turn1_task-1.md")) in prompt
+
+
+def test_normal_role_prompt_uses_readable_routes_not_machine_declared_aliases(tmp_path):
+    import asyncio
+    from playwright_auto.cdpa_worker import _active_hop
+    from test_cdpa_worker import setup_task, FakeActions
+
+    _config, _store, state, worker = setup_task(tmp_path)
+    hop = _active_hop(state)
+    asyncio.run(worker._pre_send(state, hop, FakeActions()))
+
+    prompt = hop["prompt"]
+    assert "ROUTE_CONTRACT" not in prompt
+    assert "declared_1" not in prompt
+    assert "Choose the next role" in prompt
+    assert "CDPA validates" in prompt
 
 
 def test_report_repair_repeats_exact_workspace_destination(tmp_path):

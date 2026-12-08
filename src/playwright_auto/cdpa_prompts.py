@@ -48,6 +48,25 @@ class PromptBuilder:
         except ValueError:
             return str(self.config.plans_root)
 
+    @staticmethod
+    def _readable_task_goal(goal: str) -> str:
+        """Repair high-confidence legacy UTF-8 mojibake in rendered prompts only."""
+        markers = ("Ã", "áº", "á»", "â€")
+        result: list[str] = []
+        for line in goal.splitlines(keepends=True):
+            if not any(marker in line for marker in markers):
+                result.append(line)
+                continue
+            try:
+                fixed = line.encode("cp1252").decode("utf-8")
+            except UnicodeError:
+                result.append(line)
+                continue
+            before = sum(line.count(marker) for marker in markers)
+            after = sum(fixed.count(marker) for marker in markers)
+            result.append(fixed if after < before and "�" not in fixed else line)
+        return "".join(result)
+
     def naming_rule(self) -> str:
         return f"{self._plans_prefix()}/<team>/<ROLE>_turn<N>.md"
 
@@ -109,13 +128,13 @@ class PromptBuilder:
                 + '"}'
             )
         guide += (
-            "\nOptional: add `summary` with a short explanation (tiếng Việt được). "
-            "Mention completed work and any blocker. Other keys are ignored; "
-            "`route` decides routing and the worker verifies the report."
+            "\nChoose the next role from allowed routes using evidence, not a fixed "
+            "sequence. CDPA validates your route and report."
+            "\nOptional `summary` (tiếng Việt được): work done and blocker."
         )
         if "PAUSE" in routes:
             guide += (
-                "\nPAUSE requires an external/manual prerequisite that needs user input or approval. "
+                "\nPAUSE requires an external/manual prerequisite. "
                 "Record `block_code` and `resume_condition` in the report."
             )
         return guide
@@ -140,9 +159,9 @@ class PromptBuilder:
     @staticmethod
     def _report_footer_instruction(result_key: str) -> str:
         return (
-            "When the report is complete, place the same route JSON shown below on its final line, "
-            f"prefixed with `{REPORT_RESULT_LABEL} {result_key}: `. "
-            "Choose one route and write this line only after the report is ready for handoff."
+            "End the completed report with one line: "
+            f"`{REPORT_RESULT_LABEL} {result_key}: <route JSON>`. "
+            "Choose one permitted route after writing evidence."
         )
 
     @staticmethod
@@ -168,23 +187,18 @@ class PromptBuilder:
         if source_physical_role and str(source_physical_role).strip() == str(physical_role).strip():
             continuation = " Continue from the handoff; do not restate prior work."
         directive = (
-            "Finish this role's work before routing."
-            + continuation
-            + (" If unfinished, continue this turn." if allow_self_route
-               else " If unfinished, continue this turn; do not route to yourself.")
-            + " Save evidence and the next role's exact action and how to verify it in the report."
-            + " If the same issue returns, state what changed or what action or decision could move it forward."
-            + " Route counts are historical, not deadlines. Do not claim DONE with open acceptance items."
+            "Finish this role's work before routing." + continuation
+            + " If unfinished, continue this turn."
+            + ("" if allow_self_route else " Do not route to yourself.")
+            + " Report evidence, blocker, next action and how to verify."
+            + " Route counts are not deadlines; do not claim DONE without acceptance."
         )
         if normalized == "PLAN":
-            directive += " When assigning work, give the next role an implementable scope and explicit acceptance checks."
+            directive += " Delegate a scoped action and acceptance checks."
         elif normalized == "DEV":
-            directive += " Before handing off, run the applicable checks and report what passed and what still needs verification."
+            directive += " Run applicable checks and record actual results."
         elif normalized in {"TEST", "REVIEW", "AUDIT"}:
-            directive += (
-                " Send work back for implementation only for an unresolved acceptance blocker."
-                " Cite the failed criterion and evidence, the specific correction needed, and how to verify it."
-            )
+            directive += " Return to DEV only with a reproduced blocker and clear verification."
         if closing_role is not None:
             closer = validate_workflow_route_key(closing_role)
             if normalized == closer:
@@ -249,21 +263,24 @@ class PromptBuilder:
             f"ROLE\nYou are {role} for the team {str(team).strip()} | {str(task_id).strip()}:",
             f"Turn: {turn_number}",
             f"Work dir: {str(workspace).strip()}",
-            f"Workspace: {str(workspace).strip()} (resolve relative report paths here)",
             "Read AGENTS.md in this work dir before editing, if present.",
         ]
         sections = ["\n".join(context)]
         if turn_number <= 1:
-            sections.append("GOAL (THIS TURN)\nGoal: " + original_goal)
+            sections.append("GOAL (THIS TURN)\nGoal: " + self._readable_task_goal(original_goal))
         else:
             sections.append("GOAL (THIS TURN)\nContinue the bounded work in the preceding handoff.")
-        sections.append(
-            "STATE & EVIDENCE\nHandoff: " + handoff
-            + ("\nRECOVERY_CONTEXT\n" + str(bounded_context).strip() if bounded_context else "")
-        )
-        sections.append("REQUIREMENTS")
+        initial_intake = handoff.startswith("Initial task intake; no prior role handoff.")
+        if not initial_intake or bounded_context:
+            evidence = []
+            if not initial_intake:
+                evidence.append("Handoff: " + handoff)
+            if bounded_context:
+                evidence.append("RECOVERY_CONTEXT\n" + str(bounded_context).strip())
+            sections.append("STATE & EVIDENCE\n" + "\n".join(evidence))
         custom_constructor_included = False
         if turn_number <= 1:
+            sections.append("REQUIREMENTS")
             skill_guidance = (
                 "Discover, load, and use the relevant skills for this responsibility."
             )
@@ -276,17 +293,12 @@ class PromptBuilder:
                 sections.append(skill_guidance)
         sections.append(
             "HARD CONSTRAINTS\n"
-            "- Follow the current task and existing user-approved procedures; "
-            "there is no blanket ban on operational actions. Git commit is allowed "
-            "under the task's commit policy. Browser/CDP operations, push, and "
-            "worker reload are allowed when explicitly required and authorized "
-            "by this task or an approved procedure. Verify the exact device/profile, "
-            "repository/branch, and service before acting.\n"
-            "- Otherwise leave external systems unchanged. Preserve unrelated dirty "
-            "files; do not reset/stash, switch branches, or alter other tasks' work "
-            "without authorization.\n"
-            "- Never replay an accepted or ambiguous Send or external side effect. "
-            "Do not invent missing prerequisites."
+            "- Browser/CDP, commit, push or reload only when authorized by the "
+            "task or approved procedure; verify device, repo and service.\n"
+            "- Preserve unrelated dirty files. No reset/stash, branch switch "
+            "or cross-task edits without approval.\n"
+            "- Never replay accepted or ambiguous Send or external effects; "
+            "never invent missing prerequisites."
         )
         sections.append(
             "VERIFICATION\n"
@@ -348,7 +360,7 @@ class PromptBuilder:
                 )
             if operator_resume_reason is not None and not normalized_repair_error:
                 if normalized_goal and not temporary_context:
-                    sections.append(f"GOAL: {normalized_goal}")
+                    sections.append("GOAL: " + self._readable_task_goal(normalized_goal))
                 resume_context = (
                     "OPERATOR RESUME FOR THIS TURN\n"
                     "The operator explicitly resumed this task. This is a new substantive work turn. "

@@ -571,9 +571,9 @@ def test_repeated_team_turn_prompt_requires_an_actionable_handoff(tmp_path: Path
         handoff=".plan/alpha/alpha-dev_turn3_task-a.md",
     )).text
 
-    assert "the next role's exact action and how to verify it" in prompt
-    assert "If the same issue returns" in prompt
-    assert "what changed or what action or decision could move it forward" in prompt
+    assert "next action and how to verify" in prompt
+    assert "Report evidence, blocker" in prompt
+    assert "how to verify" in prompt
     assert "Handoff: .plan/alpha/alpha-dev_turn3_task-a.md" in prompt
     assert "PAUSE requires an external/manual prerequisite" in prompt
     assert "`block_code` and `resume_condition` in the report" in prompt
@@ -583,11 +583,11 @@ def test_repeated_team_turn_prompt_requires_an_actionable_handoff(tmp_path: Path
 @pytest.mark.parametrize(
     ("role", "turn", "required_guidance"),
     [
-        ("PLAN", 1, "an implementable scope and explicit acceptance checks"),
-        ("DEV", 2, "what passed and what still needs verification"),
-        ("TEST", 2, "an unresolved acceptance blocker"),
-        ("REVIEW", 2, "an unresolved acceptance blocker"),
-        ("AUDIT", 2, "an unresolved acceptance blocker"),
+        ("PLAN", 1, "Delegate a scoped action and acceptance checks."),
+        ("DEV", 2, "Run applicable checks and record actual results."),
+        ("TEST", 2, "Return to DEV only with a reproduced blocker"),
+        ("REVIEW", 2, "Return to DEV only with a reproduced blocker"),
+        ("AUDIT", 2, "Return to DEV only with a reproduced blocker"),
     ],
 )
 def test_team_prompt_sets_role_specific_handoff_criteria(tmp_path, role, turn, required_guidance):
@@ -622,7 +622,7 @@ def test_same_role_continuation_prompt_rejects_report_only_turn(tmp_path: Path):
 
     assert "Continue from the handoff; do not restate prior work." in prompt
     assert "Goal:" not in prompt
-    assert "Save evidence and the next role\'s exact action and how to verify it" in prompt
+    assert "Report evidence, blocker, next action and how to verify." in prompt
     assert "DONE authority belongs to PLAN" in prompt
 
 

@@ -36,6 +36,41 @@ def test_file_report_prompt_uses_compact_role_scoped_sections_without_campaign_n
     assert "assistant reply" in prompt.lower()
 
 
+def test_initial_role_prompt_omits_duplicate_workspace_and_empty_handoff(tmp_path: Path) -> None:
+    config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
+    kwargs = _prompt_kwargs(config, tmp_path)
+    kwargs.update(
+        goal="Implement a single fix and verify it.",
+        handoff="Initial task intake; no prior role handoff.",
+        report_result_key="key",
+    )
+    prompt = PromptBuilder(config).build(**kwargs).text
+    assert f"Work dir: {tmp_path}" in prompt
+    assert "Workspace: " not in prompt
+    assert "Handoff: Initial task intake" not in prompt
+    assert "STATE & EVIDENCE" not in prompt
+    assert "GOAL (THIS TURN)" in prompt
+
+
+def test_prompt_repairs_legacy_utf8_mojibake_without_mangling_valid_vietnamese(tmp_path: Path) -> None:
+    config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
+    broken = "náº¿u cÃ´ng viá»‡c hoÃ n thÃ nh"
+    kwargs = _prompt_kwargs(config, tmp_path)
+    kwargs.update(
+        goal=f"Run task. {broken}. Keep E:\\git-project\\cdpa. Done.",
+        report_result_key="report-key",
+    )
+    prompt = PromptBuilder(config).build(**kwargs).text
+    assert "nếu công việc hoàn thành" in prompt
+    assert broken not in prompt
+    assert "E:\\git-project\\cdpa" in prompt
+
+    valid = "Nhiệm vụ hoàn thành; chỉ kiểm thử."
+    kwargs["goal"] = valid
+    correct_prompt = PromptBuilder(config).build(**kwargs).text
+    assert valid in correct_prompt
+
+
 def test_operative_constraints_allow_task_authorized_browser_git_and_reload(tmp_path: Path) -> None:
     config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
     kwargs = _prompt_kwargs(config, tmp_path)

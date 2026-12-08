@@ -116,8 +116,6 @@ def test_normal_role_prompt_explains_historical_route_counts(tmp_path: Path, tur
         turn=turn, allowed_routes=("PLAN", "REVIEW", "PAUSE"),
         handoff=".plan/alpha/alpha-plan.md",
     )).text
-    assert "route_seq counts past role transitions" in prompt
-    assert "max_routes is historical metadata, not an enforced cap" in prompt
-    assert "Do not hand off or stop solely because these counts meet" in prompt
+    assert "Route counts are not deadlines" in prompt
     assert '"route":"PLAN|REVIEW|PAUSE"' in prompt
-    assert prompt.endswith("DONE authority belongs to PLAN; semantic completion returns control to that closing role.")
+    assert "DONE authority belongs to PLAN; semantic completion returns control to that closing role." in prompt

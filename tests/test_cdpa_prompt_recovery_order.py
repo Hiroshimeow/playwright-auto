@@ -30,8 +30,8 @@ def test_recovery_snapshot_precedes_delivery_and_final_directive(tmp_path):
     prompt = str(hop["prompt"])
     assert "RECOVERY_SNAPSHOT" in prompt
     assert prompt.index("RECOVERY_SNAPSHOT") < prompt.index("REPORT")
-    assert prompt.index("RECOVERY_SNAPSHOT") < prompt.index("Complete substantive work before returning a route.")
-    assert prompt.endswith(
+    assert prompt.index("RECOVERY_SNAPSHOT") < prompt.index("Finish this role's work before routing.")
+    assert prompt.index(
         "This is the closing role; DONE is available only when acceptance is satisfied."
-    )
+    ) < prompt.index("REPORT & ROUTE")
     assert _active_hop(state)["request_id"] == hop["request_id"]

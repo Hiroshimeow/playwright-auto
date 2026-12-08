@@ -7831,15 +7831,6 @@ class CDPAWorker:
                 # Legacy persisted fresh fallbacks may still contain executable context.
                 # Keep donor/endpoint audit evidence, never re-inject abandoned instructions.
                 recovery_metadata.pop("prewarm_context", None)
-        if route_contract is not None and hop.get("kind") != "report_repair":
-            contract_context = "ROUTE_CONTRACT\n" + "\n".join(
-                route_contract.prompt_route_lines()
-            )
-            bounded_context = (
-                bounded_context + "\n\n" + contract_context
-                if bounded_context
-                else contract_context
-            )
         report_result_key = (
             self._prepare_report_result(state, hop, expected)
             if hop.get("kind") != "route_repair"

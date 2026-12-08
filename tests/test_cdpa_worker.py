@@ -1503,21 +1503,16 @@ def test_pre_send_lazily_acquires_only_plan_with_compact_prompt(tmp_path: Path):
     asyncio.run(worker._pre_send(state, hop, FakeActions()))
 
     assert hop["state"] == "sending"
-    assert hop["expected_report_path"] == ".plan/alpha/alpha-plan_turn1_task-a.md"
+    assert hop["expected_report_path"] == ".plan/alpha/PLAN_turn1.md"
     assert hop["prompt"].count("Constructor for PLAN") == 1
-    assert "Before replying, write a non-empty report to exactly: .plan/alpha/alpha-plan_turn1_task-a.md" in hop["prompt"]
-    assert '"handoff":".plan/alpha/alpha-plan_turn1_task-a.md"' in hop["prompt"]
+    assert "Before replying, write a non-empty report to exactly: .plan/alpha/PLAN_turn1.md" in hop["prompt"]
+    assert "The verified report file is the ONLY route authority" in hop["prompt"]
     assert ".plan/<team>/<physical-role>_turn<N>_<task-id>.md" not in hop["prompt"]
-    assert hop["prompt"].startswith("You are PLAN for the team alpha | task-a:")
-    assert f"Turn: 1\nWorkspace: {tmp_path}" in hop["prompt"]
+    assert hop["prompt"].startswith("ROLE\nYou are PLAN for the team alpha | task-a:")
+    assert f"Turn: 1\nWork dir: {tmp_path}" in hop["prompt"]
     assert "Goal: Implement exact production behavior" in hop["prompt"]
-    assert "Handoff: Initial task intake; no prior role handoff." in hop["prompt"]
-    route_contract = next(
-        json.loads(line)["route"]
-        for line in hop["prompt"].splitlines()
-        if line.startswith('{"route":')
-    )
-    assert route_contract.split("|") == ["DEV", "TEST", "REVIEW", "AUDIT", "PAUSE", "DONE"]
+    assert "Initial task intake; no prior role handoff." not in hop["prompt"]
+    assert '{"route":"DEV|TEST|REVIEW|AUDIT|PAUSE|DONE"}' in hop["prompt"]
     assert "PAUSE requires an external/manual prerequisite" in hop["prompt"]
     assert state["roles"]["PLAN"]["page_id"] == "page-alpha-plan"
     assert state["roles"]["DEV"]["status"] == "unallocated"
@@ -1573,7 +1568,7 @@ def test_pre_send_first_role_uses_bootstrap_once_and_keeps_full_prompt(tmp_path:
     assert state["roles"]["PLAN"]["context_source"] == "bootstrap_donor"
     assert state["roles"]["PLAN"]["conversation_generation"] == 1
     assert "Constructor for PLAN" in first["prompt"]
-    assert "Return exactly one valid JSON object" in first["prompt"]
+    assert "The verified report file is the ONLY route authority" in first["prompt"]
 
     plan_turn2 = worker._append_hop(
         state, source_role="REVIEW", target_role="PLAN", handoff="return to plan"
@@ -1789,19 +1784,13 @@ def test_pre_send_limits_allowed_routes_to_selected_workflow_roles(tmp_path: Pat
 
     asyncio.run(worker._pre_send(state, hop, FakeActions()))
 
-    report_path = ".plan/alpha/alpha-plan_turn1_task-a.md"
-    route_contract = next(
-        json.loads(line)["route"]
-        for line in hop["prompt"].splitlines()
-        if line.startswith('{"route":')
-    )
-
-    assert route_contract.split("|") == ["REVIEW", "PAUSE", "DONE"]
+    report_path = ".plan/alpha/PLAN_turn1.md"
+    assert '{"route":"REVIEW|PAUSE|DONE"}' in hop["prompt"]
     assert "PAUSE requires an external/manual prerequisite" in hop["prompt"]
     assert hop["prompt"].count("Constructor for PLAN") == 1
     assert f"Before replying, write a non-empty report to exactly: {report_path}" in hop["prompt"]
-    assert f'"handoff":"{report_path}"' in hop["prompt"]
-    assert "Handoff: Initial task intake; no prior role handoff." in hop["prompt"]
+    assert "The verified report file is the ONLY route authority" in hop["prompt"]
+    assert "Initial task intake; no prior role handoff." not in hop["prompt"]
     assert ".plan/<team>/<physical-role>_turn<N>_<task-id>.md" not in hop["prompt"]
     assert list(state["roles"]) == ["PLAN", "REVIEW"]
 
@@ -1817,7 +1806,7 @@ def test_normal_cdpa_send_keeps_transport_identity_out_of_actual_payload(tmp_pat
     record = RequestLedger(hop["ledger_path"]).get(hop["request_id"])
     assert client.send_calls == [hop["prompt"]]
     assert client.send_timeout_ms == [None]
-    assert client.send_calls[0].startswith("You are PLAN for the team alpha | task-a:")
+    assert client.send_calls[0].startswith("ROLE\nYou are PLAN for the team alpha | task-a:")
     assert hop["receipt"]["prompt"] == hop["prompt"]
     assert record is not None
     assert record.rendered_prompt == hop["prompt"]

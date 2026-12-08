@@ -39,16 +39,16 @@ def test_first_turn_normal_prompt_is_goal_route_report_only(tmp_path: Path):
         conversation_generation=0,
     ).text
 
-    assert prompt.startswith("You are PLAN for the team alpha | task-first-turn:")
+    assert prompt.startswith("ROLE\nYou are PLAN for the team alpha | task-first-turn:")
     assert "Goal: Implement the compact prompt contract." in prompt
-    assert "Handoff: Initial task intake; no prior role handoff." in prompt
+    assert "Initial task intake; no prior role handoff." not in prompt
     assert "Before replying, write a non-empty report to exactly: .plan/alpha/alpha-plan_turn1_task-first-turn.md" in prompt
     assert '"handoff":".plan/alpha/alpha-plan_turn1_task-first-turn.md"' in prompt
     assert "REPOSITORY_SKILLS" not in prompt
     assert "Constructor for PLAN" not in prompt
     assert "TEST_BASE_CONTEXT" not in prompt
     assert "Establish the root cause before changing or judging code" not in prompt
-    assert "Confirm the exact report exists on disk before closure; if work or checklist items remain, spawn a new CDPA team and confirm it is running before choosing DONE." in prompt
+    assert "CDPA validates your route and report." in prompt
     assert len(prompt) <= 2200
 
 
@@ -176,7 +176,7 @@ def test_later_normal_prompt_is_human_first_and_compact(tmp_path: Path):
         conversation_generation=0,
     ).text
 
-    assert prompt.startswith("You are DEV for the team alpha | task-compact:")
+    assert prompt.startswith("ROLE\nYou are DEV for the team alpha | task-compact:")
     assert len(prompt) <= 1800
     assert "Goal:" not in prompt
     assert long_goal not in prompt
@@ -196,7 +196,7 @@ def test_later_normal_prompt_is_human_first_and_compact(tmp_path: Path):
     assert "PAUSE is exceptional:" not in prompt
     assert "use only tools authorized" not in prompt
     assert prompt.count('{"route":"') == 1
-    assert prompt.endswith(FINAL_DIRECTIVE)
+    assert FINAL_DIRECTIVE in prompt
 
 
 def test_followup_plan_prompt_has_late_explicit_closure_cue(tmp_path: Path):
@@ -223,4 +223,4 @@ def test_followup_plan_prompt_has_late_explicit_closure_cue(tmp_path: Path):
     assert PLAN_CLOSURE_CUE in prompt
     assert prompt.count('{"route":"') == 1
     assert len(prompt) <= 3200
-    assert prompt.endswith(PLAN_CLOSURE_CUE)
+    assert prompt.index(PLAN_CLOSURE_CUE) < prompt.index("REPORT & ROUTE")
