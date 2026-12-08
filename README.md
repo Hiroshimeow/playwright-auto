@@ -77,6 +77,17 @@ This preserves task ID, endpoint, active hop, request ledger, conversation owner
 
 There is no public `--reuse-team` flow.
 
+For transient workflow `BLOCKED` states, the existing worker scheduler checks the exact
+saved report/Send evidence and queues at most **four worker-origin Resumes** for the
+same hop, at least **five minutes apart**. The timer is durable across worker
+restarts, never resends an accepted or ambiguous prompt, and stops when work
+resumes or the hop changes. A verified late report can be routed directly,
+without waiting for a browser restart. Cloudflare/CAPTCHA, login/MFA, model
+verification, budget/guard exhaustion, operator-required conditions, and
+unknown block codes remain **manual holds**. After four failed attempts, the
+task stays BLOCKED until an operator resolves it; no implicit Restart Role or
+fresh-conversation replacement occurs.
+
 ### Execution accounting
 
 Task list/detail projections expose `execution_budget` from the saved worker state: `epoch`, `limit`, `charged_hops`, `remaining_hops`, `limit_reached`, and `enforced_for`. The unit is charged hops, including repair and async-wake hops, not role transitions or the largest hop ID. An explicit budget renewal starts a new epoch; counts from previous epochs are not charged again. A missing or invalid saved budget is exposed as `null`; reading the API never creates or renews one.

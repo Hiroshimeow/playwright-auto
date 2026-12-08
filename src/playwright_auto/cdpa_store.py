@@ -63,6 +63,7 @@ from .cdpa_independent import (
 )
 from .cdpa_provider_runtime import ProviderRuntimeError, select_provider
 from .cdpa_role_policy import DEFAULT_MAX_ROUTES, RolePolicyError, build_role_policy, normalize_role_list
+from .cdpa_runtime_registry import blocked_auto_resume_check
 from .cdpa_routes import effective_report_mode, normalize_report_mode
 from .cdpa_safety import sanitize_text
 from .cdpa_store_common import TERMINAL, _validate_task_id, slugify, utc_now
@@ -6611,6 +6612,35 @@ class TaskStore(IndependentAgentStoreMixin):
                 state, reason=reason, external_command_id=external_command_id
             )
             self._record_external_command(state, external_command_id)
+            return state
+
+        return self.update(path, mutate)
+
+    def request_blocked_auto_resume(
+        self, path: str | Path, *, now: float,
+    ) -> dict[str, Any]:
+        """Atomically count one due worker recovery and queue the normal Resume.
+
+        Rechecks the BLOCKED episode under the manifest lock. No browser Send
+        occurs here, and operator-only guards remain enforced by Resume.
+        """
+        def mutate(state: dict[str, Any]) -> dict[str, Any]:
+            check = blocked_auto_resume_check(state, now)
+            if check is None or check[1] > now:
+                return state
+            history = state.get("blocked_auto_resume")
+            same_hop = isinstance(history, Mapping) and history.get("hop_id") == check[0]
+            attempts = int(history.get("attempts") or 0) if same_hop else 0
+            self._queue_resume(state, reason="Worker timed blocked recovery; verify exact report and Send ledger.")
+            control = state["controls"][-1]
+            control["origin"] = "worker"
+            control["auto_resume_attempt"] = attempts + 1
+            state["blocked_auto_resume"] = {
+                "blocked_at": state["blocked_at"],
+                "hop_id": check[0],
+                "attempts": attempts + 1,
+                "last_attempt_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            }
             return state
 
         return self.update(path, mutate)
