@@ -1,6 +1,8 @@
 """Model and thinking-effort gate tests for Paid pickers and Free Think tabs."""
 import asyncio
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -326,6 +328,58 @@ def test_compact_and_gpt_prefixed_model_labels_parse_consistently():
     ):
         assert _version_from_model_attr(raw) == expected
     assert parse_model_picker_label("Not Extra High") is None
+
+
+@pytest.mark.parametrize(
+    "visible_flags, expected_count",
+    [([False, True], 1), ([True, True], 2), ([False, False], 0)],
+)
+def test_dom_picker_counts_only_visible_model_buttons(visible_flags, expected_count):
+    from playwright_auto.chatgpt_model_gate import _READ_PICKER_DOM_JS
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the browser DOM reader")
+    program = """
+const vm = require('node:vm');
+const flags = FLAGS_JSON;
+const buttons = flags.map((visible, index) => ({
+  visible, innerText: index ? '6 Extra High' : 'Medium',
+  textContent: index ? '6 Extra High' : 'Medium',
+  getBoundingClientRect: () => ({
+    width: visible ? 136 : 0, height: visible ? 36 : 0,
+    left: 100, top: 100, right: visible ? 236 : 100, bottom: visible ? 136 : 100
+  }),
+  getAttribute: (name) => name === 'data-selected-reasoning-effort'
+    ? (index ? 'max' : 'medium') : 'false',
+  querySelector: () => ({
+    getAttribute: () => index ? 'gpt-6-thinking' : 'gpt-6-thinking'
+  }),
+  scrollIntoView: () => {}
+}));
+const document = {querySelectorAll: (s) =>
+  s === 'button[aria-label="Select ChatGPT model"]' ? buttons : []};
+const window = {
+  innerWidth: 1600, innerHeight: 900,
+  getComputedStyle: (b) => ({
+    visibility: b.visible ? 'visible' : 'hidden',
+    display: b.visible ? 'block' : 'none'
+  })
+};
+const result = vm.runInNewContext(EVAL_JSON, {document, window});
+console.log(JSON.stringify(result));
+""".replace("FLAGS_JSON", json.dumps(visible_flags)).replace(
+        "EVAL_JSON", json.dumps("(" + _READ_PICKER_DOM_JS + ")()")
+    )
+    result = subprocess.run(
+        [node, "-e", program], capture_output=True, text=True, check=True, timeout=10
+    )
+    data = json.loads(result.stdout)
+    assert data["count"] == expected_count
+    assert data["visible"] is (expected_count == 1)
+    if expected_count == 1:
+        assert data["text"] == "6 Extra High"
+        assert data["labelAttr"] == "gpt-6-thinking"
 
 
 def test_paid_picker_reads_selected_model_attribute_before_false_block():

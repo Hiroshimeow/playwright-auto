@@ -760,15 +760,15 @@ async def _read_open_model_radios(page: Any) -> tuple[list[ModelRadioOption], An
 
 
 _READ_PICKER_DOM_JS = """() => {
-  const btns = [...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')];
+  const btns = [...document.querySelectorAll('button[aria-label="Select ChatGPT model"]')].filter((btn) => {
+    const st = window.getComputedStyle(btn);
+    const rect = btn.getBoundingClientRect();
+    return st && st.visibility !== 'hidden' && st.visibility !== 'collapse'
+      && st.display !== 'none' && rect.width > 0 && rect.height > 0;
+  });
   if (btns.length !== 1) return {count: btns.length, visible: false};
   const btn = btns[0];
-  const st = window.getComputedStyle(btn);
-  if (!st || st.visibility === 'hidden' || st.visibility === 'collapse') {
-    return {count: 1, visible: false};
-  }
   let r = btn.getBoundingClientRect();
-  if (r.width <= 0 || r.height <= 0) return {count: 1, visible: false};
   if (r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth) {
     btn.scrollIntoView({block: 'nearest', inline: 'nearest'});
     r = btn.getBoundingClientRect();
