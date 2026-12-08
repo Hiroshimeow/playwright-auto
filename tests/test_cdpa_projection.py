@@ -146,6 +146,16 @@ def raw_task(tmp_path: Path) -> dict:
 
 
 
+def test_route_summary_is_visible_in_role_and_timeline_without_changing_route(tmp_path: Path):
+    raw = raw_task(tmp_path)
+    raw["hops"][0]["route_summary"] = "Đã kiểm thử, chờ người dùng phê duyệt."
+    raw["route_timeline"][0]["summary"] = raw["hops"][0]["route_summary"]
+    raw["route_timeline"][0]["at"] = "2099-01-01T00:00:00+00:00"
+    projection = build_task_projection(raw, tasks=[raw])
+    assert projection.detail["role_inputs"]["PLAN"]["summary"] == raw["hops"][0]["route_summary"]
+    assert any(raw["hops"][0]["route_summary"] in item["message"] for item in projection.detail["timeline"])
+
+
 def test_projection_splits_public_and_private_data(tmp_path: Path):
     projection = build_task_projection(raw_task(tmp_path), tasks=[raw_task(tmp_path)])
 
@@ -828,7 +838,7 @@ def test_projection_rewrites_waiting_dependency_ids_to_team_names(tmp_path: Path
     )
 
 
-def test_projection_reports_when_automatic_report_checks_have_ended(tmp_path: Path):
+def test_projection_reports_ongoing_checks_after_twenty_minutes(tmp_path: Path):
     raw = raw_task(tmp_path)
     now = datetime.now(timezone.utc)
     blocked_at = now - timedelta(minutes=19, seconds=20)
@@ -851,8 +861,7 @@ def test_projection_reports_when_automatic_report_checks_have_ended(tmp_path: Pa
     hop["report_result"]["checked_at"] = (blocked_at + timedelta(minutes=20)).isoformat()
     finished = build_task_projection(raw, tasks=[raw]).detail["primary_problem"]
     assert finished["code"] == pending["code"]
-    assert "Automatic checks for the exact report have ended" in finished["message"]
-    assert "select Resume" in finished["message"]
+    assert finished["message"] == pending["message"]
 
     raw["blocked_at"] = (now - timedelta(minutes=31)).isoformat()
     hop["report_result"]["checked_at"] = (blocked_at + timedelta(minutes=10)).isoformat()

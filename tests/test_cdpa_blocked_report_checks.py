@@ -1,4 +1,4 @@
-"""BLOCKED report-only observation: three bounded checks, no automatic Resume."""
+"""BLOCKED report-only observation: recurring checks, no automatic Resume."""
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +25,7 @@ def _blocked(*, code: str = "unexpected_error") -> dict:
     return state
 
 
-def test_three_checks_at_minutes_5_10_20_survive_restart_without_auto_resumes():
+def test_report_checks_continue_after_minute_20_without_auto_resumes():
     state = _blocked()
     # Historical data from the removed feature is intentionally inert.
     state["blocked_auto_resume"] = {"hop_id": 1, "attempts": 3}
@@ -34,10 +34,12 @@ def test_three_checks_at_minutes_5_10_20_survive_restart_without_auto_resumes():
         assert held_report_check(state, deadline - 1) == (1, deadline)
         assert CDPARuntimeRegistry.hydrate([state], now=deadline - 10).next_due_at() == deadline
         observations["checked_at"] = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
-    assert held_report_check(state, 2201) is None
-    assert CDPARuntimeRegistry.hydrate([state], now=2201).next_due_at() is None
+    assert held_report_check(state, 2201) == (1, 2800)
+    assert CDPARuntimeRegistry.hydrate([state], now=2201).next_due_at() == 2800
+    observations["checked_at"] = datetime.fromtimestamp(2800, timezone.utc).isoformat()
+    assert held_report_check(state, 2801) == (1, 3400)
     observations.pop("checked_at")
-    assert held_report_check(state, 2261) is None
+    assert held_report_check(state, 2261) == (1, 2200)
 
 
 @pytest.mark.parametrize("code", [
@@ -121,7 +123,7 @@ def test_security_or_identity_hold_cannot_be_cleared_by_report_alone(tmp_path, c
     assert saved["hops"][-1]["report_path"] == expected
 
 
-def test_valid_report_arriving_after_window_does_not_route(tmp_path):
+def test_valid_report_arriving_after_twenty_minutes_routes_without_resume(tmp_path):
     _, before, worker, path, hop = _observed_task(tmp_path, minutes=22)
     expected = hop["expected_report_path"]
     route = json.dumps({"route": "DEV", "handoff": expected})
@@ -130,13 +132,13 @@ def test_valid_report_arriving_after_window_does_not_route(tmp_path):
         encoding="utf-8",
     )
     saved = asyncio.run(worker._observe_due_report(path))
-    assert saved["status"] == "BLOCKED"
-    assert saved["route_seq"] == before["route_seq"]
-    assert saved["hops"][-1]["state"] == "waiting"
+    assert saved["status"] == "RUNNING"
+    assert saved["route_seq"] == before["route_seq"] + 1
+    assert saved["route_timeline"][-1]["kind"] == "report_route_recovered"
     assert not saved.get("controls")
 
 
-def test_after_final_window_absent_report_remains_blocked_with_no_actions(tmp_path):
+def test_after_twenty_minutes_absent_report_remains_blocked_but_is_rechecked(tmp_path):
     _, before, worker, path, hop = _observed_task(tmp_path, minutes=22)
     before["blocked_auto_resume"] = {"hop_id": 1, "attempts": 2}
     worker.store.save(path, before)
@@ -147,7 +149,28 @@ def test_after_final_window_absent_report_remains_blocked_with_no_actions(tmp_pa
     assert saved["status"] == "BLOCKED"
     assert saved["block_code"] == before["block_code"]
     assert saved["blocked_at"] == before["blocked_at"]
-    assert saved["hops"][-1]["report_result"] == before["hops"][-1]["report_result"]
+    assert saved["hops"][-1]["report_result"].get("checked_at")
     assert saved["blocked_auto_resume"] == before["blocked_auto_resume"]
     assert not saved.get("controls")
     assert Path(hop["ledger_path"]).read_bytes() == ledger_before
+
+
+@pytest.mark.parametrize("status", ["STOPPED", "PAUSED"])
+def test_stopped_and_paused_tasks_are_never_scheduled_for_report_checks(status):
+    state = _blocked()
+    state["status"] = status
+    if status == "STOPPED":
+        state["stopped_at"] = state.pop("blocked_at")
+    else:
+        state["controls"] = [{
+            "action": "pause", "status": "applied", "control_id": 1,
+            "applied_at": state.pop("blocked_at"),
+        }]
+    assert held_report_check(state, 1300) is None
+    if status == "PAUSED":
+        assert CDPARuntimeRegistry.hydrate([state], now=1300).next_due_at() is None
+
+
+def test_rate_limit_cooldown_is_not_a_blocked_report_poll():
+    state = _blocked(code="rate_limit_cooldown")
+    assert held_report_check(state, 1300) is None

@@ -183,6 +183,7 @@ def _public_hop(hop: Mapping[str, Any]) -> dict[str, Any]:
         "physical_role": hop.get("physical_role"),
         "source_role": _public_role(hop.get("source_role")),
         "route": _public_role(hop.get("route")),
+        "summary": _public_text(hop.get("route_summary"), max_chars=400) or None,
         "turn": hop.get("turn"),
         "input": _public_text(hop.get("prompt"), max_chars=None),
         "handoff": _public_handoff(hop.get("handoff")),
@@ -387,6 +388,8 @@ def _timeline(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
                     event.get("message") or event.get("reason") or event.get("error") or kind.replace("_", " "),
                     max_chars=1000,
                 )
+            if level == "ROUTE" and event.get("summary"):
+                message += " · " + _public_text(event["summary"], max_chars=400)
             items.append(
                 {
                     "key": f"{field}:{index}",
@@ -615,7 +618,7 @@ def _problem(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         message = raw.get("block_reason") or "Task is blocked"
         if message == REPORT_RECHECK_PENDING_MESSAGE and held_report_check(raw, time()) is None:
             message = (
-                "The accepted turn did not return a complete result. Automatic checks for the exact report have ended. "
+                "The accepted turn did not return a complete result. Automatic report-only checks are unavailable for this held state. "
                 "If a valid report becomes available, select Resume to check it again."
             )
         return {

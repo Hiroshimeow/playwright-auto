@@ -1,7 +1,8 @@
-"""Single canonical CDPA task constructor.
+"""Canonical task constructor for the CDPA Self-Evolution campaign only.
 
-Use this launcher for EVERY generation; no LLM builds its own shortened prompt.
-It embeds the complete current GOAL_AND_RULES.md into the CLI request.
+Each campaign generation embeds the complete GOAL_AND_RULES.md. For other
+projects (Askable, VoiceConductor, etc.), use ordinary CDPA task creation
+instead of injecting the CDPA campaign's rules into an unrelated workspace.
 """
 from __future__ import annotations
 import argparse

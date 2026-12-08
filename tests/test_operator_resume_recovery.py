@@ -251,8 +251,20 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
     monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args, **_kwargs: Actions())
     monkeypatch.setattr(worker.role_controller, "policy", replace(worker.role_controller.policy, response_stable_seconds=0))
     browser = SimpleNamespace(pages=[])
-    blocked = asyncio.run(worker.advance(path, browser))
-    if completion == "blank":
+    if completion == "timeout":
+        # This matrix verifies recovery of historical BLOCKED tasks. Current
+        # timeout policy queues repair without creating such a block.
+        legacy = store.load(path)
+        _active_hop(legacy)["wait"]["controller_reason"] = "response_terminal_missing"
+        legacy.update(
+            status="BLOCKED", kanban_column="BLOCKED", active_action="blocked",
+            block_code="response_terminal_missing", block_retryable=True,
+            block_reason="historical accepted turn had no terminal result",
+            blocked_at=utc_now(),
+        )
+        blocked = store.save(path, legacy)
+    else:
+        blocked = asyncio.run(worker.advance(path, browser))
         assert _active_hop(blocked)["wait"]["controller_reason"] == "empty_terminal_observing"
         blocked = asyncio.run(worker.advance(path, browser))
     expected_code = "empty_terminal_response" if completion == "blank" else "response_terminal_missing"
@@ -487,6 +499,15 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
                 repair_resume = asyncio.run(reloaded.advance(path, browser))
                 assert repair_resume["controls"][-1]["status"] == "recovery_required"
                 assert [item["hop_id"] for item in repair_resume["hops"] if item["kind"] == "route_repair"] == [repair["hop_id"]]
+    elif recovery == "timeout":
+        # A historical timeout block resumes into route repair rather than
+        # another arbitrary timeout BLOCK; the accepted Send is not replayed.
+        assert resumed["status"] == "RUNNING"
+        assert control["status"] == "applied"
+        assert len(children) == 1 and children[0]["kind"] == "route_repair"
+        assert children[0]["receipt"] is None
+        assert children[0]["request_id"] != request_id
+        assert parent["report_path"] is None
     else:
         assert resumed["status"] == "BLOCKED"
         assert control["status"] == "recovery_required"

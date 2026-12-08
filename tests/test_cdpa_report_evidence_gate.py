@@ -23,6 +23,45 @@ def _prepare_report(state, hop, *, route: str, body: str = "# role report\n") ->
     return expected
 
 
+def test_modern_file_report_does_not_route_from_dom_response_without_file(tmp_path):
+    from test_cdpa_worker import _prepare_sent_waiting_task
+
+    _, state, worker, _, hop, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="test-report-only-dom-not-authoritative",
+    )
+    assert hop.get("report_result")
+    hop["response"] = '{"route":"DONE","summary":"DOM claim only"}'
+    hop["state"] = "responded"
+    worker._responded(state, hop)
+    assert state["status"] == "RUNNING"
+    assert hop["state"] == "waiting"
+    assert not hop.get("report_path")
+    assert not hop.get("route")
+
+
+def test_modern_file_report_routes_by_verified_footer_even_with_unrelated_dom_text(tmp_path):
+    from test_cdpa_worker import _prepare_sent_waiting_task
+
+    _, state, worker, _, hop, _, _ = _prepare_sent_waiting_task(
+        tmp_path, task_id="test-report-only-file-authoritative",
+    )
+    assert hop.get("report_result")
+    expected = hop["expected_report_path"]
+    # A separate DOM response must never override the report's saved route.
+    hop["response"] = '{"route":"PAUSE"}'
+    report = tmp_path / expected
+    report.parent.mkdir(parents=True, exist_ok=True)
+    footer = json.dumps({"route": "DEV", "summary": "Đã hoàn tất bước lập kế hoạch."}, ensure_ascii=False)
+    report.write_text(
+        f"# PLAN\n\nEvidence.\nCDPA-RESULT {hop['report_result']['key']}: {footer}\n",
+        encoding="utf-8",
+    )
+    worker._responded(state, hop)
+    assert hop["route"] == "DEV"
+    assert hop["route_summary"] == "Đã hoàn tất bước lập kế hoạch."
+    assert hop["report_path"] == expected
+
+
 def test_pre_send_does_not_persist_legacy_substantive_evidence_flag(tmp_path):
     _, _, state, worker = setup_task(
         tmp_path,

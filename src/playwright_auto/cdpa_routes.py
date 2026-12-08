@@ -72,6 +72,7 @@ def effective_report_mode(
 class RouteDecision:
     route: str
     handoff: str
+    summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,16 +122,15 @@ def parse_route_response(
     elif not (source.startswith("{") and source.endswith("}")):
         raise RouteContractError("response must contain only one route JSON object")
     value = _decode(source)
-    keys = set(value)
-    if keys not in {_KEYS, _ROUTE_ONLY_KEYS}:
-        raise RouteContractError(
-            "route response must contain exactly ['route'] or ['handoff', 'route']"
-        )
+    # The route is an authority field. Additional UI metadata never changes
+    # routing or the required report identity.
+    if "route" not in value:
+        raise RouteContractError("route response must contain a route")
     if not isinstance(value["route"], str):
         raise RouteContractError("route must be a string")
     route = value["route"].strip().upper()
     expected = str(expected_report_path or "").strip()
-    if keys == _ROUTE_ONLY_KEYS:
+    if "handoff" not in value:
         if not expected:
             raise RouteContractError(
                 "route-only response requires the exact expected report path"
@@ -174,7 +174,13 @@ def parse_route_response(
         and str(source_role or "").strip().upper() != effective_closing_role
     ):
         raise RouteContractError(f"only {effective_closing_role} may route DONE")
-    return RouteDecision(route, handoff)
+    raw_summary = value.get("summary")
+    summary = (
+        " ".join(raw_summary.split())[:400]
+        if isinstance(raw_summary, str) and raw_summary.strip()
+        else None
+    )
+    return RouteDecision(route, handoff, summary)
 
 
 def parse_report_result(

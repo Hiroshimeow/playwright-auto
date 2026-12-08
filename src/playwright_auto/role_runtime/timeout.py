@@ -18,18 +18,39 @@ def observe(ctx: Context) -> None:
     ctx.wait["controller_state"] = state
     started = parse_time(ctx.wait.get("started_at")) or ctx.now
     ctx.wait.setdefault("controller_progress_at", started.isoformat())
-    if ctx.transport_active:
-        # A stuck Stop is not proof of progress. Only changed fresh DOM content
-        # may reset this longer, one-owner inactivity budget.
-        activity = (
-            str(getattr(ctx.snapshot, "response_activity_length", 0) or 0)
-            + ":" + str(getattr(ctx.snapshot, "response_activity_tail", "") or "")
-            + ":" + str(ctx.candidate_key or "")
-        )
+    # The visible Stop control is a fresh signal only while it is actually present.
+    # A stale page state labelled RESPONDING is not evidence of continued work.
+    if getattr(ctx.snapshot, "stop_visible", False):
+        ctx.wait["controller_progress_at"] = ctx.now.isoformat()
+    # A network status label can be stale. Only a newly observed stream event
+    # extends the 10-minute budget when Stop/DOM activity is absent.
+    count = (ctx.signals.diagnostics or {}).get("observations")
+    if (
+        ctx.signals.listener_attached and ctx.signals.streaming_supported
+        and str(ctx.signals.network_status or "").upper() == "IS_STREAMING"
+        and isinstance(count, int) and not isinstance(count, bool)
+        and ctx.wait.get("network_observation_count") != count
+    ):
+        ctx.wait["network_observation_count"] = count
+        ctx.wait["network_stream_progress_at"] = ctx.now.isoformat()
+        ctx.wait["controller_progress_at"] = ctx.now.isoformat()
+    activity_length = int(getattr(ctx.snapshot, "response_activity_length", 0) or 0)
+    if ctx.transport_active or activity_length > 0:
+        # Observe changed assistant DOM text, not the stale RESPONDING label.
+        # A snapshot may be full (response_activity_text) or a compact probe
+        # (response_activity_tail); both represent the same bounded evidence.
+        tail = str(
+            getattr(ctx.snapshot, "response_activity_tail", None)
+            or getattr(ctx.snapshot, "response_activity_text", "") or ""
+        )[-160:]
+        activity = f"{activity_length}:{tail}:{ctx.candidate_key or ''}"
         signature = hashlib.sha256(activity.encode("utf-8")).hexdigest()
-        if ctx.wait.get("active_stall_signature") != signature:
+        previous = ctx.wait.get("active_stall_signature")
+        if previous != signature:
             ctx.wait["active_stall_signature"] = signature
             ctx.wait["active_stall_since"] = ctx.now.isoformat()
+            if previous is not None and activity_length > 0:
+                ctx.wait["controller_progress_at"] = ctx.now.isoformat()
     else:
         ctx.wait.pop("active_stall_signature", None)
         ctx.wait.pop("active_stall_since", None)
@@ -41,17 +62,13 @@ def handle(ctx: Context) -> Decision | None:
     started = parse_time(ctx.wait.get("controller_progress_at")) or ctx.now
     if ctx.now < started + timedelta(seconds=ctx.policy.timeout_seconds):
         return None
-    if ctx.transport_active:
-        # DOM may still display Stop after generation has stopped. Bound waiting
-        # without inventing Retry/refresh and without trusting LISTEN.
-        last_changed = parse_time(ctx.wait.get("active_stall_since")) or ctx.now
-        if (ctx.now - last_changed).total_seconds() > 3 * ctx.policy.timeout_seconds:
-            return Decision(Action.BLOCK, "response_stuck_active")
-        ctx.wait["controller_progress_at"] = ctx.now.isoformat()
-        return Decision(Action.WAIT, "response_still_active")
-    # Missing output is not malformed output. Never invent a repair candidate,
-    # reload a Temporary document, or replay an accepted Send.
-    return Decision(Action.BLOCK, "response_terminal_missing")
+    # Do not trust a stale "responding" page label or projection as an
+    # activity signal. Real Stop/network events rearm progress in observe().
+    if ctx.draft_present or ctx.signals.composer_ambiguous or not ctx.composer_ready:
+        return Decision(Action.WAIT, "inactive_repair_composer_guard")
+    # A distinct route-repair prompt is queued by the existing worker; the
+    # accepted Send and its receipt are never replayed or refreshed.
+    return Decision(Action.REPAIR, "inactive_terminal_repair")
 
 
 def observe_connection_interruption(ctx: Context) -> None:
@@ -94,5 +111,14 @@ def connection_interruption_decision(ctx: Context) -> Decision | None:
         return None
     last_progress = parse_time(record.get("progress_at")) or ctx.now
     if (ctx.now - last_progress).total_seconds() >= ctx.policy.connection_interruption_window_seconds:
-        return Decision(Action.BLOCK, "connection_interrupted_unconfirmed")
+        network_activity = parse_time(ctx.wait.get("network_stream_progress_at"))
+        if ctx.transport_active or (
+            network_activity is not None
+            and (ctx.now - network_activity).total_seconds()
+            < ctx.policy.connection_interruption_window_seconds
+        ):
+            return Decision(Action.WAIT, "connection_interrupted_active")
+        if ctx.draft_present or ctx.signals.composer_ambiguous or not ctx.composer_ready:
+            return Decision(Action.WAIT, "inactive_repair_composer_guard")
+        return Decision(Action.REPAIR, "inactive_terminal_repair")
     return Decision(Action.WAIT, "connection_interrupted_observing")

@@ -77,11 +77,37 @@ This preserves task ID, endpoint, active hop, request ledger, conversation owner
 
 There is no public `--reuse-team` flow.
 
+### Route and short user-facing summary
+
+Normal file-backed roles save an exact report under `.plan/<team>/<ROLE>_turn<N>.md`.
+The assistant returns a short JSON route, optionally with a Vietnamese or other
+language `summary` for quick review:
+
+```json
+{"route":"PAUSE","summary":"Đã chạy kiểm thử; chờ người dùng phê duyệt."}
+```
+
+`route` determines lifecycle transitions; `summary` is display-only (max 400
+characters). Unknown JSON fields are ignored. Historical `handoff` still means
+the **exact report path**, never a prose summary. The worker verifies the file
+against the saved `expected_report_path`; summary or extra keys cannot substitute
+for the report, receipt, or allowed route. For file-backed turns with a
+registered report-result key, the verified report footer is authoritative;
+DOM remains useful for Send and activity/permission safety but does not
+determine the route. Legacy turns without a registered report-result key retain
+the original response admission contract.
+
+CDPA does not inject project-specific policies into a task. The task's
+`goal`, work directory, role, handoff and optional constructor provide its scope.
+First-turn prompts preserve the goal as provided; resumed turns use the saved
+goal and handoff without project-name-specific rewriting.
+
 When a workflow is `BLOCKED` after a verified accepted Send, the worker
-checks its exact saved report up to **three times within 20 minutes** (minutes
-5, 10, and 20). A report with the correct request identity, valid route and
-handoff can advance a recoverable block without a browser action. An absent,
-unchanged or invalid report leaves the task `BLOCKED` after the final check.
+checks its exact saved report at minutes **5, 10 and 20**, and every **10
+minutes thereafter** while the recoverable block remains. A report with the
+correct request identity, valid route and handoff can advance a recoverable
+block without a browser action. An absent, unchanged or invalid report leaves
+the task `BLOCKED` while read-only checks continue.
 These checks never queue Resume, Retry, Restart Role or a new Send. Operator
 Pause/Stop remains authoritative; security/identity/authorization blocks
 cannot be cleared merely by placing a report-shaped file. Previously saved

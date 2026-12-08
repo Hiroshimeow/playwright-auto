@@ -66,6 +66,43 @@ def test_stale_banner_never_clears_manual_presend_input():
     assert decision.reason != "ui_error_waiting_for_composer"
 
 
+def test_delivery_timeout_notice_queues_repair_instead_of_provider_retry():
+    from test_operational_contract import receipt
+
+    current = snapshot(
+        composer_present=True, composer_editable=True, composer_text="",
+        error_texts=("Message delivery timed out. Please try again. Retry",),
+        retry_visible=True,
+    )
+    decision = RoleController().decide(
+        current, {}, receipt=receipt(), phase="waiting", now=NOW,
+    )
+    assert (decision.action, decision.reason) == (
+        Action.REPAIR, "delivery_timeout_route_repair",
+    )
+
+
+def test_delivery_timeout_notice_never_repairs_while_transport_or_draft_is_active():
+    from test_operational_contract import receipt
+
+    for current in (
+        snapshot(
+            composer_present=True, composer_editable=True, composer_text="",
+            error_texts=("Message delivery timed out. Please try again. Retry",),
+            retry_visible=True, stop_visible=True,
+        ),
+        snapshot(
+            composer_present=True, composer_editable=True, composer_text="operator draft",
+            error_texts=("Message delivery timed out. Please try again. Retry",),
+            retry_visible=True,
+        ),
+    ):
+        decision = RoleController().decide(
+            current, {}, receipt=receipt(), phase="waiting", now=NOW,
+        )
+        assert decision.action is not Action.REPAIR
+
+
 def test_reopened_background_tab_activates_page_lifecycle_without_focus(tmp_path, monkeypatch):
     import playwright_auto.cdpa_actions as module
     from playwright_auto.cdpa_actions import CDPATabActions
@@ -130,7 +167,7 @@ def test_stuck_stop_without_completion_control_must_not_route():
     assert after.action is Action.WAIT
 
 
-def test_stop_signal_without_any_dom_progress_cannot_rearm_forever():
+def test_stop_signal_stays_waiting_without_arbitrary_timeout_block():
     from datetime import timedelta
     controller = RoleController()
     wait = {}
@@ -138,4 +175,4 @@ def test_stop_signal_without_any_dom_progress_cannot_rearm_forever():
     assert controller.decide(active, wait, phase="waiting", now=NOW).action is Action.WAIT
     assert controller.decide(active, wait, phase="waiting", now=NOW + timedelta(seconds=600)).action is Action.WAIT
     expired = controller.decide(active, wait, phase="waiting", now=NOW + timedelta(seconds=1801))
-    assert (expired.action, expired.reason) == (Action.BLOCK, "response_stuck_active")
+    assert (expired.action, expired.reason) == (Action.WAIT, "wait_response")

@@ -96,15 +96,16 @@ class RoleController:
             binding_error = str(wait.get("response_binding_error") or "")
             if binding_error:
                 return self._remember(ctx, Decision(Action.BLOCK, binding_error))
-            dom_decision = response.handle(ctx)
-            if dom_decision is not None:
-                return self._remember(ctx, dom_decision)
-            # Terminal-route reconciliation precedes Stop/Retry/repair for the accepted turn.
-            terminal = response.reconcile_terminal(ctx, receipt, reconcile)
-            if terminal is not None:
-                return self._remember(ctx, terminal)
-            # The page DOM is the only authority for the accepted assistant turn.
-            # LISTEN/network observations are diagnostics, never another result owner.
+            if not expects_report_result:
+                # Legacy inline and non-file responses still use the owned
+                # assistant result. File-backed turns route only from their
+                # verified report; DOM is for Send and activity safety.
+                dom_decision = response.handle(ctx)
+                if dom_decision is not None:
+                    return self._remember(ctx, dom_decision)
+                terminal = response.reconcile_terminal(ctx, receipt, reconcile)
+                if terminal is not None:
+                    return self._remember(ctx, terminal)
 
         # A permission from an earlier turn cannot be owned by a pristine
         # pre-send request. Do not approve it without the exact accepted receipt.
@@ -143,7 +144,7 @@ class RoleController:
 
         # A bound assistant may be writing its last route bytes. Do not treat
         # an old Retry banner as stronger evidence until DOM text is stable.
-        if phase == "waiting" and ctx.candidate is not None and not ctx.candidate_stable:
+        if phase == "waiting" and not expects_report_result and ctx.candidate is not None and not ctx.candidate_stable:
             return self._remember(ctx, Decision(Action.WAIT, "result_stability"))
 
         # Only after the DOM has no valid terminal result do UI interruption
@@ -172,6 +173,23 @@ class RoleController:
             return self._remember(ctx, Decision(Action.WAIT, "blocking_dialog_wait"))
         if getattr(snapshot, "choice_prompt_labels", ()) and not ctx.permission_present:
             return self._remember(ctx, Decision(Action.WAIT, "choice_prompt_wait"))
+        delivery_timeout_notice = any(
+            "message delivery timed out. please try again." in str(text).casefold()
+            for text in error_texts
+        )
+        if (
+            phase == "waiting" and receipt is not None and delivery_timeout_notice
+            and not ctx.transport_active and not stop_visible
+            and ctx.composer_ready and not ctx.draft_present
+            and not getattr(snapshot, "requires_login", False)
+            and not dialogs and not any(
+                marker in str(text).casefold()
+                for text in error_texts
+                for marker in (*_PROVIDER_CHALLENGE_MARKERS, *_RATE_LIMIT_MARKERS)
+            )
+        ):
+            return self._remember(ctx, Decision(Action.REPAIR, "delivery_timeout_route_repair"))
+
         if phase == "waiting":
             retry_record = wait.get("provider_retry")
             retry_turn = response.accepted_turn_key(receipt)
@@ -250,7 +268,7 @@ class RoleController:
         if interrupted is not None:
             return self._remember(ctx, interrupted)
 
-        if ctx.candidate is not None and ctx.validation_error is not None:
+        if not expects_report_result and ctx.candidate is not None and ctx.validation_error is not None:
             # A cached LISTEN stream status can outlive the rendered response.
             # Only current-page activity prevents repairing a stable DOM candidate.
             page_state = getattr(snapshot, "state", None)
@@ -267,7 +285,7 @@ class RoleController:
             return self._remember(ctx, Decision(
                 Action.REPAIR, "malformed_result", ctx.candidate, ctx.validation_error,
             ))
-        if ctx.candidate is not None and not ctx.candidate_stable:
+        if not expects_report_result and ctx.candidate is not None and not ctx.candidate_stable:
             return self._remember(ctx, Decision(Action.WAIT, "result_stability"))
 
         if phase == "waiting":
@@ -522,7 +540,7 @@ class RoleController:
             phase == "waiting" and receipt is not None and response.accepted_turn_key(receipt)
             and expects_report_result and not recover_missing_terminal
             and state.get("conversation_mode") != "temporary"
-            and str(state.get("workflow_mode") or "team").strip().lower() == "team"
+            and str(state.get("workflow_mode") or "team").strip().lower() in {"team", "solo"}
             and not is_independent_task(state)
             and hop.get("kind") not in {"route_repair", "report_repair"}
             and progress_at is not None
@@ -565,9 +583,8 @@ class RoleController:
             wait,
             receipt=receipt,
             validate=(
-                lambda candidate: worker._validate_response_candidate(
-                    state, hop, candidate
-                )
+                (lambda candidate: worker._validate_response_candidate(state, hop, candidate))
+                if not expects_report_result else None
             ),
             phase=phase,
             signals=signals,
@@ -577,15 +594,33 @@ class RoleController:
             exact_accepted_turn=recover_missing_terminal or idle_report_repair,
             reconcile=(
                 (lambda candidate: worker._terminal_route_evidence(state, hop, candidate))
-                if phase == "waiting" and not idle_report_repair
+                if phase == "waiting" and not idle_report_repair and not expects_report_result
                 else None
             ),
         )
         if (
             terminal_recheck and not terminal_boundary_observed
-            and decision.reason == "response_terminal_missing"
+            and decision.reason in {"response_terminal_missing", "inactive_terminal_repair"}
         ):
-            decision = Decision(Action.BLOCK, "accepted_report_latest_turn_unverified")
+            if decision.reason == "inactive_terminal_repair":
+                # Never inject a prompt unless the accepted user turn is present
+                # in the fresh owned full read. An old tab shell is not proof.
+                decision = Decision(Action.WAIT, "inactive_accepted_turn_unverified")
+            else:
+                decision = Decision(Action.BLOCK, "accepted_report_latest_turn_unverified")
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
+        if decision.reason == "inactive_terminal_repair" and (
+            state.get("conversation_mode") == "temporary"
+            or hop.get("kind") in {"route_repair", "report_repair"}
+            or str(state.get("report_mode") or "").lower() == "inline"
+            or (
+                isinstance(state.get("options"), Mapping)
+                and _report_mode(state) == "inline"
+            )
+        ):
+            # Never create nested repairs, alter an ephemeral document, or
+            # inject into a report mode without a verified file route.
+            decision = Decision(Action.WAIT, "inactive_repair_scope_guard")
             wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
         if idle_report_repair:
             if worker._use_parent_report_for_repair(state, hop):
@@ -631,7 +666,24 @@ class RoleController:
         # Waterfall Tiers 3 & 4: valid/malformed DOM responses without a report file
         # fall through to _record_response()->_responded()->_repair_report() or _queue_format_repair().
         # Waterfall Tier 5: idle/empty terminal turns queue route_repair when safe.
-        if persistent_report_resume and decision.action not in {Action.ACCEPT, Action.REPAIR}:
+        if (
+            decision.reason == "inactive_terminal_repair"
+            and expects_report_result and not persistent_report_resume
+            and state.get("conversation_mode") == "persistent"
+            and str(state.get("workflow_mode") or "team").lower() == "team"
+            and hop.get("kind") not in {"route_repair", "report_repair"}
+        ):
+            repaired = self._try_missing_report_repair(
+                worker, state, hop, acquired, snapshot, wait,
+                reason="idle_accepted_report_repair", block_on_failure=False,
+            )
+            if repaired is not None:
+                return repaired
+            return Decision(Action.WAIT, "inactive_report_repair_unverified")
+        if persistent_report_resume and (
+            decision.action not in {Action.ACCEPT, Action.REPAIR}
+            or decision.reason == "inactive_terminal_repair"
+        ):
             if decision.reason == "result_stability":
                 return decision
             if decision.reason == "empty_terminal_observing":

@@ -65,7 +65,7 @@ def test_ten_minutes_of_no_visible_progress_is_observation_not_new_send():
     assert decide(current, wait, 0).action is Action.WAIT
     assert decide(current, wait, 599).action is Action.WAIT
     stalled = decide(current, wait, 600)
-    assert (stalled.action, stalled.reason) == (Action.BLOCK, "connection_interrupted_unconfirmed")
+    assert (stalled.action, stalled.reason) == (Action.WAIT, "connection_interrupted_active")
     assert wait["connection_interruption"]["since"] == T0.isoformat()
     assert wait["connection_interruption"]["progress_at"] == T0.isoformat()
 
@@ -78,7 +78,7 @@ def test_new_content_restarts_window_even_if_banner_remains_visible():
     assert decide(old, wait, 580).action is Action.WAIT
     assert decide(changed, wait, 600).action is Action.WAIT
     assert decide(changed, wait, 1199).action is Action.WAIT
-    assert decide(changed, wait, 1200).reason == "connection_interrupted_unconfirmed"
+    assert decide(changed, wait, 1200).reason == "connection_interrupted_active"
     assert wait["connection_interruption"]["progress_at"] == (T0 + timedelta(seconds=600)).isoformat()
 
 
@@ -173,7 +173,7 @@ def test_incomplete_route_under_interruption_does_not_repair_after_five_seconds(
     assert second.reason == "connection_interrupted_observing"
     stalled = controller.decide(current, wait, receipt=receipt(), validate=invalid,
                                 now=T0 + timedelta(seconds=600))
-    assert stalled.reason == "connection_interrupted_unconfirmed"
+    assert (stalled.action, stalled.reason) == (Action.REPAIR, "inactive_terminal_repair")
 
 
 def test_interruption_is_observable_in_existing_signal_diagnostics():

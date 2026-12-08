@@ -56,6 +56,22 @@ def test_temporary_save_offer_does_not_block_consuming_completed_response():
     assert step(other, other_wait, 5).action is Action.ACCEPT
 
 
+@pytest.mark.parametrize("body", [
+    '{"route":"DONE","summary":"Đã xong"}',
+    '{"route":"PAUSE"}',
+    "Tôi đã làm xong. Chi tiết nằm trong báo cáo.",
+])
+def test_file_report_mode_never_routes_from_assistant_dom(body):
+    current = current_result(body)
+    wait = {}
+    first = step(current, wait, 0, expects_report_result=True)
+    later = step(current, wait, 6, expects_report_result=True)
+    assert first.action is Action.WAIT
+    assert later.action is Action.WAIT
+    assert wait.get("controller_reason") not in {"valid_bound_result", "malformed_result"}
+    assert "response_binding_error" not in wait
+
+
 def test_valid_result_wins_over_permission_evidence_after_five_second_stability():
     current = current_result(mcp_permission_node_count=1, mcp_permission_allow_count=1,
                              mcp_permission_surface_key="test-surface")
@@ -133,7 +149,7 @@ def test_stop_after_allow_does_not_trigger_early_refresh():
     assert result.reason == "wait_response"
 
 
-def test_stuck_allow_cannot_hide_timeout_timer():
+def test_pending_mcp_allow_does_not_trigger_generic_timeout_block():
     current = snapshot(mcp_permission_node_count=1, mcp_permission_allow_count=1,
                        mcp_permission_surface_key="test-surface")
     wait = {
@@ -142,7 +158,7 @@ def test_stuck_allow_cannot_hide_timeout_timer():
         "mcp_allow_clicked_target": "test-surface",
     }
     assert step(current, wait, 599).action is Action.WAIT
-    assert step(current, wait, 600).action is Action.BLOCK
+    assert step(current, wait, 600).action is Action.WAIT
 
 
 def test_failed_allow_with_no_dom_permission_clears_stale_network_evidence():
@@ -276,7 +292,7 @@ def test_empty_bound_assistant_placeholder_reaches_existing_terminal_timeout():
     initial = step(current, wait)
     assert initial.action is Action.WAIT
     decision = step(current, wait, 605)
-    assert (decision.action, decision.reason) == (Action.BLOCK, "response_terminal_missing")
+    assert (decision.action, decision.reason) == (Action.REPAIR, "inactive_terminal_repair")
     assert "timeout_refreshed" not in wait
 
 
@@ -298,7 +314,7 @@ def test_no_terminal_result_ui_error_is_not_format_repair():
     assert step(current, wait).action is Action.WAIT
     assert step(current, wait, 5).action is Action.WAIT
     decision = step(current, wait, 605)
-    assert (decision.action, decision.reason) == (Action.BLOCK, "response_terminal_missing")
+    assert (decision.action, decision.reason) == (Action.REPAIR, "inactive_terminal_repair")
     assert "timeout_refreshed" not in wait
 
 
@@ -367,8 +383,8 @@ def test_timeout_checks_fresh_dom_and_never_auto_reload(stop):
     assert step(current, wait, 599).action is Action.WAIT
     decision = step(current, wait, 600)
     assert (decision.action, decision.reason) == (
-        (Action.WAIT, "response_still_active") if stop
-        else (Action.BLOCK, "response_terminal_missing")
+        (Action.WAIT, "wait_response") if stop
+        else (Action.REPAIR, "inactive_terminal_repair")
     )
 
 
@@ -377,7 +393,7 @@ def test_post_send_composer_is_never_cleared_during_terminal_timeout():
     wait = {}
     step(current, wait)
     decision = step(current, wait, 605)
-    assert (decision.action, decision.reason) == (Action.BLOCK, "response_terminal_missing")
+    assert (decision.action, decision.reason) == (Action.WAIT, "inactive_repair_composer_guard")
     assert wait["manual_draft_present"] is True
     assert "timeout_refreshed" not in wait
 
@@ -386,9 +402,9 @@ def test_timeout_clock_rearms_only_from_fresh_dom_activity():
     wait = {}
     assert step(snapshot(), wait).action is Action.WAIT
     assert step(snapshot(), wait, 590).action is Action.WAIT
-    assert step(snapshot(stop_visible=True), wait, 600).reason == "response_still_active"
+    assert step(snapshot(stop_visible=True), wait, 600).reason == "wait_response"
     assert step(snapshot(), wait, 610).action is Action.WAIT
-    assert step(snapshot(), wait, 1200).action is Action.BLOCK
+    assert step(snapshot(), wait, 1200).action is Action.REPAIR
 
 
 def test_timeout_stale_listener_status_cannot_prolong_waiting():
@@ -399,7 +415,72 @@ def test_timeout_stale_listener_status_cannot_prolong_waiting():
         "timeout_status": "IS_STREAMING",
     }
     result = step(snapshot(), wait)
-    assert (result.action, result.reason) == (Action.BLOCK, "response_terminal_missing")
+    assert (result.action, result.reason) == (Action.REPAIR, "inactive_terminal_repair")
+
+
+def test_fresh_network_frames_rearm_wait_but_stale_stream_label_does_not():
+    from playwright_auto.role_runtime.signals import RoleSignals
+
+    def network(count):
+        return RoleSignals.from_sources(snapshot(), {
+            "status": "IS_STREAMING", "listener_attached": True,
+            "streaming_supported": True, "diagnostics": {"observations": count},
+        })
+
+    wait = {}
+    controller = RoleController()
+    assert controller.decide(snapshot(), wait, receipt=receipt(), now=NOW, signals=network(1)).action is Action.WAIT
+    assert controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=599), signals=network(1)).action is Action.WAIT
+    assert controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=600), signals=network(2)).action is Action.WAIT
+    expired = controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=1201), signals=network(2))
+    assert (expired.action, expired.reason) == (Action.REPAIR, "inactive_terminal_repair")
+
+
+def test_stale_responding_label_without_stop_or_stream_cannot_reset_ten_minute_clock():
+    from playwright_auto.chatgpt import ChatGPTState
+
+    # Live G6 failure: DOM says RESPONDING but Stop is absent, and network
+    # observations have not advanced since the accepted Send.
+    current = snapshot(state=ChatGPTState.RESPONDING, stop_visible=False)
+    wait = {}
+    assert step(current, wait, 0).action is Action.WAIT
+    expired = step(current, wait, 605)
+    assert (expired.action, expired.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert wait["controller_progress_at"] == NOW.isoformat()
+
+
+def test_new_assistant_dom_progress_without_stop_rearms_inactivity_clock():
+    from playwright_auto.chatgpt import ChatGPTState
+
+    wait = {}
+    initial = snapshot(
+        state=ChatGPTState.RESPONDING, stop_visible=False,
+        response_activity_length=1, response_activity_text="a",
+    )
+    changed = snapshot(
+        state=ChatGPTState.RESPONDING, stop_visible=False,
+        response_activity_length=1, response_activity_text="b",
+    )
+    assert step(initial, wait, 0).action is Action.WAIT
+    assert step(changed, wait, 599).action is Action.WAIT
+    assert step(changed, wait, 600).action is Action.WAIT
+    assert (step(changed, wait, 1200).action, step(changed, wait, 1200).reason) == (
+        Action.REPAIR, "inactive_terminal_repair"
+    )
+
+
+def test_clock_starts_when_last_real_stop_signal_disappears():
+    from playwright_auto.chatgpt import ChatGPTState
+
+    wait = {}
+    active = snapshot(state=ChatGPTState.RESPONDING, stop_visible=True)
+    idle = snapshot(state=ChatGPTState.RESPONDING, stop_visible=False)
+    assert step(active, wait, 0).action is Action.WAIT
+    assert step(active, wait, 590).action is Action.WAIT
+    assert step(idle, wait, 605).action is Action.WAIT
+    assert (step(idle, wait, 1191).action, step(idle, wait, 1191).reason) == (
+        Action.REPAIR, "inactive_terminal_repair"
+    )
 
 
 def test_timeout_fresh_stop_wins_over_old_listener_failure():
@@ -407,7 +488,7 @@ def test_timeout_fresh_stop_wins_over_old_listener_failure():
         "controller_progress_at": (NOW - timedelta(seconds=605)).isoformat(),
         "timeout_status": "FAILURE",
     }
-    assert step(snapshot(stop_visible=True), wait).reason == "response_still_active"
+    assert step(snapshot(stop_visible=True), wait).reason == "wait_response"
     assert wait["controller_progress_at"] == NOW.isoformat()
 
 

@@ -66,6 +66,7 @@ class PromptBuilder:
         report_mode: str = "file",
         allowed_routes: Sequence[str] | None = None,
         expected_report_path: str | None = None,
+        file_authoritative: bool = False,
     ) -> str:
         mode = str(report_mode).strip().lower()
         if mode != "file":
@@ -83,7 +84,15 @@ class PromptBuilder:
         )
         if not report_path:
             raise ValueError("expected_report_path must not be empty")
-        if self._route_uses_legacy_handoff(report_path):
+        if file_authoritative:
+            guide = (
+                "The verified report file is the ONLY route authority. "
+                "The assistant reply can be free-form or empty; it does not route. "
+                "The final line in the report must contain the request-keyed "
+                "CDPA-RESULT footer with JSON: "
+                + '{"route":"' + "|".join(routes) + '"}'
+            )
+        elif self._route_uses_legacy_handoff(report_path):
             guide = (
                 "Return exactly one valid JSON object:\n"
                 + '{"route":"'
@@ -99,6 +108,11 @@ class PromptBuilder:
                 + "|".join(routes)
                 + '"}'
             )
+        guide += (
+            "\nOptional: add `summary` with a short explanation (tiếng Việt được). "
+            "Mention completed work and any blocker. Other keys are ignored; "
+            "`route` decides routing and the worker verifies the report."
+        )
         if "PAUSE" in routes:
             guide += (
                 "\nPAUSE requires an external/manual prerequisite that needs user input or approval. "
@@ -154,16 +168,13 @@ class PromptBuilder:
         if source_physical_role and str(source_physical_role).strip() == str(physical_role).strip():
             continuation = " Continue from the handoff; do not restate prior work."
         directive = (
-            "Complete substantive work before returning a route."
+            "Finish this role's work before routing."
             + continuation
-            + " If unfinished, stay in this same turn;"
-            + ("" if allow_self_route else " do not route to yourself;")
-            + " write the report and emit route JSON only for a real handoff or closure."
-            + " For a role handoff, include evidence, the next role's exact action and how to verify it."
+            + (" If unfinished, continue this turn." if allow_self_route
+               else " If unfinished, continue this turn; do not route to yourself.")
+            + " Save evidence and the next role's exact action and how to verify it in the report."
             + " If the same issue returns, state what changed or what action or decision could move it forward."
-            + " route_seq counts past role transitions; max_routes is historical metadata, not an enforced cap."
-            + " Do not hand off or stop solely because these counts meet."
-            + " Confirm the exact report exists on disk before closure; if work or checklist items remain, spawn a new CDPA team and confirm it is running before choosing DONE."
+            + " Route counts are historical, not deadlines. Do not claim DONE with open acceptance items."
         )
         if normalized == "PLAN":
             directive += " When assigning work, give the next role an implementable scope and explicit acceptance checks."
@@ -235,16 +246,22 @@ class PromptBuilder:
         )
         prompt_routes = allowed
         context = [
+            f"ROLE\nYou are {role} for the team {str(team).strip()} | {str(task_id).strip()}:",
             f"Turn: {turn_number}",
+            f"Work dir: {str(workspace).strip()}",
             f"Workspace: {str(workspace).strip()} (resolve relative report paths here)",
+            "Read AGENTS.md in this work dir before editing, if present.",
         ]
+        sections = ["\n".join(context)]
         if turn_number <= 1:
-            context.append(f"Goal: {original_goal}")
-        context.append(f"Handoff: {handoff}")
-        sections = [
-            f"You are {role} for the team {str(team).strip()} | {str(task_id).strip()}:",
-            "\n".join(context),
-        ]
+            sections.append("GOAL (THIS TURN)\nGoal: " + original_goal)
+        else:
+            sections.append("GOAL (THIS TURN)\nContinue the bounded work in the preceding handoff.")
+        sections.append(
+            "STATE & EVIDENCE\nHandoff: " + handoff
+            + ("\nRECOVERY_CONTEXT\n" + str(bounded_context).strip() if bounded_context else "")
+        )
+        sections.append("REQUIREMENTS")
         custom_constructor_included = False
         if turn_number <= 1:
             skill_guidance = (
@@ -257,26 +274,39 @@ class PromptBuilder:
                 custom_constructor_included = True
             if normalized_constructor is None or skill_guidance not in normalized_constructor:
                 sections.append(skill_guidance)
-        if bounded_context:
-            sections.append("RECOVERY_CONTEXT\n" + str(bounded_context).strip())
         sections.append(
-            self._report_section(str(workspace).strip(), expected_report_path, report_result_key)
+            "HARD CONSTRAINTS\n"
+            "- Follow the current task and existing user-approved procedures; "
+            "there is no blanket ban on operational actions. Git commit is allowed "
+            "under the task's commit policy. Browser/CDP operations, push, and "
+            "worker reload are allowed when explicitly required and authorized "
+            "by this task or an approved procedure. Verify the exact device/profile, "
+            "repository/branch, and service before acting.\n"
+            "- Otherwise leave external systems unchanged. Preserve unrelated dirty "
+            "files; do not reset/stash, switch branches, or alter other tasks' work "
+            "without authorization.\n"
+            "- Never replay an accepted or ambiguous Send or external side effect. "
+            "Do not invent missing prerequisites."
         )
         sections.append(
-            "ROUTE\n"
-            + self._guide(
-                report_mode,
-                prompt_routes,
-                expected_report_path=expected_report_path,
-            )
-        )
-        sections.append(
-            self.current_role_execution(
+            "VERIFICATION\n"
+            + self.current_role_execution(
                 role,
                 physical_role=str(physical_role).strip(),
                 source_physical_role=source_physical_role,
                 closing_role=normalized_closing_role,
                 allow_self_route=role in prompt_routes,
+            )
+        )
+        sections.append(
+            "REPORT & ROUTE\n"
+            + self._report_section(
+                str(workspace).strip(), expected_report_path, report_result_key
+            )
+            + "\n\nROUTE\n"
+            + self._guide(
+                report_mode, prompt_routes, expected_report_path=expected_report_path,
+                file_authoritative=bool(report_result_key),
             )
         )
         return BuiltPrompt(
@@ -365,7 +395,10 @@ class PromptBuilder:
             )
         if expected_report_path:
             sections.append(self._report_section(workspace, expected_report_path, report_result_key))
-            route_guide = self._guide("file", ("DONE", "PAUSE"), expected_report_path)
+            route_guide = self._guide(
+                "file", ("DONE", "PAUSE"), expected_report_path,
+                file_authoritative=bool(report_result_key),
+            )
         else:
             instruction = (
                 "Return exactly one valid JSON object using only:"

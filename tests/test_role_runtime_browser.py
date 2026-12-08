@@ -233,7 +233,7 @@ def test_malformed_result_queues_exact_parser_error_with_original_receipt_intact
     assert hop["receipt"] == request().to_dict()
 
 
-def test_missing_terminal_timeout_blocks_without_repair_or_replaying_send():
+def test_missing_terminal_timeout_queues_repair_without_replaying_send():
     class Client:
         async def install_page_observer(self):
             return None
@@ -254,10 +254,59 @@ def test_missing_terminal_timeout_blocks_without_repair_or_replaying_send():
     result = asyncio.run(RoleController().run(
         worker, state, hop, acquired, None, snapshot=snapshot(error_texts=("provider failed",)), wait_ms=0,
     ))
-    assert (result.action, result.reason) == (Action.BLOCK, "response_terminal_missing")
-    assert queued == []
-    assert state["block_code"] == "response_terminal_missing"
+    assert (result.action, result.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert len(queued) == 1
+    assert "block_code" not in state
     assert hop["receipt"] == request().to_dict()
+
+
+@pytest.mark.parametrize("accepted_visible", [False, True])
+def test_ten_minute_inactive_report_repair_requires_owned_accepted_turn(accepted_visible):
+    from playwright_auto.chatgpt import MessageSnapshot
+
+    current = snapshot(messages=(
+        (MessageSnapshot("user", "user-original", "accepted-turn", "original task", ()),)
+        if accepted_visible else ()
+    ))
+    class Client:
+        async def install_page_observer(self):
+            return None
+
+        def page_observation(self):
+            return {}
+
+        async def wait_snapshot(self, *_args, **_kwargs):
+            return current
+
+    state, hop, worker, acquired = environment(Client())
+    state.update(conversation_mode="persistent", workflow_mode="team", options={"report_mode": "file"})
+    hop.update(
+        kind="task",
+        report_result={"key": "original-report"},
+        expected_report_path=".plan/team-1/DEV_turn1.md",
+    )
+    hop["wait"]["controller_progress_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=601)
+    ).isoformat()
+    checked = []
+    queued = []
+    worker._idle_report_repair_parent = lambda *_: None
+    worker._poll_running_report_result = lambda *_args, **_kwargs: False
+    worker._check_idle_report_repair = lambda *_args, **_kwargs: checked.append(True) or True
+    worker._repair_report_without_response = lambda *_args, **_kwargs: True
+    worker._queue_format_repair = lambda *_args, **_kwargs: queued.append(True)
+
+    decision = asyncio.run(RoleController().run(
+        worker, state, hop, acquired, None, snapshot=current, wait_ms=0
+    ))
+    assert queued == []
+    assert hop["receipt"] == request().to_dict()
+    if accepted_visible:
+        assert (decision.action, decision.reason) == (Action.REPAIR, "idle_accepted_report_repair")
+        assert checked == [True]
+    else:
+        assert (decision.action, decision.reason) == (Action.WAIT, "inactive_accepted_turn_unverified")
+        assert checked == []
 
 
 def test_stable_retry_invokes_provider_retry_once_and_missing_terminal_blocks(tmp_path):
@@ -302,10 +351,9 @@ def test_stable_retry_invokes_provider_retry_once_and_missing_terminal_blocks(tm
     result = asyncio.run(RoleController().run(
         worker, state, hop, acquired, None, snapshot=snapshot(), wait_ms=0,
     ))
-    assert result.reason == "response_terminal_missing"
-    assert state["block_code"] == "response_terminal_missing"
-    assert state["retryable"] is True
-    assert queued == []
+    assert (result.action, result.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert "block_code" not in state
+    assert queued == [True]
     assert hop["receipt"] == request().to_dict()
 
 
@@ -342,7 +390,7 @@ def test_visible_allow_real_dom_snapshot_uses_one_shot_dom_click_with_intent():
     """, run))
 
 
-def test_no_result_timeout_blocks_without_retry_click_or_replay(monkeypatch):
+def test_no_result_timeout_queues_recovery_without_retry_click_or_replay(monkeypatch):
     import playwright_auto.chatgpt as module
     async def no_delay(*args, **kwargs):
         return 0
@@ -362,9 +410,8 @@ def test_no_result_timeout_blocks_without_retry_click_or_replay(monkeypatch):
             block_reason=reason, block_code=kwargs.get("code")
         )
         result = await controller.run(worker, state, hop, acquired, None, wait_ms=0)
-        assert result.action is Action.BLOCK
-        assert state["block_code"] == "response_terminal_missing"
-        assert "repair" not in state
+        assert result.action is Action.REPAIR
+        assert state.get("block_code") != "response_terminal_missing"
         assert hop["receipt"] == request().to_dict()
         assert await page.evaluate("window.retryClicks || 0") == 0
         assert await page.evaluate("window.sentPrompts || []") == []

@@ -512,8 +512,10 @@ def test_normal_prompt_is_compact_and_constructor_assets_are_not_injected(tmp_pa
         expected_report_path=".plan/alpha/alpha-plan_turn1_task-a.md",
     )
 
-    assert first.text.startswith("You are PLAN for the team alpha | task-a:")
-    assert f"Turn: 1\nWorkspace: {tmp_path} (resolve relative report paths here)\nGoal: full task\nHandoff: full task" in first.text
+    assert first.text.startswith("ROLE\nYou are PLAN for the team alpha | task-a:")
+    assert f"Work dir: {tmp_path}" in first.text
+    assert "GOAL (THIS TURN)\nGoal: full task" in first.text
+    assert "STATE & EVIDENCE\nHandoff: full task" in first.text
     assert first.constructor_included is False
     assert later.constructor_included is False
     assert restarted.constructor_included is False
@@ -531,7 +533,7 @@ def test_normal_prompt_is_compact_and_constructor_assets_are_not_injected(tmp_pa
     assert "REPOSITORY_SKILLS" not in later.text
     assert "Establish the root cause before changing or judging code" not in later.text
     assert "Discover, load, and use the relevant skills for this responsibility." in later.text
-    assert "Complete substantive work before returning a route." in later.text
+    assert "Finish this role\'s work before routing." in later.text
     assert "block_code" in later.text
     assert "resume_condition" in later.text
     assert ".plan/alpha/alpha-plan_turn1_task-a.md" not in first.text
@@ -620,7 +622,7 @@ def test_same_role_continuation_prompt_rejects_report_only_turn(tmp_path: Path):
 
     assert "Continue from the handoff; do not restate prior work." in prompt
     assert "Goal:" not in prompt
-    assert "write the report and emit route JSON only for a real handoff or closure." in prompt
+    assert "Save evidence and the next role\'s exact action and how to verify it" in prompt
     assert "DONE authority belongs to PLAN" in prompt
 
 
@@ -875,7 +877,6 @@ def test_route_contract_validates_only_worker_owned_fields():
     assert decision.handoff == ".plan/remote-team/remote-plan_turn1_task-1.md"
 
     for invalid in (
-        '{"route":"DEV","handoff":"x","extra":true}',
         '{"route":"DEV","route":"PLAN","handoff":"x"}',
         'prose {"route":"DEV","handoff":"x"}',
         '{"route":"DEV","handoff":"   "}',

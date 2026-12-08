@@ -116,6 +116,51 @@ def test_route_only_response_binds_to_exact_expected_report() -> None:
     assert parsed.decision.handoff == expected
 
 
+def test_route_summary_in_vietnamese_is_metadata_not_report_path() -> None:
+    expected = ".plan/short-reports/DEV_turn1.md"
+    text = (
+        '{"route":"PAUSE","summary":'
+        '"Đã sửa parser, 106 test PASS; thiếu grader chính thức nên tạm dừng."}'
+    )
+    parsed = parse_role_response(
+        text,
+        source_role="DEV",
+        report_mode="file",
+        allowed_routes=("PAUSE", "DONE"),
+        expected_report_path=expected,
+    )
+    assert parsed.decision.route == "PAUSE"
+    assert parsed.decision.handoff == expected
+    assert parsed.decision.summary == "Đã sửa parser, 106 test PASS; thiếu grader chính thức nên tạm dừng."
+
+
+def test_optional_unknown_route_metadata_is_ignored_but_legacy_path_is_strict() -> None:
+    expected = ".plan/short-reports/DEV_turn1.md"
+    parsed = parse_role_response(
+        '{"route":"DONE","summary":"Hoàn tất","extra":{"ok":true}}',
+        source_role="DEV", report_mode="file", allowed_routes=("DONE",),
+        closing_role="DEV", expected_report_path=expected,
+    )
+    assert parsed.decision.handoff == expected
+    assert parsed.decision.summary == "Hoàn tất"
+    with pytest.raises(RouteContractError, match="does not match"):
+        parse_role_response(
+            '{"route":"PAUSE","handoff":"Thiếu grader","summary":"Tạm dừng"}',
+            source_role="DEV", report_mode="file", allowed_routes=("PAUSE",),
+            expected_report_path=expected,
+        )
+
+
+def test_report_footer_accepts_route_and_summary_without_different_path() -> None:
+    decision = parse_report_result(
+        '# DEV\n\nĐã chạy test.\n'
+        'CDPA-RESULT key: {"route":"DONE","summary":"Đã hoàn tất kiểm thử"}\n',
+        result_key="key", expected_report_path=".plan/short-reports/DEV_turn1.md",
+        source_role="DEV", closing_role="DEV", allowed_routes=("DONE",),
+    )
+    assert decision.summary == "Đã hoàn tất kiểm thử"
+
+
 def test_route_only_response_requires_worker_supplied_expected_report() -> None:
     with pytest.raises(RouteContractError, match="requires the exact expected report path"):
         parse_role_response(
@@ -174,6 +219,29 @@ def test_new_hop_expected_report_uses_short_path(tmp_path: Path) -> None:
 
     assert worker._expected_workflow_report(state, hop) == ".plan/short-reports/DEV_turn2.md"
 
+def test_worker_pause_summary_is_display_only_and_report_remains_mandatory(tmp_path: Path) -> None:
+    from playwright_auto.cdpa_worker import _active_hop
+    from test_cdpa_worker import setup_task
+
+    _, _, state, worker = setup_task(
+        tmp_path, task_id="task-pause-summary", roles=("PLAN", "DEV", "REVIEW")
+    )
+    hop = _active_hop(state)
+    expected = ".plan/" + state["team"] + "/PLAN_turn1.md"
+    hop["expected_report_path"] = expected
+    report = tmp_path / expected
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("# PLAN\\n\\nBlocked by approval.\\n", encoding="utf-8")
+    hop["response"] = '{"route":"PAUSE","summary":"Đã chạy test; chờ người dùng duyệt."}'
+    hop["state"] = "responded"
+    worker._responded(state, hop)
+
+    assert state["status"] == "PAUSED"
+    assert state["pause_reason"] == "Đã chạy test; chờ người dùng duyệt."
+    assert hop["report_path"] == expected
+    assert state["reports"][-1]["summary"] == state["pause_reason"]
+
+
 def test_worker_admits_route_only_with_persisted_expected_report(tmp_path: Path) -> None:
     from playwright_auto.chatgpt import MessageSnapshot
     from playwright_auto.cdpa_worker import _active_hop
@@ -201,12 +269,14 @@ def test_worker_routes_short_report_with_exact_file_evidence(tmp_path: Path) -> 
     report = tmp_path / expected
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text("# PLAN\\n\\nVerified.\\n", encoding="utf-8")
-    hop["response"] = '{"route":"DEV"}'
+    hop["response"] = '{"route":"DEV","summary":"Đã hoàn tất bản sửa và 106 bài kiểm tra."}'
     hop["state"] = "responded"
 
     worker._responded(state, hop)
 
     assert hop["route"] == "DEV"
     assert hop["report_path"] == expected
+    assert hop["route_summary"] == "Đã hoàn tất bản sửa và 106 bài kiểm tra."
+    assert state["route_timeline"][-1]["summary"] == hop["route_summary"]
     assert len(hop["report_sha256"]) == 64
     assert _active_hop(state)["target_role"] == "DEV"

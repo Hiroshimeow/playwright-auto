@@ -9102,6 +9102,7 @@ class CDPAWorker:
                 else tuple(task_workflow_definitions(state, self.config)) + ("PAUSE", "DONE")
             ),
             closing_role=(str(state.get("closing_role") or "") or None),
+            expected_report_path=hop.get("expected_report_path"),
         )
         if parsed.inline_report is not None:
             return
@@ -9191,6 +9192,7 @@ class CDPAWorker:
                 source_role=role,
                 allowed_routes=("PAUSE", "DONE"),
                 allow_non_plan_done=True,
+                expected_report_path=hop.get("expected_report_path"),
             )
             return
         route_contract = self._frozen_route_contract(state, role)
@@ -9204,6 +9206,7 @@ class CDPAWorker:
                 else tuple(task_workflow_definitions(state, self.config)) + ("PAUSE", "DONE")
             ),
             closing_role=(str(state.get("closing_role") or "") or None),
+            expected_report_path=hop.get("expected_report_path"),
         )
 
     def _validated_report_evidence(
@@ -9266,6 +9269,7 @@ class CDPAWorker:
                     report_mode="file",
                     allowed_routes=allowed_routes,
                     closing_role=closing_role,
+                    expected_report_path=expected,
                 )
             except (RoutePolicyError, RouteContractError, ValueError):
                 return False
@@ -9312,6 +9316,7 @@ class CDPAWorker:
             report_mode=_report_mode(state),
             allowed_routes=route_contract.allowed_routes,
             closing_role=(str(state.get("closing_role") or "") or None),
+            expected_report_path=hop.get("expected_report_path"),
         )
         decision = parsed.decision
         if parsed.inline_report is not None:
@@ -9769,13 +9774,11 @@ class CDPAWorker:
         current_url = getattr(getattr(acquired.client, "page", None), "url", acquired.url)
         if any(_recoverable_conversation_identity(url) != expected for url in (acquired.url, current_url)):
             raise mismatch("conversation")
-        if str(acquired.page_id) != receipt_page_id:
-            raise mismatch("page")
         deadline = time.monotonic() + max(0.0, float(self.config.workspace_timeout_seconds))
         while True:
             snapshot = await acquired.client.assert_ownership()
             if (
-                str(snapshot.page_id) != receipt_page_id
+                str(snapshot.page_id) != str(acquired.page_id)
                 or snapshot.page_role != role_record.get("physical_role")
                 or str(snapshot.page_task_id) != str(state["task_id"])
                 or str(snapshot.page_team) != str(state["team"])
@@ -10158,7 +10161,7 @@ class CDPAWorker:
         self, state: dict[str, Any], hop: dict[str, Any], *, force: bool = False,
     ) -> bool:
         observation = hop.get("report_result")
-        if not isinstance(observation, dict) or hop.get("response"):
+        if not isinstance(observation, dict):
             return False
         now = datetime.now(timezone.utc)
         checked_at = parse_time(observation.get("checked_at"))
@@ -10168,7 +10171,9 @@ class CDPAWorker:
         ):
             return False
         observation["checked_at"] = now.isoformat()
-        result = self._read_completed_report_result(state, hop)
+        result = self._read_completed_report_result(
+            state, hop, allow_recorded_response=bool(hop.get("response")),
+        )
         if result is None:
             return False
         decision, evidence, contract = result
@@ -11112,6 +11117,15 @@ class CDPAWorker:
             state["block_reason"] = None
             return
         role = str(hop["target_role"])
+        # For a modern file-backed accepted turn, the signed report footer
+        # is the only route authority. The assistant DOM may be empty, stale,
+        # malformed, or in a different presentation format.
+        if isinstance(hop.get("report_result"), Mapping) and hop.get("receipt"):
+            if self._poll_running_report_result(state, hop, force=True):
+                return
+            hop["state"] = "waiting"
+            state["active_action"] = "wait_response"
+            return
         solo = state.get("workflow_mode") == "solo"
         if solo and not hop.get("expected_report_path"):
             try:
@@ -11128,6 +11142,7 @@ class CDPAWorker:
             hop_update: dict[str, Any] = {
                 "route": decision.route,
                 "routed_handoff": decision.handoff,
+                "route_summary": decision.summary,
                 "state": "routed",
             }
             if decision.route == "DONE":
@@ -11208,6 +11223,7 @@ class CDPAWorker:
                     "source_role": role,
                     "route": decision.route,
                     "handoff": decision.handoff,
+                    **({"summary": decision.summary} if decision.summary else {}),
                 }
             )
             state["roles"][role]["status"] = "idle"
@@ -11230,7 +11246,7 @@ class CDPAWorker:
             state["active_role"] = role
             state["active_hop_id"] = hop["hop_id"]
             state["active_action"] = "paused"
-            state["pause_reason"] = decision.handoff
+            state["pause_reason"] = decision.summary or decision.handoff
             return
         response_mode = _report_mode(state)
         legacy_inline = response_mode == "inline"
@@ -11251,6 +11267,7 @@ class CDPAWorker:
                 report_mode=response_mode,
                 allowed_routes=response_allowed_routes,
                 closing_role=role if solo else (str(state.get("closing_role") or "") or None),
+                expected_report_path=hop.get("expected_report_path"),
             )
             decision = parsed.decision
             inline_report = parsed.inline_report
@@ -11355,7 +11372,7 @@ class CDPAWorker:
                 raise ValueError("task options must be mutable during legacy report migration")
             options["report_mode"] = "file"
         self._commit_route_with_report(
-            state, hop, RouteDecision(decision.route, routed_handoff),
+            state, hop, RouteDecision(decision.route, routed_handoff, decision.summary),
             ReportEvidence(report_path, report_sha256, report_size), route_contract=route_contract,
         )
 
@@ -11385,6 +11402,7 @@ class CDPAWorker:
             "sha256": evidence.sha256,
             "size": evidence.size,
             "created_at": utc_now(),
+            "summary": hop.get("route_summary"),
         })
 
     def _commit_route_with_report(
@@ -11408,6 +11426,7 @@ class CDPAWorker:
                 "report_sha256": report_sha256,
                 "report_size": report_size,
                 "route": decision.route,
+                "route_summary": decision.summary,
                 "state": "routed",
             }
         )
@@ -11420,7 +11439,10 @@ class CDPAWorker:
             material_type="handoff",
             version=str(state.get("route_contract_id") or f"hop-{hop['hop_id']}"),
             content=json.dumps(
-                {"route": decision.route, "handoff": decision.handoff},
+                {
+                    "route": decision.route, "handoff": decision.handoff,
+                    **({"summary": decision.summary} if decision.summary else {}),
+                },
                 ensure_ascii=False,
                 sort_keys=True,
             ),
@@ -11436,6 +11458,7 @@ class CDPAWorker:
                 "source_role": role,
                 "route": decision.route,
                 "report_path": report_path,
+                **({"summary": decision.summary} if decision.summary else {}),
                 **({"kind": "report_route_recovered"} if recovered_from_report else {}),
             }
         )
@@ -11476,6 +11499,7 @@ class CDPAWorker:
             state["active_role"] = role
             state["active_hop_id"] = hop["hop_id"]
             state["active_action"] = "paused"
+            state["pause_reason"] = decision.summary
             return
         if route_contract is not None:
             try:

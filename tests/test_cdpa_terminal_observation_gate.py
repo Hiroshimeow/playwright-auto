@@ -255,7 +255,23 @@ def case(tmp_path):
     assert hop["receipt"] == receipt_before
     assert hop["request_id"] == request_id
     assert ledger.peek(request_id).attempts == 1
-    assert len(state["hops"]) == 1
+    if state.get("_expect_report_route"):
+        assert len(state["hops"]) == 2
+        parent, successor = state["hops"]
+        assert parent["route"] == "TEST"
+        assert successor["target_role"] == "TEST"
+        assert successor["source_role"] == "PLAN"
+        assert successor.get("receipt") is None
+        assert successor["request_id"] != request_id
+    elif state.get("_expect_repair"):
+        assert len(state["hops"]) == 2
+        parent, repair = state["hops"]
+        assert repair["kind"] == "route_repair"
+        assert repair["parent_hop_id"] == parent["hop_id"]
+        assert repair.get("receipt") is None
+        assert repair["request_id"] != request_id
+    else:
+        assert len(state["hops"]) == 1
 
 
 def test_stale_old_turn_is_refreshed_before_empty_timeout(case):
@@ -280,9 +296,10 @@ def test_fresh_frame_without_accepted_boundary_is_unverified(case, messages):
     full = case.old() if messages == "older" else case.snapshot()
     client = case.client(case.old(), full)
     result = case.run(client)
-    assert result.action is Action.BLOCK
-    assert result.reason == "accepted_report_latest_turn_unverified"
-    assert case.state["block_code"] == result.reason
+    assert (result.action, result.reason) == (
+        Action.WAIT, "inactive_accepted_turn_unverified"
+    )
+    assert case.state.get("block_code") is None
     assert case.hop["wait"]["controller_reason"] == result.reason
     assert client.calls == [(False, 0), (True, 0)]
     assert case.controller.observed == [full]
@@ -290,12 +307,14 @@ def test_fresh_frame_without_accepted_boundary_is_unverified(case, messages):
     case.assert_read_only(client)
 
 
-def test_genuine_empty_accepted_frame_keeps_existing_timeout(case):
+def test_genuine_empty_accepted_frame_queues_distinct_repair_without_replay(case):
     full = case.current()
     client = case.client(case.old(), full)
+    case.state["_expect_repair"] = True
     result = case.run(client)
-    assert result.action is Action.BLOCK
-    assert result.reason == "response_terminal_missing"
+    assert (result.action, result.reason) == (
+        Action.REPAIR, "idle_accepted_report_repair"
+    )
     assert client.calls == [(False, 0), (True, 0)]
     assert case.controller.observed == [full]
     assert case.hop["wait"]["bound_assistant_message_id"] == CURRENT_ASSISTANT
@@ -346,32 +365,35 @@ def test_idle_report_repair_rejects_newer_user_after_accepted_turn(case, monkeyp
     case.assert_read_only(client)
 
 
-def test_fresh_terminal_samples_once_then_validates_real_report_contract(case):
+def test_report_footer_not_dom_decides_final_route(case):
     text = case.report_response()
     full = case.current(text, actions=("copy",))
-    response = full.messages[-1]
-    # Production validation and exact report resolution are not mocked.
-    case.worker._validate_response_candidate(case.state, case.hop, response)
-    evidence = case.worker._terminal_route_evidence(case.state, case.hop, response)
-    assert evidence["route"] == "TEST"
-    assert evidence["report_sha256"]
     client = case.client(case.old(), full)
     first = case.run(client)
-    assert first.action is Action.WAIT and first.reason == "result_stability"
-    assert case.hop["wait"]["result_samples"] == 1
+    assert (first.action, first.reason) == (
+        Action.WAIT, "inactive_report_repair_unverified"
+    )
     assert len(case.controller.observed) == 1
     assert not case.hop.get("response")
-    case.hop["wait"]["result_seen_at"] = (
-        datetime.now(timezone.utc) - timedelta(seconds=6)
-    ).isoformat()
+    assert case.hop.get("route") is None
+
+    # The answer on the tab is unchanged. Only the exact report footer
+    # changes, and only that verified file is permitted to advance the route.
+    report = case.root / case.hop["expected_report_path"]
+    footer = json.dumps({"route": "TEST", "summary": "Đã xác minh báo cáo."}, ensure_ascii=False)
+    with report.open("a", encoding="utf-8") as stream:
+        stream.write(
+            f"\nCDPA-RESULT {case.hop['report_result']['key']}: {footer}\n"
+        )
     client.cheap = full
+    case.state["_expect_report_route"] = True
     second = case.run(client)
-    assert second.action is Action.ACCEPT and second.reason == "valid_bound_result"
-    assert case.hop["wait"]["result_samples"] == 2
-    assert case.hop["state"] == "responded"
-    assert case.hop["response"] == text
+    assert (second.action, second.reason) == (Action.ACCEPT, "verified_report_result")
+    assert case.hop["route"] == "TEST"
+    assert case.hop["route_summary"] == "Đã xác minh báo cáo."
+    assert case.hop["report_path"] == case.hop["expected_report_path"]
+    assert not case.hop.get("response")
     assert len(case.controller.observed) == 2
-    assert sum(force for force, _ in client.calls) <= 2
     case.assert_read_only(client)
 
 
@@ -383,8 +405,9 @@ def test_post_bind_virtualized_user_keeps_proven_assistant_authority(case):
     )
     client = case.client(case.old(), full)
     result = case.run(client)
-    assert result.reason == "response_terminal_missing"
-    assert result.action is Action.BLOCK
+    assert (result.action, result.reason) == (
+        Action.WAIT, "inactive_report_repair_unverified"
+    )
     assert client.calls == [(False, 0), (True, 0)]
     assert case.hop["wait"]["bound_assistant_message_id"] == CURRENT_ASSISTANT
     case.assert_read_only(client)
@@ -400,9 +423,14 @@ def test_post_baseline_operator_steering_remains_valid(case):
     assert full.messages[0].message_id not in case.receipt.baseline.user_message_ids
     client = case.client(case.old(), full)
     result = case.run(client)
-    assert result.action is Action.WAIT and result.reason == "result_stability"
+    assert (result.action, result.reason) == (
+        Action.WAIT, "inactive_report_repair_unverified"
+    )
+    # Post-baseline steering is still tracked for identity and safety,
+    # but cannot become route authority without a verified report.
     assert case.hop["wait"]["bound_assistant_message_id"] == "assistant-steered"
-    assert case.hop["wait"]["result_samples"] == 1
+    assert not case.hop.get("route")
+    assert not case.hop.get("response")
     assert client.calls == [(False, 0), (True, 0)]
     case.assert_read_only(client)
 
@@ -464,7 +492,7 @@ def test_full_read_cancellation_propagates_without_fallback(case):
 
 @pytest.mark.parametrize("scope", [
     "predeadline", "active_stop", "active_projection", "pre_send", "history",
-    "route_repair", "report_repair", "temporary", "solo", "inline",
+    "route_repair", "report_repair", "temporary", "inline",
 ])
 def test_no_extra_full_read_outside_normal_persistent_file_wait(case, scope):
     kwargs = {}
@@ -491,6 +519,20 @@ def test_no_extra_full_read_outside_normal_persistent_file_wait(case, scope):
     assert result.action not in {Action.ACCEPT, Action.RETRY, Action.REFRESH, Action.REPAIR}
     assert client.calls == [(False, 0)]
     assert case.controller.observed == [cheap]
+    case.assert_read_only(client)
+
+
+def test_solo_file_inactive_turn_uses_owned_full_read_before_repair(case):
+    case.state["workflow_mode"] = "solo"
+    case.state["_expect_repair"] = True
+    full = case.current()
+    client = case.client(case.old(), full)
+    result = case.run(client)
+    assert (result.action, result.reason) == (
+        Action.REPAIR, "inactive_terminal_repair"
+    )
+    assert client.calls == [(False, 0), (True, 0)]
+    assert case.hop["receipt"] == case.receipt.to_dict()
     case.assert_read_only(client)
 
 

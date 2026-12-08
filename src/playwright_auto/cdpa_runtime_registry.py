@@ -13,9 +13,9 @@ TERMINAL = frozenset({"DONE", "STOPPED"})
 ACTIVE_HOP_STATES = frozenset({"pre_send", "sending", "sent", "waiting", "responded", "routed"})
 MINIMUM_DEADLINE_SECONDS = 0.5
 ACTIVE_REPORT_CHECK_SECONDS = 15
-# Inspect an accepted held turn at minutes 5, 10, and 20, then stop.
+# Inspect an accepted BLOCKED turn at 5, 10, 20 minutes, then every 10 minutes.
 _HELD_REPORT_CHECK_SECONDS = (300, 600, 1200)
-_HELD_REPORT_CHECK_GRACE_SECONDS = 60
+_HELD_REPORT_POLL_SECONDS = 600
 REPORT_RECHECK_PENDING_MESSAGE = (
     "The accepted turn did not return a complete result. CDPA will recheck the exact report "
     "and continue if it verifies a route."
@@ -108,23 +108,15 @@ REPORT_ONLY_ROUTE_CODES = REPORT_RECOVERABLE_BLOCK_CODES | frozenset({
 
 
 def held_report_check(state: Mapping[str, Any], now: float) -> tuple[int, float] | None:
-    status = state.get("status")
-    active_id = state.get("active_hop_id")
-    if status == "STOPPED":
-        active_id = (state.get("cleanup") or {}).get("active_hop_id")
-        held_at = _timestamp(state.get("stopped_at"))
-    elif status == "BLOCKED":
-        held_at = _timestamp(state.get("blocked_at"))
-    elif status == "PAUSED":
-        control = next(
-            (item for item in reversed(state.get("controls") or [])
-             if item.get("action") == "pause" and item.get("status") == "applied"),
-            {},
-        )
-        held_at = _timestamp(control.get("applied_at") or control.get("requested_at"))
-    else:
+    if state.get("status") != "BLOCKED":
         return None
-    if held_at is None or now > held_at + _HELD_REPORT_CHECK_SECONDS[-1] + _HELD_REPORT_CHECK_GRACE_SECONDS:
+    if str(state.get("block_code") or "").strip().lower() in {
+        "rate_limit_cooldown", "http_429", "provider_rate_limit",
+    }:
+        return None
+    active_id = state.get("active_hop_id")
+    held_at = _timestamp(state.get("blocked_at"))
+    if held_at is None:
         return None
     for hop in state.get("hops") or []:
         if hop.get("hop_id") != active_id:
@@ -140,6 +132,8 @@ def held_report_check(state: Mapping[str, Any], now: float) -> tuple[int, float]
         if remaining:
             # If the worker was offline, coalesce overdue checks instead of bursting.
             return int(active_id), max((due for due in remaining if due <= now), default=remaining[0])
+        # Do not stop observing at minute 20. No browser action or auto Resume.
+        return int(active_id), max(checked_at or held_at, held_at + _HELD_REPORT_CHECK_SECONDS[-1]) + _HELD_REPORT_POLL_SECONDS
     return None
 
 
