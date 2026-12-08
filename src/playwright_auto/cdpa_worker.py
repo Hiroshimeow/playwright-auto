@@ -20743,6 +20743,11 @@ class CDPAWorker:
                 # duplicate scheduling.
                 schedule_due(time.time())
                 await refresh_lease_snapshot(lease_endpoints_before)
+                # Do not defer task rows until every concurrently running role finishes.
+                # A new role can start while another task still owns its endpoint lease.
+                if projection_error is None and affected:
+                    self._publish_affected(affected)
+                    affected.clear()
             if projection_error is not None:
                 print(
                     f"cdpa-worker: dashboard projection failed: {type(projection_error).__name__}: {projection_error}",
