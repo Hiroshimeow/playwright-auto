@@ -13,9 +13,9 @@ TERMINAL = frozenset({"DONE", "STOPPED"})
 ACTIVE_HOP_STATES = frozenset({"pre_send", "sending", "sent", "waiting", "responded", "routed"})
 MINIMUM_DEADLINE_SECONDS = 0.5
 ACTIVE_REPORT_CHECK_SECONDS = 15
-_HELD_REPORT_CHECK_SECONDS = (180, 600, 1740)
-BLOCKED_AUTO_RESUME_INTERVAL_SECONDS = 300
-BLOCKED_AUTO_RESUME_MAX_ATTEMPTS = 4
+# Inspect an accepted held turn at minutes 5, 10, and 20, then stop.
+_HELD_REPORT_CHECK_SECONDS = (300, 600, 1200)
+_HELD_REPORT_CHECK_GRACE_SECONDS = 60
 REPORT_RECHECK_PENDING_MESSAGE = (
     "The accepted turn did not return a complete result. CDPA will recheck the exact report "
     "and continue if it verifies a route."
@@ -96,78 +96,15 @@ def next_recovering_resume_control(state: Mapping[str, Any]) -> dict[str, Any] |
     )
 
 
-# Only transient workflow failures may be resumed without an operator.
-# Unknown/guarded blocks remain visible for deliberate manual recovery.
-_BLOCKED_AUTO_RESUMABLE_CODES = REPORT_RECOVERABLE_BLOCK_CODES | frozenset({
+# A verified accepted report can finish a recoverable BLOCKED hop without a
+# browser action. Identity or authorization holds cannot route via file alone.
+REPORT_ONLY_ROUTE_CODES = REPORT_RECOVERABLE_BLOCK_CODES | frozenset({
     "unexpected_error",
     "ui_error",
     "role_offline",
     "response_timeout",
     "response_wait_error",
 })
-_BLOCKED_AUTO_INTERVENTION_MARKERS = (
-    "cloudflare",
-    "captcha",
-    "challenge",
-    "verify you are human",
-    "login required",
-    "sign in",
-    "authentication",
-    "one-time password",
-    "two-factor",
-    "mfa",
-    "otp required",
-    "human intervention",
-    "operator intervention",
-    "manual intervention",
-    "user action required",
-    "payment required",
-)
-
-
-def blocked_auto_resume_check(
-    state: Mapping[str, Any], now: float,
-) -> tuple[int, float] | None:
-    """Schedule at most four 5-minute recovery attempts for one blocked hop.
-
-    Controls and the exact Send ledger remain the only authority to Resume.
-    The registry merely supplies a restart-safe due time, with no browser action.
-    """
-    if str(state.get("status") or "").upper() != "BLOCKED" or is_independent_task(state):
-        return None
-    code = str(state.get("block_code") or "").strip().lower()
-    if code not in _BLOCKED_AUTO_RESUMABLE_CODES:
-        return None
-    reason = str(state.get("block_reason") or "").lower()
-    if any(marker in (code + " " + reason) for marker in _BLOCKED_AUTO_INTERVENTION_MARKERS):
-        return None
-    if any(
-        isinstance(control, Mapping)
-        and control.get("status") in {"requested", "recovering"}
-        for control in state.get("controls") or ()
-    ):
-        return None
-    hop_id = state.get("active_hop_id")
-    if not isinstance(hop_id, int) or _active_hop_state(state) not in {
-        "pre_send", "sending", "sent", "waiting", "responded",
-    }:
-        return None
-    held_at = _timestamp(state.get("blocked_at"))
-    if held_at is None:
-        return None
-    history = state.get("blocked_auto_resume")
-    # A Resume can briefly persist RUNNING and then re-block the same hop.
-    # The retry budget belongs to that hop, not to each new blocked_at value.
-    same_hop = isinstance(history, Mapping) and history.get("hop_id") == hop_id
-    try:
-        attempts = int(history.get("attempts") or 0) if same_hop else 0
-    except (TypeError, ValueError):
-        return None
-    if not 0 <= attempts < BLOCKED_AUTO_RESUME_MAX_ATTEMPTS:
-        return None
-    previous = _timestamp(history.get("last_attempt_at")) if same_hop else None
-    deadline = max(previous or held_at, held_at) + BLOCKED_AUTO_RESUME_INTERVAL_SECONDS
-    return hop_id, deadline
 
 
 def held_report_check(state: Mapping[str, Any], now: float) -> tuple[int, float] | None:
@@ -187,7 +124,7 @@ def held_report_check(state: Mapping[str, Any], now: float) -> tuple[int, float]
         held_at = _timestamp(control.get("applied_at") or control.get("requested_at"))
     else:
         return None
-    if held_at is None or now > held_at + 1800:
+    if held_at is None or now > held_at + _HELD_REPORT_CHECK_SECONDS[-1] + _HELD_REPORT_CHECK_GRACE_SECONDS:
         return None
     for hop in state.get("hops") or []:
         if hop.get("hop_id") != active_id:
@@ -337,15 +274,10 @@ class CDPARuntimeRegistry:
             or any(isinstance(item, Mapping) and item.get("status") == "requested" for item in controls)
         ):
             return now + MINIMUM_DEADLINE_SECONDS
-        report_checks = [
-            check for check in (
-                held_report_check(state, now),
-                blocked_auto_resume_check(state, now),
-            ) if check is not None
-        ]
+        held = held_report_check(state, now)
         report_due = (
-            max(min(check[1] for check in report_checks), now + MINIMUM_DEADLINE_SECONDS)
-            if report_checks else None
+            max(held[1], now + MINIMUM_DEADLINE_SECONDS)
+            if held is not None else None
         )
         if bool(cleanup.get("retry_suppressed")):
             return report_due

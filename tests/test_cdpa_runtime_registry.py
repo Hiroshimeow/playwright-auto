@@ -49,15 +49,15 @@ def test_held_reports_keep_three_deadlines_across_worker_restart():
     blocked["blocked_at"] = datetime.fromtimestamp(1000, timezone.utc).isoformat()
     observation = {"key": "verified-result-key"}
     blocked["hops"][0].update(report_result=observation, receipt={"user_message_id": "accepted"})
-    for deadline in (1180, 1600, 2740):
+    for deadline in (1300, 1600, 2200):
         registry = CDPARuntimeRegistry.hydrate([blocked], now=deadline - 10)
         assert registry.next_due_at() == deadline
         assert held_report_check(blocked, deadline) == (1, deadline)
         observation["checked_at"] = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
-    assert held_report_check(blocked, 2741) is None
+    assert held_report_check(blocked, 2201) is None
     observation.pop("checked_at")
     assert held_report_check(blocked, 1800) == (1, 1600)
-    assert held_report_check(blocked, 2801) is None
+    assert held_report_check(blocked, 2261) is None
 
 
 def test_due_tasks_do_not_starve_old_normal_work_behind_new_urgent_repairs():

@@ -245,7 +245,7 @@ def test_held_state_report_check_does_not_wait_for_an_advance_tick(tmp_path, mon
     h.store.save(h.path, state)
     # The store stamps blocked_at on save; age it on disk so the first held check (180 s) is due.
     manifest = json.loads(h.path.read_text(encoding="utf-8"))
-    manifest["blocked_at"] = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+    manifest["blocked_at"] = (datetime.now(timezone.utc) - timedelta(seconds=360)).isoformat()
     h.path.write_text(json.dumps(manifest), encoding="utf-8")
     _write_report(h, tmp_path)
 
@@ -551,7 +551,7 @@ def test_queued_resume_control_on_held_task_is_not_starved_by_report_only_path(t
     state["block_code"] = "operator_test_block"
     h.store.save(h.path, state)
     manifest = json.loads(h.path.read_text(encoding="utf-8"))
-    manifest["blocked_at"] = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+    manifest["blocked_at"] = (datetime.now(timezone.utc) - timedelta(seconds=360)).isoformat()
     h.path.write_text(json.dumps(manifest), encoding="utf-8")
     h.store.request_control(h.path, "resume", reason="operator resume")
     queued = h.store.load(h.path)

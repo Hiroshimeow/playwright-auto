@@ -3764,7 +3764,7 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
     store, state, worker, path, hop, _, _ = _prepare_sent_waiting_task(
         tmp_path, task_id="task-late-file-result", solo=solo,
     )
-    held_at = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
+    held_at = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
     state["status"] = status
     if status == "BLOCKED":
         state["block_code"] = block_code
@@ -3833,7 +3833,7 @@ def test_paused_resume_discards_drifted_held_report_then_rechecks_before_page(
     state["status"] = "PAUSED"
     state["controls"].append({
         "action": "pause", "status": "applied", "control_id": 1,
-        "requested_at": (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat(),
+        "requested_at": (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(),
     })
     store.save(path, state)
     expected = hop["expected_report_path"]

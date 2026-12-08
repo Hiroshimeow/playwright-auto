@@ -77,16 +77,16 @@ This preserves task ID, endpoint, active hop, request ledger, conversation owner
 
 There is no public `--reuse-team` flow.
 
-For transient workflow `BLOCKED` states, the existing worker scheduler checks the exact
-saved report/Send evidence and queues at most **four worker-origin Resumes** for the
-same hop, at least **five minutes apart**. The timer is durable across worker
-restarts, never resends an accepted or ambiguous prompt, and stops when work
-resumes or the hop changes. A verified late report can be routed directly,
-without waiting for a browser restart. Cloudflare/CAPTCHA, login/MFA, model
-verification, budget/guard exhaustion, operator-required conditions, and
-unknown block codes remain **manual holds**. After four failed attempts, the
-task stays BLOCKED until an operator resolves it; no implicit Restart Role or
-fresh-conversation replacement occurs.
+When a workflow is `BLOCKED` after a verified accepted Send, the worker
+checks its exact saved report up to **three times within 20 minutes** (minutes
+5, 10, and 20). A report with the correct request identity, valid route and
+handoff can advance a recoverable block without a browser action. An absent,
+unchanged or invalid report leaves the task `BLOCKED` after the final check.
+These checks never queue Resume, Retry, Restart Role or a new Send. Operator
+Pause/Stop remains authoritative; security/identity/authorization blocks
+cannot be cleared merely by placing a report-shaped file. Previously saved
+`blocked_auto_resume` counters are historical data and no longer trigger
+worker recovery.
 
 ### Execution accounting
 

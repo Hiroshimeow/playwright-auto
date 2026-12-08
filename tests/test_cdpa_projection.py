@@ -831,7 +831,7 @@ def test_projection_rewrites_waiting_dependency_ids_to_team_names(tmp_path: Path
 def test_projection_reports_when_automatic_report_checks_have_ended(tmp_path: Path):
     raw = raw_task(tmp_path)
     now = datetime.now(timezone.utc)
-    blocked_at = now - timedelta(minutes=29, seconds=20)
+    blocked_at = now - timedelta(minutes=19, seconds=20)
     raw.update(
         status="BLOCKED",
         blocked_at=blocked_at.isoformat(),
@@ -848,7 +848,7 @@ def test_projection_reports_when_automatic_report_checks_have_ended(tmp_path: Pa
     pending = build_task_projection(raw, tasks=[raw]).detail["primary_problem"]
     assert pending["message"] == raw["block_reason"]
 
-    hop["report_result"]["checked_at"] = (blocked_at + timedelta(minutes=29)).isoformat()
+    hop["report_result"]["checked_at"] = (blocked_at + timedelta(minutes=20)).isoformat()
     finished = build_task_projection(raw, tasks=[raw]).detail["primary_problem"]
     assert finished["code"] == pending["code"]
     assert "Automatic checks for the exact report have ended" in finished["message"]

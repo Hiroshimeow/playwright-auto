@@ -101,8 +101,8 @@ from .cdpa_runtime_registry import (
     MINIMUM_DEADLINE_SECONDS,
     MISSING_TERMINAL_RESULT_BLOCK_CODES,
     REPORT_RECOVERABLE_BLOCK_CODES,
+    REPORT_ONLY_ROUTE_CODES,
     active_report_check,
-    blocked_auto_resume_check,
     held_report_check,
     next_recovering_resume_control,
     pause_superseding_recovering_resume,
@@ -10208,17 +10208,11 @@ class CDPAWorker:
                 before = self._load_manifest_cached(path, force=True)
                 now = datetime.now(timezone.utc)
                 held = held_report_check(before, now.timestamp())
-                active = active_report_check(before)
-                auto = blocked_auto_resume_check(before, now.timestamp())
-                checks = [check for check in (held, active, auto) if check is not None]
-                if (
-                    not checks or min(check[1] for check in checks) > now.timestamp()
-                    or _next_requested_control(before)
-                ):
+                check = held or active_report_check(before)
+                if check is None or check[1] > now.timestamp() or _next_requested_control(before):
                     return before
                 state = copy.deepcopy(before)
-                selected_check = min(checks, key=lambda check: check[1])
-                hop = next(h for h in state["hops"] if h["hop_id"] == selected_check[0])
+                hop = next(h for h in state["hops"] if h["hop_id"] == check[0])
                 if isinstance(hop.get("report_result"), dict) and hop.get("receipt") and not hop.get("report_path"):
                     hop["report_result"]["checked_at"] = now.isoformat()
                     result = await asyncio.to_thread(self._read_completed_report_result, state, hop)
@@ -10229,8 +10223,7 @@ class CDPAWorker:
                         resume_from_report = bool(
                             held and state.get("status") == "BLOCKED"
                             and (
-                                state.get("block_code") in REPORT_RECOVERABLE_BLOCK_CODES
-                                or auto is not None
+                                state.get("block_code") in REPORT_ONLY_ROUTE_CODES
                             )
                             and state.get("active_hop_id") == hop["hop_id"]
                             and hop.get("state") == "waiting"
@@ -10251,11 +10244,9 @@ class CDPAWorker:
                             self._register_role_report(state, hop, evidence)
                             hop.update(report_path=evidence.path, report_sha256=evidence.sha256,
                                        report_size=evidence.size)
-                saved = self._persist_transport_result(path, before, state, defer_to_control=True)
-                if auto is not None and auto[1] <= now.timestamp() and saved.get("status") == "BLOCKED":
-                    saved = self.store.request_blocked_auto_resume(path, now=now.timestamp())
-                    self._remember_manifest(path, saved)
-                return saved
+                return self._persist_transport_result(
+                    path, before, state, defer_to_control=True,
+                )
         except BlockingIOError:
             return None
 
@@ -20371,15 +20362,13 @@ class CDPAWorker:
                     if task_id in active_ids or scheduled_versions.get(task_id) == version:
                         continue
                     held_check = held_report_check(state, at)
-                    auto_check = blocked_auto_resume_check(state, at)
-                    checks = [
-                        due for due in (held_check, active_report_check(state), auto_check)
-                        if due is not None
-                    ]
+                    active_check = active_report_check(state)
                     report_due = (
                         not control_in_flight
-                        and bool(checks)
-                        and min(due[1] for due in checks) <= at
+                        and any(
+                            due is not None and due[1] <= at
+                            for due in (held_check, active_check)
+                        )
                     )
 
                     def observe_report_only() -> None:
@@ -20389,10 +20378,9 @@ class CDPAWorker:
                         active_ids.add(task_id)
                         scheduled_versions[task_id] = version
 
-                    # Held and blocked auto-recovery checks are read-only until
-                    # the due manifest has been reconciled under its task lock.
-                    # Active checks may still use the normal endpoint path.
-                    if report_due and (held_check is not None or auto_check is not None):
+                    # Held report checks only inspect durable evidence. They never
+                    # queue a Resume or perform a browser Send.
+                    if report_due and held_check is not None:
                         observe_report_only()
                         continue
                     selected_endpoint = endpoint_id
