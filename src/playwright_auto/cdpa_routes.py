@@ -16,6 +16,7 @@ from .file_lock import exclusive_file_lock, fsync_parent_directory
 ROUTES = frozenset({"PLAN", "DEV", "REVIEW", "TEST", "AUDIT", "PAUSE", "DONE"})
 _REPORT_MODES = frozenset({"file", "inline"})
 _KEYS = frozenset({"route", "handoff"})
+_ROUTE_ONLY_KEYS = frozenset({"route"})
 REPORT_RESULT_LABEL = "CDPA-RESULT"
 _FENCE = re.compile(r"^```json\s*(\{.*\})\s*```$", re.DOTALL | re.IGNORECASE)
 
@@ -111,6 +112,7 @@ def parse_route_response(
     allowed_routes: Sequence[str] | None = None,
     closing_role: str | None = None,
     allow_non_plan_done: bool = False,
+    expected_report_path: str | None = None,
 ) -> RouteDecision:
     source = str(text).strip()
     match = _FENCE.fullmatch(source)
@@ -119,12 +121,25 @@ def parse_route_response(
     elif not (source.startswith("{") and source.endswith("}")):
         raise RouteContractError("response must contain only one route JSON object")
     value = _decode(source)
-    if set(value) != _KEYS:
-        raise RouteContractError(f"route response must contain exactly {sorted(_KEYS)!r}")
-    if not all(isinstance(value[key], str) for key in _KEYS):
-        raise RouteContractError("route and handoff must be strings")
+    keys = set(value)
+    if keys not in {_KEYS, _ROUTE_ONLY_KEYS}:
+        raise RouteContractError(
+            "route response must contain exactly ['route'] or ['handoff', 'route']"
+        )
+    if not isinstance(value["route"], str):
+        raise RouteContractError("route must be a string")
     route = value["route"].strip().upper()
-    handoff = value["handoff"].strip()
+    expected = str(expected_report_path or "").strip()
+    if keys == _ROUTE_ONLY_KEYS:
+        if not expected:
+            raise RouteContractError(
+                "route-only response requires the exact expected report path"
+            )
+        handoff = expected
+    else:
+        if not isinstance(value["handoff"], str):
+            raise RouteContractError("handoff must be a string")
+        handoff = value["handoff"].strip()
     if allowed_routes is None:
         allowed = ROUTES
     else:
@@ -146,6 +161,8 @@ def parse_route_response(
         raise RouteContractError(f"unsupported route {route!r}")
     if not handoff:
         raise RouteContractError("handoff must not be empty")
+    if expected and handoff != expected:
+        raise RouteContractError("route handoff does not match the exact expected report path")
     effective_closing_role = (
         validate_workflow_route_key(closing_role)
         if closing_role is not None
@@ -176,6 +193,7 @@ def parse_report_result(
     decision = parse_route_response(
         footer[len(prefix):], source_role=source_role,
         closing_role=closing_role, allowed_routes=allowed_routes,
+        expected_report_path=expected_report_path,
     )
     if decision.handoff != expected_report_path:
         raise RouteContractError("report result handoff does not match the expected report")
@@ -289,6 +307,7 @@ def parse_role_response(
     allowed_routes: Sequence[str] | None = None,
     closing_role: str | None = None,
     allow_non_plan_done: bool = False,
+    expected_report_path: str | None = None,
 ) -> ParsedRoleResponse:
     mode = str(report_mode).strip().lower()
     if mode not in {"file", "inline"}:
@@ -305,6 +324,7 @@ def parse_role_response(
                 allowed_routes=allowed_routes,
                 closing_role=closing_role,
                 allow_non_plan_done=allow_non_plan_done,
+                expected_report_path=expected_report_path,
             ),
             None,
         )
@@ -328,6 +348,17 @@ def _display_path(path: Path, repository_root: Path) -> str:
         return str(path)
 
 
+def _report_role_name(physical_role: str) -> str:
+    value = str(physical_role).strip()
+    tail = value.rsplit("-", 1)[-1]
+    standard = re.fullmatch(r"(plan|dev|review|test|audit)\d*", tail, re.IGNORECASE)
+    if standard:
+        return standard.group(1).upper()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", tail):
+        raise RouteContractError("physical role does not identify a safe workflow report role")
+    return tail.upper()
+
+
 def expected_report_relative(
     *,
     plans_root: str | Path,
@@ -337,10 +368,12 @@ def expected_report_relative(
     turn: int,
     task_id: str,
 ) -> str:
+    del task_id
     root = Path(repository_root).expanduser().resolve()
     configured = Path(plans_root).expanduser()
     plans = (configured if configured.is_absolute() else root / configured).resolve()
-    expected = plans / str(team) / f"{physical_role}_turn{int(turn)}_{task_id}.md"
+    role = _report_role_name(physical_role)
+    expected = plans / str(team) / f"{role}_turn{int(turn)}.md"
     return _display_path(expected, root)
 
 
@@ -358,7 +391,9 @@ def _validated_report_location(
     configured = Path(plans_root).expanduser()
     plans = (configured if configured.is_absolute() else root / configured).resolve()
     team_root = (plans / str(team)).resolve()
-    expected = team_root / f"{physical_role}_turn{int(turn)}_{task_id}.md"
+    role = _report_role_name(physical_role)
+    canonical = team_root / f"{role}_turn{int(turn)}.md"
+    legacy = team_root / f"{physical_role}_turn{int(turn)}_{task_id}.md"
     raw = Path(str(handoff).strip()).expanduser()
     unresolved = raw if raw.is_absolute() else root / raw
     candidate = Path(os.path.abspath(unresolved))
@@ -366,10 +401,19 @@ def _validated_report_location(
         candidate.relative_to(team_root)
     except ValueError as exc:
         raise RouteContractError("report path escapes the assigned team") from exc
-    if candidate != expected:
+    if candidate == legacy:
+        return root, team_root, candidate
+    if candidate != canonical:
         raise RouteContractError(
-            f"report path must exactly match {_display_path(expected, root)}"
+            f"report path must exactly match {_display_path(canonical, root)}"
         )
+    matches = [
+        path
+        for path in team_root.glob(f"{role}*turn*{int(turn)}.md")
+        if path.parent == team_root
+    ]
+    if matches and (len(matches) != 1 or Path(os.path.abspath(matches[0])) != canonical):
+        raise RouteContractError("report role and turn must resolve to exactly one file in the assigned team")
     return root, team_root, candidate
 
 

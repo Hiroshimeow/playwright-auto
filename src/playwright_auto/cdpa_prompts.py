@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
@@ -48,7 +49,12 @@ class PromptBuilder:
             return str(self.config.plans_root)
 
     def naming_rule(self) -> str:
-        return f"{self._plans_prefix()}/<team>/<physical-role>_turn<N>_<task-id>.md"
+        return f"{self._plans_prefix()}/<team>/<ROLE>_turn<N>.md"
+
+    @staticmethod
+    def _route_uses_legacy_handoff(report_path: str) -> bool:
+        name = str(report_path).replace("\\", "/").rsplit("/", 1)[-1]
+        return re.fullmatch(r"[A-Z][A-Z0-9_]*_turn\d+\.md", name) is None
 
     def _base_context(self) -> str:
         return self.config.response_guide_path.with_name("BASE_CONTEXT.md").read_text(
@@ -77,14 +83,22 @@ class PromptBuilder:
         )
         if not report_path:
             raise ValueError("expected_report_path must not be empty")
-        guide = (
-            "Return exactly one valid JSON object:\n"
-            + '{"route":"'
-            + "|".join(routes)
-            + '","handoff":"'
-            + report_path
-            + '"}'
-        )
+        if self._route_uses_legacy_handoff(report_path):
+            guide = (
+                "Return exactly one valid JSON object:\n"
+                + '{"route":"'
+                + "|".join(routes)
+                + '","handoff":"'
+                + report_path
+                + '"}'
+            )
+        else:
+            guide = (
+                "Return exactly one valid JSON object:\n"
+                + '{"route":"'
+                + "|".join(routes)
+                + '"}'
+            )
         if "PAUSE" in routes:
             guide += (
                 "\nPAUSE requires an external/manual prerequisite that needs user input or approval. "
@@ -123,7 +137,7 @@ class PromptBuilder:
         return (
             f"FILESYSTEM_SCOPE: Resolve relative paths under {workspace}, not its parent or Git's top-level directory.\n"
             f"Absolute report destination: {destination}\n"
-            "Use this exact working directory for MCP filesystem/tool calls. Keep the route handoff relative as specified."
+            "Use this exact working directory for MCP filesystem/tool calls. The route response names only the route for new reports."
         )
 
     @staticmethod
@@ -452,11 +466,15 @@ class PromptBuilder:
         exact_report = str(expected_report_path).strip()
         if not exact_report:
             raise ValueError("repair requires an expected report path")
+        legacy_handoff = self._route_uses_legacy_handoff(exact_report)
         error = self._sanitize_validation_error(
             validation_error,
             report_mode=report_mode,
             allowed_routes=allowed_routes,
         )
+        if legacy_handoff:
+            legacy_rule = f"{self._plans_prefix()}/<team>/<physical-role>_turn<N>_<task-id>.md"
+            error = error.replace(self.naming_rule(), legacy_rule)
         guide = self._guide(
             report_mode,
             allowed_routes,
@@ -487,7 +505,11 @@ class PromptBuilder:
                 if report_result_key else ""
             )
             + guide
-            + f"\nOutput exactly one JSON object and nothing else. No markdown fence, prose, or extra keys; handoff must equal {exact_report}."
+            + (
+                f"\nOutput exactly one JSON object and nothing else. No markdown fence, prose, or extra keys; handoff must equal {exact_report}."
+                if legacy_handoff
+                else "\nOutput exactly one JSON object and nothing else. No markdown fence, prose, or extra keys."
+            )
         )
 
     def report_repair(
@@ -509,7 +531,10 @@ class PromptBuilder:
         if not locked_route or not locked_handoff or not error:
             raise ValueError("report repair requires locked route, handoff, and validation error")
         # A report repair fixes the artifact; it cannot revise the accepted route.
-        route_json = json.dumps({"route": locked_route, "handoff": locked_handoff}, separators=(",", ":"))
+        route_payload = {"route": locked_route}
+        if self._route_uses_legacy_handoff(locked_handoff):
+            route_payload["handoff"] = locked_handoff
+        route_json = json.dumps(route_payload, separators=(",", ":"))
         workspace_text = str(workspace or "").strip()
         destination_line = (
             f"Destination: {self._report_destination(workspace_text, locked_handoff)} "

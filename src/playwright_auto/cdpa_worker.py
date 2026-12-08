@@ -9795,6 +9795,9 @@ class CDPAWorker:
         )
 
     def _expected_workflow_report(self, state: Mapping[str, Any], hop: Mapping[str, Any]) -> str:
+        persisted = str(hop.get("expected_report_path") or "").strip()
+        if persisted:
+            return persisted
         repository, plans_root = _workflow_report_roots(self.config, state)
         return expected_report_relative(
             plans_root=plans_root,
