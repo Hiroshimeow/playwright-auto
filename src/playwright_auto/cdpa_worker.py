@@ -9730,6 +9730,23 @@ class CDPAWorker:
             assistant and (assistant.text.strip() or assistant.image_count)
         ):
             return refuse("accepted_report_repair_unavailable", "The accepted turn has ambiguous or unverified output. Recover its exact report.")
+        # A blank composer is not evidence that an accepted backend request has
+        # ended. A bound assistant with terminal Copy is positive UI evidence;
+        # otherwise require this hop's observed request-open -> request-closed
+        # lifecycle before injecting a separate repair prompt on Resume.
+        terminal_blank_assistant = bool(
+            assistant and any("copy" in str(action).lower() for action in assistant.actions)
+        )
+        network_closed_for_hop = bool(
+            signals.listener_attached
+            and wait.get("network_open_seen_for_hop")
+            and signals.live_request_count == 0
+        )
+        if not (terminal_blank_assistant or network_closed_for_hop):
+            return refuse(
+                "accepted_report_network_unverified",
+                "The accepted request has no verified terminal response or closed network request; do not send a repair prompt.",
+            )
         return True
 
     async def _same_accepted_page(self, state, role, parent, acquired) -> bool:

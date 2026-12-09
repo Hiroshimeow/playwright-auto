@@ -157,6 +157,9 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
         hop.update(hop_id=19, turn=6, request_id=f"{state['task_id']}-hop19")
         state.update(active_hop_id=19)
         state["roles"]["DEV"]["turn"] = 6
+        # Exercise idle recovery only after this accepted hop's live request
+        # was seen open and later closed, not from a quiet DOM alone.
+        hop["wait"]["network_open_seen_for_hop"] = True
     original_attachment_metadata = None
     if recovery == "idle_prepared_original_attachment":
         attachment = tmp_path / "original-task-context.txt"
@@ -179,6 +182,12 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
             controller_progress_at=(now - timedelta(hours=1)).isoformat(),
             deadline_at=(now - timedelta(minutes=1)).isoformat(),
         )
+        if recovery == "timeout":
+            # Prove a request actually ended, unlike an unobservable provider
+            # that may still be computing without DOM progress.
+            hop["wait"].update(
+                network_open_seen_for_hop=True, timeout_refreshed=True,
+            )
     original = store.save(path, state)
     request = Path(hop["ledger_path"])
     accepted = request.read_bytes()
@@ -186,6 +195,11 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
     request_id = hop["request_id"]
     report_path = hop["expected_report_path"]
     client = ready_client(state, "DEV")
+    if recovery == "timeout" or recovery.startswith("idle"):
+        client.page_observation = lambda: {
+            "listener_attached": True, "active_live_request_count": 0,
+            "live_request_seen": True,
+        }
     template = client.assert_ownership.return_value
     user = MessageSnapshot("user", receipt.user_message_id, receipt.user_turn_id, receipt.prompt, ())
     assistant = MessageSnapshot(
@@ -312,7 +326,7 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
             snapshot = replace(snapshot, messages=(user, replace(user, message_id="other", turn_id="other")))
         elif recovery == "idle_duplicate":
             snapshot = replace(snapshot, messages=(user, user))
-    if recovery in {"repair", "repair_malformed", "completion_later", "wrong_nonce", "wrong_path", "wrong_role", "budget"}:
+    if recovery in {"repair", "repair_malformed", "completion_later", "wrong_nonce", "wrong_path", "wrong_role", "budget", "timeout"}:
         snapshot = replace(snapshot, state=ChatGPTState.WAITING_PROMPT, send_enabled=False)
 
     _queue_blocked_resume(store, blocked, code=expected_code, reason=blocked["block_reason"])
@@ -492,16 +506,22 @@ def test_accepted_dev_terminal_recovery_through_worker(tmp_path, monkeypatch, mo
                 repair_block = asyncio.run(reloaded.advance(path, browser))
                 if recovery == "repair":
                     repair_block = asyncio.run(reloaded.advance(path, browser))
-                assert repair_block["block_code"] == (
-                    "route_repair_invalid_response" if recovery == "repair_malformed" else "empty_terminal_response"
-                )
-                _queue_blocked_resume(store, repair_block, code=repair_block["block_code"], reason=repair_block["block_reason"])
-                repair_resume = asyncio.run(reloaded.advance(path, browser))
-                assert repair_resume["controls"][-1]["status"] == "recovery_required"
-                assert [item["hop_id"] for item in repair_resume["hops"] if item["kind"] == "route_repair"] == [repair["hop_id"]]
+                if recovery == "repair_malformed":
+                    # With a signed-file route, malformed DOM prose alone cannot
+                    # close the turn; uncertain backend state remains observable.
+                    assert repair_block["status"] == "RUNNING"
+                    assert repair_block["block_code"] is None
+                    assert _active_hop(repair_block)["kind"] == "route_repair"
+                    assert _active_hop(repair_block)["state"] == "waiting"
+                else:
+                    assert repair_block["block_code"] == "empty_terminal_response"
+                    _queue_blocked_resume(store, repair_block, code=repair_block["block_code"], reason=repair_block["block_reason"])
+                    repair_resume = asyncio.run(reloaded.advance(path, browser))
+                    assert repair_resume["controls"][-1]["status"] == "recovery_required"
+                    assert [item["hop_id"] for item in repair_resume["hops"] if item["kind"] == "route_repair"] == [repair["hop_id"]]
     elif recovery == "timeout":
-        # A historical timeout block resumes into route repair rather than
-        # another arbitrary timeout BLOCK; the accepted Send is not replayed.
+        # Explicit Resume after observing a closed live request may queue a
+        # distinct route-only repair; it never replays the original Send.
         assert resumed["status"] == "RUNNING"
         assert control["status"] == "applied"
         assert len(children) == 1 and children[0]["kind"] == "route_repair"
