@@ -297,7 +297,7 @@ def test_fresh_frame_without_accepted_boundary_is_unverified(case, messages):
     client = case.client(case.old(), full)
     result = case.run(client)
     assert (result.action, result.reason) == (
-        Action.WAIT, "inactive_accepted_turn_unverified"
+        Action.WAIT, "response_network_unverified"
     )
     assert case.state.get("block_code") is None
     assert case.hop["wait"]["controller_reason"] == result.reason
@@ -307,9 +307,28 @@ def test_fresh_frame_without_accepted_boundary_is_unverified(case, messages):
     case.assert_read_only(client)
 
 
-def test_genuine_empty_accepted_frame_queues_distinct_repair_without_replay(case):
+def test_blank_accepted_frame_without_network_termination_does_not_inject_repair(case):
     full = case.current()
     client = case.client(case.old(), full)
+    result = case.run(client)
+    assert (result.action, result.reason) == (
+        Action.WAIT, "response_network_unverified"
+    )
+    assert client.calls == [(False, 0), (True, 0)]
+    assert case.controller.observed == [full]
+    assert not case.hop.get("route")
+    assert "result_samples" not in case.hop["wait"]
+    case.assert_read_only(client)
+
+
+def test_verified_closed_request_allows_distinct_report_repair_without_replay(case):
+    full = case.current()
+    client = case.client(case.old(), full)
+    client.page_observation = lambda: {
+        "listener_attached": True, "live_request_seen": True,
+        "active_live_request_count": 0,
+    }
+    case.hop["wait"]["network_open_seen_for_hop"] = True
     case.state["_expect_repair"] = True
     result = case.run(client)
     assert (result.action, result.reason) == (
@@ -339,6 +358,42 @@ def _provisional_receipt_snapshot(case, *, append_later_user=False):
     hop = _active_hop(state)
     hop["receipt"] = receipt.to_dict()
     return receipt, state, hop, case.snapshot(tuple(messages))
+
+
+def test_idle_report_repair_requires_real_request_termination_without_copy(case, monkeypatch):
+    receipt, state, hop, initial = _provisional_receipt_snapshot(case)
+    blank = replace(initial.messages[-1], actions=())
+    snapshot = replace(initial, messages=(initial.messages[0], blank))
+    monkeypatch.setattr(case.worker, "_accepted_blank_route_request", lambda *_: True)
+    client = case.client(snapshot, snapshot)
+    acquired = AcquiredRole(client, receipt.binding.page_id, URL, False, False)
+
+    # No Stop does not imply backend completion.
+    assert case.worker._check_idle_report_repair(
+        state, hop, acquired, snapshot, block_on_failure=False,
+    ) is False
+    assert state.get("block_code") is None
+    assert not hop.get("route")
+
+    hop["wait"]["network_open_seen_for_hop"] = True
+    client.page_observation = lambda: {
+        "listener_attached": True,
+        "active_live_request_count": 1,
+        "live_request_seen": True,
+    }
+    assert case.worker._check_idle_report_repair(
+        state, hop, acquired, snapshot, block_on_failure=False,
+    ) is False
+
+    client.page_observation = lambda: {
+        "listener_attached": True,
+        "active_live_request_count": 0,
+        "live_request_seen": True,
+    }
+    assert case.worker._check_idle_report_repair(
+        state, hop, acquired, snapshot, block_on_failure=False,
+    ) is True
+    case.assert_read_only(client)
 
 
 def test_idle_report_repair_accepts_provisional_user_id_after_chatgpt_saves_message(case, monkeypatch):
@@ -371,7 +426,7 @@ def test_report_footer_not_dom_decides_final_route(case):
     client = case.client(case.old(), full)
     first = case.run(client)
     assert (first.action, first.reason) == (
-        Action.WAIT, "inactive_report_repair_unverified"
+        Action.WAIT, "response_network_unverified"
     )
     assert len(case.controller.observed) == 1
     assert not case.hop.get("response")
@@ -386,6 +441,10 @@ def test_report_footer_not_dom_decides_final_route(case):
             f"\nCDPA-RESULT {case.hop['report_result']['key']}: {footer}\n"
         )
     client.cheap = full
+    # The normal report checker is deliberately rate-limited.
+    case.hop["report_result"]["checked_at"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=2)
+    ).isoformat()
     case.state["_expect_report_route"] = True
     second = case.run(client)
     assert (second.action, second.reason) == (Action.ACCEPT, "verified_report_result")
@@ -406,7 +465,7 @@ def test_post_bind_virtualized_user_keeps_proven_assistant_authority(case):
     client = case.client(case.old(), full)
     result = case.run(client)
     assert (result.action, result.reason) == (
-        Action.WAIT, "inactive_report_repair_unverified"
+        Action.WAIT, "response_network_unverified"
     )
     assert client.calls == [(False, 0), (True, 0)]
     assert case.hop["wait"]["bound_assistant_message_id"] == CURRENT_ASSISTANT
@@ -424,7 +483,7 @@ def test_post_baseline_operator_steering_remains_valid(case):
     client = case.client(case.old(), full)
     result = case.run(client)
     assert (result.action, result.reason) == (
-        Action.WAIT, "inactive_report_repair_unverified"
+        Action.WAIT, "response_network_unverified"
     )
     # Post-baseline steering is still tracked for identity and safety,
     # but cannot become route authority without a verified report.
@@ -527,6 +586,11 @@ def test_solo_file_inactive_turn_uses_owned_full_read_before_repair(case):
     case.state["_expect_repair"] = True
     full = case.current()
     client = case.client(case.old(), full)
+    client.page_observation = lambda: {
+        "listener_attached": True, "live_request_seen": True,
+        "active_live_request_count": 0,
+    }
+    case.hop["wait"]["network_open_seen_for_hop"] = True
     result = case.run(client)
     assert (result.action, result.reason) == (
         Action.REPAIR, "inactive_terminal_repair"

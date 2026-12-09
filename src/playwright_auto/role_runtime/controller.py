@@ -682,14 +682,26 @@ class RoleController:
             and expects_report_result and hop.get("kind") == "route_repair"
             and worker._empty_terminal_repair_parent(state, hop) is not None
         )
-        # Waterfall Tier 1: consume an already-valid new report file before any repair or block.
+        # Report-first remains live even when network end is unobservable:
+        # bounded filesystem polling can route a signed report without touching
+        # the browser or assuming its backend request stopped.
+        unverified_network_wait = (
+            decision.action is Action.WAIT
+            and decision.reason in {
+                "response_network_unverified",
+                "connection_interrupted_network_unverified",
+            }
+        )
         if expects_report_result and (
             persistent_report_resume
             or bounded_repair_reply
             or decision.action is Action.REPAIR
             or decision.reason in REPORT_RECOVERABLE_BLOCK_CODES | {"ui_error"}
+            or unverified_network_wait
         ):
-            if worker._poll_running_report_result(state, hop, force=True):
+            if worker._poll_running_report_result(
+                state, hop, force=not unverified_network_wait,
+            ):
                 return Decision(Action.ACCEPT, "verified_report_result")
         if bounded_repair_reply:
             decision = Decision(Action.BLOCK, "route_repair_invalid_response")
