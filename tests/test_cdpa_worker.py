@@ -3786,7 +3786,12 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
 
     saved = asyncio.run(worker._observe_due_report(path))
 
-    assert saved["reports"][-1]["path"] == expected
+    # Held report polling applies to recoverable BLOCKED states only. PAUSED
+    # requires explicit Resume and STOPPED must never mutate.
+    if status == "BLOCKED":
+        assert saved["reports"][-1]["path"] == expected
+    else:
+        assert saved["reports"] == []
     assert ledger.read_bytes() == before
     if block_code in {"empty_terminal_response", "accepted_conversation_identity_unresolved"}:
         assert saved["status"] == ("DONE" if solo else "RUNNING")
@@ -3803,19 +3808,24 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
     assert "route_budget_start_seq" not in saved
     assert saved["active_hop_id"] == state["active_hop_id"]
     assert len(saved["hops"]) == len(state["hops"])
-    assert saved["hops"][-1]["report_result"]["late_route"] == target
+    if status == "BLOCKED":
+        assert saved["hops"][-1]["report_result"]["late_route"] == target
+    else:
+        assert not saved["hops"][-1]["report_result"].get("late_route")
     if status == "PAUSED":
         queued = store.resume_team(state["team"])
+        # The explicit operator Resume, not the passive held-report observer,
+        # is the only authority for applying the newly verified file.
         control = queued["controls"][-1]
-        resumed = asyncio.run(worker.advance(
-            path, None, scheduling_tasks=[queued],
-            expected_endpointless_control=(control["control_id"], "resume"),
+        asyncio.run(worker._recover_resume_waiting(
+            queued, _active_hop(queued), control, FakeActions(),
         ))
-        assert resumed["controls"][-1]["result"]["postcondition"] == "report_route_recovered"
+        result = control.get("result") or {}
+        assert result.get("postcondition") == "report_route_recovered", json.dumps(result)
         if solo:
-            assert resumed["status"] == "DONE"
+            assert queued["status"] == "DONE"
         else:
-            assert _active_hop(resumed)["target_role"] == target
+            assert _active_hop(queued)["target_role"] == target
         assert ledger.read_bytes() == before
 
 
@@ -4233,7 +4243,11 @@ def test_normal_wait_routes_valid_local_file_response_without_repair(tmp_path: P
     handoff = str(hop["expected_report_path"])
     report = tmp_path / handoff
     report.parent.mkdir(parents=True, exist_ok=True)
-    report_bytes = b"# TEST report\n\n## Evidence\n- Inspected `report_path=.plan/alpha/alpha-plan_turn1_task-normal-wait-path-only.md`.\n- `samples=2` -> stable route/report evidence verified.\n"
+    route_footer = json.dumps({"route": "TEST", "handoff": handoff})
+    report_bytes = (
+        "# PLAN report\n\n## Evidence\n- Verified signed report.\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {route_footer}\n"
+    ).encode("utf-8")
     report.write_bytes(report_bytes)
     response = MessageSnapshot(
         "assistant",
@@ -4269,7 +4283,7 @@ def test_normal_wait_routes_valid_local_file_response_without_repair(tmp_path: P
     asyncio.run(worker._waiting(state, hop, Actions(), path))
 
     assert hop["state"] == "routed"
-    assert hop["response"] == response.text
+    assert hop["response"] is None  # Signed report routes without consuming DOM JSON.
     assert hop.get("validation_error") is None
 
     child = _active_hop(state)
@@ -4283,69 +4297,37 @@ def test_normal_wait_routes_valid_local_file_response_without_repair(tmp_path: P
     assert child["handoff"] == handoff
     assert all(item.get("kind") != "route_repair" for item in state["hops"])
     assert record is not None
-    assert record.status is RequestStatus.COMPLETED
+    # Report-first routing has no validated assistant terminal; retain the
+    # original accepted Send receipt rather than invent a completed response.
+    assert record.status is RequestStatus.SENT
     assert record.attempts == 1
 
 
-def test_waiting_requires_valid_route_report_and_two_samples_before_hop_response(tmp_path: Path):
-    from dataclasses import replace
-
-    store, state, worker, path, hop, receipt, _sent_at = _prepare_sent_waiting_task(
+def test_waiting_requires_valid_signed_report_but_not_dom_samples(tmp_path: Path):
+    _store, state, worker, path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-valid-gate"
     )
-    worker.config = replace(worker.config, response_poll_ms=5000)
-    report = tmp_path / ".plan" / "alpha" / "alpha-plan_turn1_task-valid-gate.md"
-    report.parent.mkdir(parents=True, exist_ok=True)
+    expected = hop["expected_report_path"]
+    report = tmp_path / expected
+    footer = json.dumps({"route": "TEST", "handoff": expected})
     report.write_text(
-        "# PLAN report\n\n## Evidence\n- Inspected `report_path=.plan/alpha/alpha-plan_turn1_task-valid-gate.md`.\n- `samples=2`; `controller_reason=stable_current_result` -> route/report candidate verified.\n",
+        f"# PLAN report\n\nVerified file.\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {footer}\n",
         encoding="utf-8",
     )
-    response = MessageSnapshot(
-        "assistant",
-        "a-valid",
-        "ta-valid",
-        '{"route":"TEST","handoff":".plan/alpha/alpha-plan_turn1_task-valid-gate.md"}',
-        ("copy-turn-action-button",),
-    )
-    snapshot = send_snapshot(
-        messages=(MessageSnapshot("user", "u1", "t1", receipt.prompt, ()), response),
-        state=ChatGPTState.WAITING_PROMPT,
-        task_id=state["task_id"],
-        team=state["team"],
-    )
-
-    class Client:
-        async def wait_snapshot(self, _receipt, **_kwargs):
-            return snapshot
-
-    client = Client()
-    acquired = AcquiredRole(
-        client=client,
-        page_id="page-alpha-plan",
-        url="https://chatgpt.com/c/exact",
-        created=False,
-        new_chat=False,
-    )
+    before = Path(hop["ledger_path"]).read_bytes()
 
     class Actions:
-        async def locate_owned(self, _state, _role):
-            return acquired
+        async def locate_owned(self, *_args, **_kwargs):
+            pytest.fail("valid signed report must route without browser inspection")
 
     asyncio.run(worker._waiting(state, hop, Actions(), path))
 
-    assert hop["state"] == "waiting"
-    assert hop["wait"]["result_samples"] == 1
-    assert hop["wait"]["controller_reason"] == "result_stability"
-    hop["wait"]["result_seen_at"] = (
-        datetime.now(timezone.utc) - timedelta(seconds=5)
-    ).isoformat()
-    asyncio.run(worker._waiting(state, hop, Actions(), path))
-
-    assert hop["wait"]["result_samples"] == 2
-    assert hop["wait"]["controller_reason"] == "valid_bound_result"
     assert hop["state"] == "routed"
-    assert RequestLedger(hop["ledger_path"]).get(hop["request_id"]).status is RequestStatus.COMPLETED
+    assert hop["response"] is None
     assert _active_hop(state)["target_role"] == "TEST"
+    assert Path(hop["ledger_path"]).read_bytes() == before
+    assert RequestLedger(hop["ledger_path"]).get(hop["request_id"]).status is RequestStatus.SENT
 
 
 
