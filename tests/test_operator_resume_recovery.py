@@ -967,12 +967,13 @@ def test_resume_routes_valid_local_report_response_without_replay(tmp_path: Path
     handoff = str(hop["expected_report_path"])
     report = tmp_path / handoff
     report.parent.mkdir(parents=True, exist_ok=True)
+    footer = json.dumps({"route": "TEST", "handoff": handoff})
     report_bytes = (
-        b"# PLAN report\n\n"
-        b"## Evidence\n"
-        b"- Inspected durable accepted request for `report_path=.plan/alpha/alpha-plan_turn1_task-resume-path-only.md`.\n"
-        b"- `send_attempts=1` -> response consumed without Send replay.\n"
-    )
+        "# PLAN report\n\n"
+        "## Evidence\n"
+        "- Verified durable accepted request and exact report.\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {footer}\n"
+    ).encode("utf-8")
     report.write_bytes(report_bytes)
     response = MessageSnapshot(
         "assistant",
@@ -1036,9 +1037,9 @@ def test_resume_routes_valid_local_report_response_without_replay(tmp_path: Path
 
     assert control["status"] == "applied"
     assert control["result"]["outcome"] == "continued"
-    assert control["result"]["action"] == "resume_role_controller"
-    assert control["result"]["postcondition"] == "response_consumed"
-    assert completed["response"] == response.text
+    assert control["result"]["action"] == "recover_report_route"
+    assert control["result"]["postcondition"] == "report_route_recovered"
+    assert completed["response"] is None
     assert completed.get("validation_error") is None
     assert completed["state"] == "routed"
     assert completed["report_path"] == handoff
@@ -1051,7 +1052,7 @@ def test_resume_routes_valid_local_report_response_without_replay(tmp_path: Path
     assert client.send_calls == 0
     assert client.retry_calls == 0
     assert record is not None
-    assert record.status is RequestStatus.COMPLETED
+    assert record.status is RequestStatus.SENT
     assert record.attempts == 1
     assert completed["request_id"] == original["request_id"]
     assert completed["receipt"] == original["receipt"]
@@ -5872,17 +5873,15 @@ def test_btm_like_reconciliation_plan_can_terminalize_from_durable_evidence_with
     assert "must not be repeated" in child["handoff"]
 
     asyncio.run(worker._pre_send(queued, child, FakeActions()))
-    report_relative = (
-        f".plan/{queued['team']}/{child['physical_role']}_turn{child['turn']}_"
-        f"{queued['task_id']}.md"
-    )
+    report_relative = child["expected_report_path"]
     report = tmp_path / report_relative
     report.parent.mkdir(parents=True, exist_ok=True)
+    footer = json.dumps({"route": "DONE", "handoff": report_relative})
     report.write_text(
         "# PLAN reconciliation\n\n"
         "## Evidence\n"
-        "- Inspected durable REVIEW/tracker evidence at `report_path=.plan/alpha/alpha-review_turn1_task-btm-like-accepted-root.md`; external_mutations=0.\n"
-        "- Verification result: accepted request preserved without replay or external mutation.\n",
+        "- Accepted request preserved without replay or external mutation.\n"
+        f"CDPA-RESULT {child['report_result']['key']}: {footer}\n",
         encoding="utf-8",
     )
     child["response"] = json.dumps({"route": "DONE", "handoff": report_relative})
@@ -6141,12 +6140,27 @@ def test_resume_valid_route_json_missing_or_stale_report_queues_report_repair(
 
     control = resumed["controls"][-1]
     repair = _active_hop(resumed)
-    assert control["status"] == "applied"
-    assert resumed["status"] == "RUNNING"
-    assert resumed["block_code"] is None
-    assert repair["kind"] == "report_repair"
-    assert repair["locked_route"] == "PLAN"
-    assert repair["locked_handoff"] == hop["expected_report_path"]
+    assert control["status"] == "recovery_required", control["result"]
+    assert resumed["status"] == "BLOCKED"
+    assert repair["kind"] != "report_repair"
+    assert not repair.get("route")
+    assert not repair.get("report_path")
+
+    # A completed assistant DOM JSON without a signed report is not authority.
+    # A later valid report must still be recoverable on explicit Resume.
+    expected = hop["expected_report_path"]
+    footer = json.dumps({"route": "PLAN", "handoff": expected})
+    (tmp_path / expected).write_text(
+        f"# DEV report\n\nCDPA-RESULT {hop['report_result']['key']}: {footer}\n",
+        encoding="utf-8",
+    )
+    requeued = store.request_resume(path, reason="reconcile signed report")
+    latest = requeued["controls"][-1]
+    asyncio.run(worker._recover_resume_waiting(
+        requeued, _active_hop(requeued), latest, Actions(),
+    ))
+    assert latest["result"]["postcondition"] == "report_route_recovered"
+    assert _active_hop(requeued)["target_role"] == "PLAN"
 
 
 def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_path: Path, monkeypatch):
