@@ -2104,55 +2104,33 @@ def test_repair_after_accepted_send_without_response_does_not_require_old_transc
     assert state["block_code"] is None
 
 
-def test_missing_local_file_report_preserves_route_and_queues_report_repair(tmp_path: Path):
+def test_missing_local_file_report_does_not_trust_dom_route(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-missing-local-report"
     )
-    handoff = str(hop["expected_report_path"])
-    hop["response"] = json.dumps({"route": "DEV", "handoff": handoff})
+    expected = str(hop["expected_report_path"])
+    hop["response"] = json.dumps({"route": "DEV", "handoff": expected})
     hop["state"] = "responded"
-
     worker._responded(state, hop)
 
-    repair = _active_hop(state)
-    assert hop["route"] == "DEV"
-    assert repair["kind"] == "report_repair"
-    assert repair["target_role"] == "PLAN"
-    assert repair["locked_route"] == "DEV"
-    assert repair["locked_handoff"] == handoff
-    assert "report" in repair["validation_error"].lower()
-    assert "missing" in repair["validation_error"].lower()
+    assert hop["state"] == "waiting"
+    assert not hop.get("route")
+    assert _active_hop(state) is hop
     assert state["reports"] == []
-    assert not any(
-        item.get("target_role") == "DEV" and item.get("kind") == "handoff"
-        for item in state["hops"]
-    )
+    assert len(state["hops"]) == 1
 
-    asyncio.run(worker._pre_send(state, repair, FakeActions()))
-    assert "CDPA_REPORT_REPAIR" in repair["prompt"]
-    assert "prior route was DEV" in repair["prompt"]
-    assert "route is locked for this report-only repair" in repair["prompt"]
-    assert handoff in repair["prompt"]
-    assert '"route":"DEV"' in repair["prompt"]
-    assert len(repair["prompt"]) <= 2500
-    assert "do not invent evidence" in repair["prompt"]
-    assert "CDPA_FORMAT_REPAIR" not in repair["prompt"]
-
-    report = tmp_path / handoff
+    # The exact request-keyed report footer, not DOM JSON, decides routing.
+    footer = json.dumps({"route": "DEV", "handoff": expected})
+    report = tmp_path / expected
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
-        "# PLAN report\n\n## Evidence\n- Inspected `path=.plan/alpha/alpha-plan_turn1_task-missing-local-report.md`.\n- `send_attempts=1` -> recovered report artifact without replay.\n",
+        f"# PLAN report\n\nVerified without replay.\nCDPA-RESULT {hop['report_result']['key']}: {footer}\n",
         encoding="utf-8",
     )
-    # This is an artifact-only repair: a new route would silently rewrite an
-    # accepted handoff. Keep the original route frozen through reconciliation.
-    repair["response"] = json.dumps({"route": "DEV", "handoff": handoff})
-    repair["state"] = "responded"
-    worker._responded(state, repair)
-
-    assert repair["route"] == "DEV"
-    assert _active_hop(state)["target_role"] == "DEV"
+    assert worker._poll_running_report_result(state, hop, force=True)
+    assert hop["route"] == "DEV"
     assert _active_hop(state)["kind"] == "handoff"
+    assert _active_hop(state)["target_role"] == "DEV"
 
 
 def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Path):
@@ -2162,6 +2140,7 @@ def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Pat
     _store, state, worker, _path, hop, receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-delayed-local-report"
     )
+    hop.pop("report_result", None)  # Legacy accepted DOM-route contract.
     handoff = str(hop["expected_report_path"])
     reply = json.dumps({"route": "DEV", "handoff": handoff})
     current = replace(
@@ -2220,6 +2199,7 @@ def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Pat
     _s2, state2, worker2, _p2, hop2, receipt2, _ = _prepare_sent_waiting_task(
         expired_root, task_id="task-expired-local-report"
     )
+    hop2.pop("report_result", None)  # Legacy accepted DOM-route contract.
     handoff2 = str(hop2["expected_report_path"])
     reply2 = json.dumps({"route": "DEV", "handoff": handoff2})
     current2 = replace(
@@ -2262,10 +2242,11 @@ def test_delayed_local_report_settles_before_queuing_report_repair(tmp_path: Pat
 
 
 
-def test_report_repair_cannot_change_prior_nonpause_route(tmp_path: Path):
+def test_legacy_report_repair_cannot_change_prior_nonpause_route(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-report-repair-route-locked"
     )
+    hop.pop("report_result", None)  # Accepted legacy inline-route hop, not modern report-first.
     handoff = str(hop["expected_report_path"])
     hop["response"] = json.dumps({"route": "DEV", "handoff": handoff})
     hop["state"] = "responded"
@@ -2292,6 +2273,7 @@ def test_gate_a_report_repair_rejects_default_forbidden_self_route(tmp_path: Pat
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-report-repair-self-route"
     )
+    hop.pop("report_result", None)  # Explicit legacy accepted route contract.
     handoff = str(hop["expected_report_path"])
     hop["response"] = json.dumps({"route": "DEV", "handoff": handoff})
     hop["state"] = "responded"
@@ -2318,6 +2300,7 @@ def test_gate_a_report_repair_can_route_past_historical_cap(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-report-repair-budget"
     )
+    hop.pop("report_result", None)  # Explicit legacy accepted route contract.
     handoff = str(hop["expected_report_path"])
     hop["response"] = json.dumps({"route": "DEV", "handoff": handoff})
     hop["state"] = "responded"
@@ -2346,6 +2329,7 @@ def test_empty_local_file_report_enters_report_repair_without_advancing(tmp_path
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-empty-local-report"
     )
+    hop.pop("report_result", None)  # Explicit legacy accepted route contract.
     handoff = str(hop["expected_report_path"])
     report = tmp_path / handoff
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -2370,7 +2354,11 @@ def test_local_file_report_routes_once_with_hash_and_size_evidence(tmp_path: Pat
     handoff = str(hop["expected_report_path"])
     report = tmp_path / handoff
     report.parent.mkdir(parents=True, exist_ok=True)
-    data = b"# DEV report\n\n## Evidence\n- Verified `path=.plan/alpha/alpha-plan_turn1_task-valid-local-report.md`.\n- `checks=1` -> local artifact validation passed.\n"
+    footer = json.dumps({"route": "DEV", "handoff": handoff})
+    data = (
+        "# PLAN report\n\n## Evidence\n- Verified local artifact.\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {footer}\n"
+    ).encode("utf-8")
     report.write_bytes(data)
     hop["response"] = json.dumps({"route": "DEV", "handoff": handoff})
     hop["state"] = "responded"
@@ -2422,6 +2410,7 @@ def test_mismatched_local_file_report_path_enters_route_repair(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-mismatched-local-report"
     )
+    hop.pop("report_result", None)  # Explicit legacy accepted route contract.
     handoff = (
         f".plan/{state['team']}/{hop['physical_role']}_turn{hop['turn']}_"
         "wrong-task-id.md"
@@ -2436,7 +2425,7 @@ def test_mismatched_local_file_report_path_enters_route_repair(tmp_path: Path):
 
     repair = _active_hop(state)
     assert repair["kind"] == "route_repair"
-    assert "expected role report" in repair["validation_error"].lower()
+    assert "exact expected report path" in repair["validation_error"].lower()
     assert state["reports"] == []
 
 
@@ -2549,13 +2538,13 @@ def test_only_plan_done_can_make_task_terminal(tmp_path: Path):
     _, _, state, worker = setup_task(tmp_path)
     hop = _active_hop(state)
     asyncio.run(worker._pre_send(state, hop, FakeActions()))
-    report = tmp_path / ".plan" / "alpha" / "alpha-plan_turn1_task-a.md"
+    report = tmp_path / hop["expected_report_path"]
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
         "# PLAN report\n\n## Evidence\n- Inspected `path=.plan/alpha/alpha-plan_turn1_task-a.md` before final routing.\n- `checks=1` -> final PLAN verification passed.\n",
         encoding="utf-8",
     )
-    hop["response"] = '{"route":"DONE","handoff":".plan/alpha/alpha-plan_turn1_task-a.md"}'
+    hop["response"] = json.dumps({"route": "DONE", "handoff": hop["expected_report_path"]})
     hop["state"] = "responded"
 
     worker._responded(state, hop)
@@ -3605,6 +3594,7 @@ def test_report_repair_recovers_only_the_locked_route_without_a_browser_response
     _, state, worker, path, hop, _, _ = _prepare_sent_waiting_task(
         tmp_path, task_id="file-result-after-report-repair", solo=solo,
     )
+    hop.pop("report_result", None)  # Legacy accepted turn can queue a report-only repair.
     expected = hop["expected_report_path"]
     route = "DONE" if solo else "DEV"
     hop.update(state="responded", response=json.dumps({"route": route, "handoff": expected}))
@@ -3643,45 +3633,33 @@ def test_report_repair_recovers_only_the_locked_route_without_a_browser_response
 
 
 @pytest.mark.parametrize("solo", [False, True])
-@pytest.mark.parametrize("checkpoint", ["pre_send", "sending"])
-@pytest.mark.parametrize("repair_kind", ["route_repair", "report_repair"])
-def test_report_arriving_after_repair_is_queued_routes_without_sending_repair(
-    tmp_path, solo, checkpoint, repair_kind,
-):
+def test_late_signed_report_routes_without_sending_any_repair(tmp_path, solo):
     _, state, worker, _, hop, _, _ = _prepare_sent_waiting_task(
         tmp_path, task_id="late-report-before-repair", solo=solo,
     )
     expected = hop["expected_report_path"]
     route = "DONE" if solo else "DEV"
     footer = json.dumps({"route": route, "handoff": expected})
-    hop.update(state="responded", response=footer if repair_kind == "report_repair" else "I finished the work.")
+    accepted_ledger = Path(hop["ledger_path"]).read_bytes()
+
+    hop.update(state="responded", response="I finished the work.")
     worker._responded(state, hop)
-    repair = _active_hop(state)
-    assert repair["kind"] == repair_kind
-    if checkpoint == "sending":
-        asyncio.run(worker._pre_send(state, repair, FakeActions()))
-        assert repair["state"] == "sending"
-    assert RequestLedger(hop["ledger_path"]).peek(hop["request_id"]).status is RequestStatus.COMPLETED
-    key = hop["report_result"]["key"]
+    assert _active_hop(state) is hop
+    assert hop["state"] == "waiting"
+    assert len(state["hops"]) == 1
+
     (tmp_path / expected).write_text(
-        f"# Verified work\n\nCDPA-RESULT {key}: {footer}\n", encoding="utf-8",
+        f"# Verified work\n\nCDPA-RESULT {hop['report_result']['key']}: {footer}\n",
+        encoding="utf-8",
     )
-    ledger = Path(hop["ledger_path"])
-    accepted_ledger = ledger.read_bytes()
 
     class NoBrowser:
-        def __getattr__(self, name):
-            if name in {"locate_owned", "acquire", "fresh_chat"}:
-                pytest.fail("late report should be verified before inspecting the browser")
-            raise AttributeError(name)
+        async def locate_owned(self, *_args, **_kwargs):
+            pytest.fail("signed report must be consumed without opening the tab")
 
-    advance = worker._sending if checkpoint == "sending" else worker._pre_send
-    asyncio.run(advance(state, repair, NoBrowser()))
-
-    assert repair["state"] == "abandoned"
-    hop = next(item for item in state["hops"] if item["hop_id"] == repair["parent_hop_id"])
+    assert worker._poll_running_report_result(state, hop, force=True)
     assert hop["route"] == route and hop["report_path"] == expected
-    assert ledger.read_bytes() == accepted_ledger
+    assert Path(hop["ledger_path"]).read_bytes() == accepted_ledger
     if solo:
         assert state["status"] == "DONE"
     else:

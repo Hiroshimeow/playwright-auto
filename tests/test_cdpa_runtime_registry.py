@@ -44,7 +44,7 @@ def test_due_tasks_follow_durable_fifo_instead_of_task_id_order():
     assert registry.due_task_ids(1000.5) == ("zzz-old", "aaa-new")
 
 
-def test_held_reports_keep_three_deadlines_across_worker_restart():
+def test_held_reports_continue_report_only_polling_after_minute_twenty():
     blocked = task("blocked", status="BLOCKED")
     blocked["blocked_at"] = datetime.fromtimestamp(1000, timezone.utc).isoformat()
     observation = {"key": "verified-result-key"}
@@ -54,10 +54,12 @@ def test_held_reports_keep_three_deadlines_across_worker_restart():
         assert registry.next_due_at() == deadline
         assert held_report_check(blocked, deadline) == (1, deadline)
         observation["checked_at"] = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
-    assert held_report_check(blocked, 2201) is None
+    assert held_report_check(blocked, 2201) == (1, 2800)
+    observation["checked_at"] = datetime.fromtimestamp(2800, timezone.utc).isoformat()
+    assert held_report_check(blocked, 2801) == (1, 3400)
     observation.pop("checked_at")
     assert held_report_check(blocked, 1800) == (1, 1600)
-    assert held_report_check(blocked, 2261) is None
+    assert held_report_check(blocked, 2261) == (1, 2200)
 
 
 def test_due_tasks_do_not_starve_old_normal_work_behind_new_urgent_repairs():
