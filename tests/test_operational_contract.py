@@ -9,6 +9,7 @@ from playwright_auto.chatgpt import (
     ChatGPTPage, ChatGPTSnapshot, ChatGPTState, MessageBaseline,
     MessageSnapshot, PageBinding, SendReceipt, WaitProbe, classify_chatgpt_state,
 )
+from playwright_auto.chatgpt_errors import UnsafePageStateError
 
 
 def snapshot(**changes):
@@ -87,8 +88,34 @@ def test_wait_for_response_accepts_operator_continuation_when_receipt_user_is_vi
 
 
 def test_retry_snapshot_allows_continuation_but_auth_does_not():
-    # The Retry flag must never become permission to send through a real login failure.
+    # The legacy retry-only snapshot remains recoverable, but login still blocks it.
     current = snapshot(state=ChatGPTState.ERROR, retry_visible=True)
     ChatGPTPage._assert_interaction_safe(current)
     with pytest.raises(Exception):
         ChatGPTPage._assert_interaction_safe(replace(current, requires_login=True))
+
+
+def test_delivery_timeout_error_requires_explicit_route_repair_authority():
+    current = snapshot(
+        state=ChatGPTState.ERROR,
+        retry_visible=True,
+        error_texts=("Message delivery timed out. Please try again. Retry",),
+    )
+    with pytest.raises(UnsafePageStateError, match="page is in error state"):
+        ChatGPTPage._assert_interaction_safe(current)
+
+    ChatGPTPage._assert_interaction_safe(
+        current, allow_delivery_timeout_repair=True
+    )
+
+    other_error = replace(current, error_texts=("Something else failed. Retry",))
+    with pytest.raises(UnsafePageStateError, match="page is in error state"):
+        ChatGPTPage._assert_interaction_safe(
+            other_error, allow_delivery_timeout_repair=True
+        )
+
+    missing_retry = replace(current, retry_visible=False)
+    with pytest.raises(UnsafePageStateError, match="page is in error state"):
+        ChatGPTPage._assert_interaction_safe(
+            missing_retry, allow_delivery_timeout_repair=True
+        )

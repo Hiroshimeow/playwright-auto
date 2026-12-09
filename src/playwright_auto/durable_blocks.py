@@ -141,6 +141,7 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         max_attempts: int = 2,
         recovery_reload: bool = True,
         preserve_manual_input: bool = False,
+        allow_delivery_timeout_repair: bool = False,
         require_existing_conversation_baseline: bool = False,
         prepare_send_intent: Callable[[Any], None] | None = None,
         after_send_click: Callable[[], None] | None = None,
@@ -172,6 +173,7 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
         self.max_attempts = max_attempts
         self.recovery_reload = recovery_reload
         self.preserve_manual_input = preserve_manual_input
+        self.allow_delivery_timeout_repair = bool(allow_delivery_timeout_repair)
         self.require_existing_conversation_baseline = bool(
             require_existing_conversation_baseline
         )
@@ -513,7 +515,12 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
             self._raise_ambiguous(record, recovery)
 
         if recovery is DurableRecoveryState.RECOVERY_MARKER_NOT_FOUND:
-            await context.client.set_text(record.rendered_prompt)
+            set_text_options = (
+                {"allow_delivery_timeout_repair": True}
+                if self.allow_delivery_timeout_repair
+                else {}
+            )
+            await context.client.set_text(record.rendered_prompt, **set_text_options)
             if record.status is RequestStatus.NEW:
                 record = ledger.update(
                     record.request_id,
@@ -669,6 +676,8 @@ class DurableSendBlock(WorkflowBlock[ChatGPTPage]):
             }
         if self.require_existing_conversation_baseline:
             send_ownership["require_existing_conversation_baseline"] = True
+        if self.allow_delivery_timeout_repair:
+            send_ownership["allow_delivery_timeout_repair"] = True
         if validated_upload_receipt is not None:
             send_ownership["expected_attachment_ownership_token"] = str(
                 validated_upload_receipt.ownership_token

@@ -105,16 +105,19 @@ class FakeDurableClient:
         self.binding = PageBinding("page-1", "DEV")
         self.current = current or snapshot()
         self.set_calls = []
+        self.set_options = []
         self.clear_calls = 0
         self.upload_calls = []
         self.send_calls = []
+        self.send_options = []
         self.wait_calls = []
 
     async def assert_ownership(self):
         return self.current
 
-    async def set_text(self, text):
+    async def set_text(self, text, **options):
         self.set_calls.append(text)
+        self.set_options.append(options)
         self.current = snapshot(
             text=text,
             attachments=self.current.attachment_markers,
@@ -168,6 +171,7 @@ class FakeDurableClient:
                 expected_attachment_count,
             )
         )
+        self.send_options.append(dict(_options))
         baseline = capture_message_baseline(self.current.messages)
         user = MessageSnapshot("user", "u1", "t1", text, ())
         self.current = snapshot(
@@ -639,6 +643,28 @@ def test_crash_resume_with_transcript_marker_waits_without_resend(tmp_path):
     assert RequestLedger(ledger_path).get(record.request_id).status is (
         RequestStatus.COMPLETED
     )
+
+
+def test_delivery_timeout_repair_authority_is_threaded_only_by_explicit_block_option(tmp_path):
+    ledger_path = tmp_path / "ledger.json"
+    client = FakeDurableClient()
+
+    run_block(
+        DurableSendBlock(
+            "route repair",
+            ledger_path=ledger_path,
+            request_id="delivery-timeout-repair",
+            wait_for_response=False,
+            allow_delivery_timeout_repair=True,
+        ),
+        client,
+    )
+
+    assert client.set_options == [{"allow_delivery_timeout_repair": True}]
+    assert client.send_options[0]["allow_delivery_timeout_repair"] is True
+    record = RequestLedger(ledger_path).get("delivery-timeout-repair")
+    assert record.status is RequestStatus.SENT
+    assert record.attempts == 1
 
 
 def test_pristine_new_dirty_composer_clears_once_then_sends_exactly_once(tmp_path):

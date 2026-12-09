@@ -2389,6 +2389,35 @@ def test_local_file_report_routes_once_with_hash_and_size_evidence(tmp_path: Pat
     assert state["reports"][-1]["size"] == len(data)
 
 
+def test_route_repair_stale_error_requires_the_exact_delivery_timeout_and_retry():
+    safe = SimpleNamespace(
+        state=ChatGPTState.ERROR,
+        error_texts=("Message delivery timed out. Please try again. Retry",),
+        retry_visible=True,
+        composer_present=True,
+        composer_editable=True,
+        composer_text="",
+        attachment_markers=(),
+        stop_visible=False,
+        manual_input_pending=False,
+        choice_prompt_pending=False,
+        blocking_dialogs=(),
+    )
+    assert CDPAWorker._route_repair_stale_error_send_ready(safe)
+
+    for changes in (
+        {"error_texts": ("A different error. Retry",)},
+        {"retry_visible": False},
+        {"composer_text": "operator draft"},
+        {"attachment_markers": ("manual.pdf",)},
+        {"stop_visible": True},
+        {"blocking_dialogs": ("approval dialog",)},
+    ):
+        assert not CDPAWorker._route_repair_stale_error_send_ready(
+            SimpleNamespace(**{**vars(safe), **changes})
+        )
+
+
 def test_mismatched_local_file_report_path_enters_route_repair(tmp_path: Path):
     _store, state, worker, _path, hop, _receipt, _sent_at = _prepare_sent_waiting_task(
         tmp_path, task_id="task-mismatched-local-report"

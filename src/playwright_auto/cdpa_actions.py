@@ -867,8 +867,8 @@ class CDPATabActions:
             (value for value in candidate_urls if _reopenable_conversation_identity(value) is not None),
             "",
         )
-        if not page_id:
-            raise RoleOwnershipError("role has no recorded page identity to reopen")
+        # A saved conversation URL is the durable identity. The previous tab's
+        # page_id is only a runtime binding and must not constrain a newly opened tab.
         expected = _reopenable_conversation_identity(page_url)
         if expected is None:
             raise RoleOwnershipError("role has no recorded persistent ChatGPT conversation to reopen")

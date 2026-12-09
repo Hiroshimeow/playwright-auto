@@ -119,6 +119,21 @@ RETRY_RESOLVER_JS = r"""
         Boolean(userTurn.compareDocumentPosition(root) & Node.DOCUMENT_POSITION_FOLLOWING);
     });
   if (exact) return exact;
+  const deliveryTimeoutAlert = [...document.querySelectorAll('[role="alert"]')]
+    .filter(visible)
+    .find((element) =>
+      String(element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim()
+        .replace(/\.(?=Retry$)/, '. ') === 'Message delivery timed out. Please try again. Retry'
+    );
+  if (deliveryTimeoutAlert) {
+    const retryButtons = [...deliveryTimeoutAlert.querySelectorAll('button,[role="button"]')]
+      .filter((element) =>
+        visible(element) && !element.disabled &&
+        element.getAttribute('aria-disabled') !== 'true' &&
+        String(element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim() === 'Retry'
+      );
+    if (retryButtons.length === 1) return retryButtons[0];
+  }
   const matches = [...chatRoot.querySelectorAll('button,[role="button"]')].filter((element) => {
     if (!visible(element) || element.disabled || element.getAttribute('aria-disabled') === 'true') return false;
     if (String(element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim() !== 'Retry') return false;

@@ -787,6 +787,7 @@ async def click_send_button(
     expected_attachment_ownership_token: str | None = None,
     expected_attachment_count: int = 0,
     expected_attachment_names: Sequence[str] | None = None,
+    allow_delivery_timeout_repair: bool = False,
 ) -> str:
     expected_names, expected_count = _expected_attachment_contract(
         expected_attachment_names, expected_attachment_count
@@ -828,7 +829,7 @@ async def click_send_button(
                expectedHostname, expectedPath, expectedPageId, expectedRole,
                expectedTaskId, expectedTeam, expectedAttachmentToken,
                roleKey, pageIdKey, taskIdKey, teamKey, windowNamePrefix,
-               attachmentOwnershipKey]) => {
+               attachmentOwnershipKey, allowDeliveryTimeoutRepair]) => {
           const visible = (element) => {
             const style = element ? window.getComputedStyle(element) : null;
             return Boolean(
@@ -912,10 +913,23 @@ async def click_send_button(
           };
           const validatePageState = () => {
             const retry = firstVisible('[data-testid="regenerate-thread-error-button"]');
-            const errorAlert = [...document.querySelectorAll('[role="alert"]')]
-              .filter(visible)
-              .find((element) => /error|failed|issue|try again/i.test(text(element))) || null;
-            if (errorAlert) {
+            const alerts = [...document.querySelectorAll('[role="alert"]')].filter(visible);
+            const deliveryTimeoutAlerts = alerts.filter((element) =>
+              text(element).replace(/\.(?=Retry$)/, '. ') ===
+              'Message delivery timed out. Please try again. Retry'
+            );
+            const deliveryTimeoutRetryButtons = deliveryTimeoutAlerts.length === 1
+              ? [...deliveryTimeoutAlerts[0].querySelectorAll('button,[role="button"]')]
+                  .filter((element) => visible(element) && enabled(element) && text(element) === 'Retry')
+              : [];
+            const deliveryTimeoutRepairAllowed = Boolean(
+              allowDeliveryTimeoutRepair && alerts.length === 1 &&
+              deliveryTimeoutAlerts.length === 1 && deliveryTimeoutRetryButtons.length === 1
+            );
+            const errorAlert = alerts.find((element) =>
+              /error|failed|issue|try again/i.test(text(element))
+            ) || null;
+            if (errorAlert && !deliveryTimeoutRepairAllowed) {
               return {ok: false, method: 'page_state_conflict', reason: 'error_state'};
             }
             if (firstVisible('[role="dialog"]:not(#playwright-auto-role-control-v1), [data-testid^="modal-"]')) {
@@ -1221,6 +1235,7 @@ async def click_send_button(
             TEAM_STORAGE_KEY,
             WINDOW_NAME_PREFIX,
             ATTACHMENT_OWNERSHIP_WINDOW_KEY,
+            bool(allow_delivery_timeout_repair),
         ],
     )
     if not result.get("ok"):
@@ -3766,6 +3781,21 @@ class ChatGPTPage:
             }
 
     @staticmethod
+    def is_delivery_timeout_repair_snapshot(snapshot: ChatGPTSnapshot) -> bool:
+        errors = tuple(
+            " ".join(str(value).split()).replace(".Retry", ". Retry")
+            for value in snapshot.error_texts
+            if str(value).strip()
+        )
+        return bool(
+            snapshot.state is ChatGPTState.ERROR
+            and snapshot.retry_visible
+            and errors == ("Message delivery timed out. Please try again. Retry",)
+            and not snapshot.stop_visible
+            and not snapshot.blocking_dialogs
+        )
+
+    @staticmethod
     def _assert_interaction_safe(
         snapshot: ChatGPTSnapshot,
         *,
@@ -3773,11 +3803,16 @@ class ChatGPTPage:
         allow_responding: bool = False,
         allow_dialogs: bool = False,
         allow_attachments: bool = False,
+        allow_delivery_timeout_repair: bool = False,
     ) -> None:
         if snapshot.requires_login or snapshot.state is ChatGPTState.AUTH_REQUIRED:
             raise AuthenticationRequiredError("ChatGPT sign-in is required")
         if snapshot.state is ChatGPTState.ERROR and not (
             snapshot.retry_visible and not snapshot.error_texts
+            or (
+                allow_delivery_timeout_repair
+                and ChatGPTPage.is_delivery_timeout_repair_snapshot(snapshot)
+            )
         ):
             raise UnsafePageStateError(
                 f"page is in error state: {list(snapshot.error_texts)!r}"
@@ -3807,6 +3842,7 @@ class ChatGPTPage:
         *,
         timeout_ms: int,
         allow_attachments: bool = False,
+        allow_delivery_timeout_repair: bool = False,
     ) -> ChatGPTSnapshot:
         snapshot = await self.assert_ownership()
         if rate_limit_dialogs(snapshot):
@@ -3816,12 +3852,14 @@ class ChatGPTPage:
             self._assert_interaction_safe(
                 snapshot,
                 allow_attachments=allow_attachments,
+                allow_delivery_timeout_repair=allow_delivery_timeout_repair,
             )
             return snapshot
         self._assert_interaction_safe(
             snapshot,
             require_composer=False,
             allow_attachments=allow_attachments,
+            allow_delivery_timeout_repair=allow_delivery_timeout_repair,
         )
         snapshot = await self.wait_until_clean_ready(
             timeout_ms=timeout_ms,
@@ -3830,6 +3868,7 @@ class ChatGPTPage:
         self._assert_interaction_safe(
             snapshot,
             allow_attachments=allow_attachments,
+            allow_delivery_timeout_repair=allow_delivery_timeout_repair,
         )
         return snapshot
 
@@ -3866,6 +3905,7 @@ class ChatGPTPage:
         overwrite: bool = False,
         expected_existing: str | None = None,
         timeout_ms: int | None = None,
+        allow_delivery_timeout_repair: bool = False,
     ) -> None:
         expected = text.strip()
         if not expected:
@@ -3877,7 +3917,10 @@ class ChatGPTPage:
             return
         timeout = timeout_ms or self.timeout_ms
         async with self.mutation_guard():
-            snapshot = await self._interaction_snapshot(timeout_ms=timeout)
+            snapshot = await self._interaction_snapshot(
+                timeout_ms=timeout,
+                allow_delivery_timeout_repair=allow_delivery_timeout_repair,
+            )
             existing = snapshot.composer_text.strip()
             if existing and not visible_text_matches(existing, expected):
                 permitted = overwrite or (
@@ -3890,7 +3933,10 @@ class ChatGPTPage:
                     )
             if not visible_text_matches(existing, expected):
                 await set_composer_text(self.page, expected, timeout_ms=timeout)
-            post = await self._interaction_snapshot(timeout_ms=timeout)
+            post = await self._interaction_snapshot(
+                timeout_ms=timeout,
+                allow_delivery_timeout_repair=allow_delivery_timeout_repair,
+            )
             if not visible_text_matches(post.composer_text, expected):
                 raise ComposerConflictError("composer did not contain the exact requested text")
             self._owned_composer_text = expected
@@ -4243,6 +4289,7 @@ class ChatGPTPage:
         expected_attachment_count: int = 0,
         expected_attachment_names: Sequence[str] | None = None,
         stable_seconds: float = 5.0,
+        allow_delivery_timeout_repair: bool = False,
     ) -> None:
         expected_names, expected_count = _expected_attachment_contract(
             expected_attachment_names, expected_attachment_count
@@ -4255,6 +4302,7 @@ class ChatGPTPage:
             snapshot = await self._interaction_snapshot(
                 timeout_ms=timeout_ms,
                 allow_attachments=expected_count > 0,
+                allow_delivery_timeout_repair=allow_delivery_timeout_repair,
             )
             _assert_expected_attachment_markers(
                 snapshot.attachment_markers,
@@ -4298,6 +4346,7 @@ class ChatGPTPage:
         expected_attachment_names: Sequence[str] | None = None,
         require_existing_conversation_baseline: bool = False,
         after_send_click: Callable[[], None] | None = None,
+        allow_delivery_timeout_repair: bool = False,
     ) -> SendReceipt:
         prompt = text.strip()
         if not prompt:
@@ -4346,7 +4395,9 @@ class ChatGPTPage:
                         "existing conversation transcript is not hydrated before send"
                     ) from exc
             self._assert_interaction_safe(
-                before, allow_attachments=expected_count > 0
+                before,
+                allow_attachments=expected_count > 0,
+                allow_delivery_timeout_repair=allow_delivery_timeout_repair,
             )
             # Model is an open-tab concern; never check the model at Send.
             if (before.page_task_id is None) != (before.page_team is None):
@@ -4375,6 +4426,7 @@ class ChatGPTPage:
                         timeout,
                         expected_attachment_count=expected_count,
                         expected_attachment_names=expected_names,
+                        allow_delivery_timeout_repair=allow_delivery_timeout_repair,
                     )
                     pre_send = await self.assert_ownership()
                     # Recheck exact Send ownership and ledger, not the model picker.
@@ -4403,6 +4455,7 @@ class ChatGPTPage:
                             expected_attachment_ownership_token=explicit_attachment_token,
                             expected_attachment_count=expected_count,
                             expected_attachment_names=expected_names,
+                            allow_delivery_timeout_repair=allow_delivery_timeout_repair,
                         )
                     except Exception:
                         click_outcome_ambiguous = True

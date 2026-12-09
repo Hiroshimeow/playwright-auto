@@ -7077,6 +7077,7 @@ class CDPAWorker:
         ).lower()
         return bool(
             page_state == "error"
+            and ChatGPTPage.is_delivery_timeout_repair_snapshot(snapshot)
             and getattr(snapshot, "composer_present", False)
             and getattr(snapshot, "composer_editable", False)
             and not str(getattr(snapshot, "composer_text", "") or "").strip()
@@ -8710,6 +8711,29 @@ class CDPAWorker:
                     return
         else:
             await self._dismiss_known_rate_limit_on_existing(acquired)
+        allow_delivery_timeout_repair = False
+        if (
+            hop.get("kind") == "route_repair"
+            and hop.get("validation_error") == "delivery_timeout_route_repair"
+        ):
+            repair_snapshot = await acquired.client.assert_ownership()
+            repair_state = str(
+                getattr(
+                    getattr(repair_snapshot, "state", None),
+                    "value",
+                    getattr(repair_snapshot, "state", ""),
+                ) or ""
+            ).lower()
+            if repair_state == "error":
+                if not self._route_repair_stale_error_send_ready(repair_snapshot):
+                    self._block(
+                        state,
+                        "Delivery-timeout route repair is no longer safe on the exact owned page.",
+                        code="route_repair_page_state_unsafe",
+                        retryable=False,
+                    )
+                    return
+                allow_delivery_timeout_repair = True
         # Legacy/resumed pre-boundary requests may not have passed the open-tab
         # setup yet. Initialize once, never after an ambiguous/accepted Send.
         if record is None or (
@@ -8828,6 +8852,7 @@ class CDPAWorker:
             max_attempts=1,
             recovery_reload=False,
             preserve_manual_input=not self._is_routed_handoff_hop(hop),
+            allow_delivery_timeout_repair=allow_delivery_timeout_repair,
             prepare_send_intent=gate_c_prepare_send_intent,
             after_send_click=gate_c_after_send_click,
         )
