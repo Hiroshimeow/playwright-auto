@@ -3830,8 +3830,8 @@ def test_late_report_routes_only_when_it_resolves_the_block(tmp_path, status, bl
 
 
 @pytest.mark.parametrize("valid_after_edit", [False, True])
-def test_paused_resume_discards_drifted_held_report_then_rechecks_before_page(
-    tmp_path, monkeypatch, valid_after_edit,
+def test_paused_report_is_not_autorouted_and_resume_validates_last_footer(
+    tmp_path, valid_after_edit,
 ):
     store, state, worker, path, hop, _, _ = _prepare_sent_waiting_task(
         tmp_path, task_id="task-drifted-held-report",
@@ -3843,66 +3843,40 @@ def test_paused_resume_discards_drifted_held_report_then_rechecks_before_page(
     })
     store.save(path, state)
     expected = hop["expected_report_path"]
+    footer = json.dumps({"route": "DEV", "handoff": expected})
     report = tmp_path / expected
-    route = json.dumps({"route": "DEV", "handoff": expected})
-    footer = f"CDPA-RESULT {hop['report_result']['key']}: {route}\n"
-    report.write_text(f"# Completed after pause\n\n{footer}", encoding="utf-8")
+    report.write_text(
+        f"# Completed after pause\n\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {footer}\n",
+        encoding="utf-8",
+    )
     ledger = Path(hop["ledger_path"])
-    ledger_before = ledger.read_bytes()
+    accepted = ledger.read_bytes()
+
+    # Passive polling is forbidden for PAUSED, regardless of the report.
     held = asyncio.run(worker._observe_due_report(path))
-    assert _active_hop(held)["report_result"]["late_route"] == "DEV"
-    assert all(_active_hop(held)[key] for key in ("report_path", "report_sha256", "report_size"))
-    original_read = worker._read_completed_report_result
-    operations = []
+    assert held["status"] == "PAUSED"
+    assert not held["reports"]
+    assert not _active_hop(held)["report_result"].get("late_route")
 
-    def read_report(*args, **kwargs):
-        operations.append("report")
-        return original_read(*args, **kwargs)
-
-    async def locate(*_args):
-        operations.append("page")
-        raise RoleOwnershipError("fixture: exact saved page is unavailable")
-
-    actions = SimpleNamespace(locate_owned=AsyncMock(side_effect=locate), send=AsyncMock())
-    monkeypatch.setattr(worker, "_read_completed_report_result", read_report)
-    monkeypatch.setattr(worker_module, "CDPATabActions", lambda *_args: actions)
     with report.open("a", encoding="utf-8") as stream:
-        stream.write("\n# Edited after observation\n")
+        stream.write("\n# Edited while paused\n")
         if valid_after_edit:
-            stream.write(f"\n{footer}")
+            stream.write(f"\nCDPA-RESULT {hop['report_result']['key']}: {footer}\n")
 
-    queued = store.request_resume(path, reason="recheck held report")
+    if not valid_after_edit:
+        assert worker._read_completed_report_result(held, _active_hop(held)) is None
+        assert ledger.read_bytes() == accepted
+        return
+
+    queued = store.resume_team(state["team"])
     control = queued["controls"][-1]
-    assert worker_module._control_can_run_endpointless(queued, control)
-    resumed = asyncio.run(worker.advance(
-        path, None, scheduling_tasks=[queued],
-        expected_endpointless_control=(control["control_id"], "resume"),
+    asyncio.run(worker._recover_resume_waiting(
+        queued, _active_hop(queued), control, FakeActions(),
     ))
-    assert operations == ["report"]
-    assert resumed["controls"][-1]["status"] == "recovery_required"
-    assert resumed["controls"][-1]["result"]["reason_code"] == "held_report_unverified"
-    assert resumed["route_timeline"] == held["route_timeline"]
-    saved_hop = _active_hop(store.load(path))
-    assert saved_hop["state"] == "waiting"
-    assert not saved_hop["report_result"].get("late_route")
-    assert all(saved_hop.get(key) is None for key in ("report_path", "report_sha256", "report_size"))
-
-    operations.clear()
-    queued = store.request_resume(path, reason="resume the exact accepted turn")
-    assert not worker_module._control_can_run_endpointless(queued, queued["controls"][-1])
-    resumed = asyncio.run(worker.advance(path, object(), scheduling_tasks=[queued]))
-    if valid_after_edit:
-        assert operations == ["report"]
-        assert resumed["controls"][-1]["result"]["postcondition"] == "report_route_recovered"
-        routed = next(item for item in resumed["hops"] if item["hop_id"] == hop["hop_id"])
-        assert routed["report_sha256"] != _active_hop(held)["report_sha256"]
-        assert _active_hop(resumed)["target_role"] == "DEV"
-    else:
-        assert operations == ["report", "page"]
-        assert resumed["controls"][-1]["status"] == "recovery_required"
-        assert "exact saved page is unavailable" in resumed["controls"][-1]["result"]["reason"]
-    actions.send.assert_not_awaited()
-    assert ledger.read_bytes() == ledger_before
+    assert control["result"]["postcondition"] == "report_route_recovered"
+    assert _active_hop(queued)["target_role"] == "DEV"
+    assert ledger.read_bytes() == accepted
 
 
 @pytest.mark.parametrize("conversation_url,reopenable", [
@@ -4104,7 +4078,7 @@ def _backend_graph(user_id: str, assistant_id: str, text: str):
     }
 
 
-def test_unresolved_complete_accepts_terminal_continuation_before_final_block(
+def test_pending_terminal_continuation_accepts_late_signed_report_before_block(
     tmp_path: Path,
 ):
     store, state, worker, path, hop, receipt, _sent_at = _prepare_sent_waiting_task(
@@ -4120,7 +4094,7 @@ def test_unresolved_complete_accepts_terminal_continuation_before_final_block(
         json.dumps(
             {
                 "route": "REVIEW",
-                "handoff": ".plan/alpha/alpha-plan_turn1_task-terminal-continuation-arrives.md",
+                "handoff": hop["expected_report_path"],
             }
         ),
         ("copy-turn-action-button",),
@@ -4186,20 +4160,26 @@ def test_unresolved_complete_accepts_terminal_continuation_before_final_block(
         },
     )
 
+    expected = hop["expected_report_path"]
+    result = json.dumps({"route": "REVIEW", "handoff": expected})
+    (tmp_path / expected).write_text(
+        f"# Completed\n\nCDPA-RESULT {hop['report_result']['key']}: {result}\n",
+        encoding="utf-8",
+    )
     asyncio.run(worker._waiting(state, hop, Actions(), path))
 
     assert state["status"] == "RUNNING"
     assert hop["state"] == "routed"
-    assert hop["response"] == response.text
+    assert hop["response"] is None
     assert _active_hop(state)["hop_id"] != hop["hop_id"]
     assert hop["route"] == "REVIEW"
     record = RequestLedger(hop["ledger_path"]).get(hop["request_id"])
     assert record.attempts == 1
-    assert record.status is RequestStatus.COMPLETED
-    completed_receipt = SendReceipt.from_dict(record.receipt)
-    assert completed_receipt.accepted_via == receipt.accepted_via
-    assert completed_receipt.user_message_id == receipt.user_message_id
-    assert record.response == response.to_dict()
+    assert record.status is RequestStatus.SENT
+    accepted_receipt = SendReceipt.from_dict(record.receipt)
+    assert accepted_receipt.accepted_via == receipt.accepted_via
+    assert accepted_receipt.user_message_id == receipt.user_message_id
+    assert record.response is None
 
 
 def test_completed_semantic_assistant_preserves_recovery_send_provenance(tmp_path: Path):
@@ -4456,7 +4436,7 @@ def test_legacy_inline_invalid_route_repairs_in_file_mode(tmp_path: Path):
     assert repair["target_role"] == "PLAN"
     asyncio.run(worker._pre_send(state, repair, FakeActions()))
     assert '"handoff":"INLINE"' not in repair["prompt"]
-    assert repair["expected_report_path"] == hop["expected_report_path"]
+    assert repair["expected_report_path"] == ".plan/alpha/PLAN_turn1.md"
 
 
 def test_pre_send_with_legacy_receipt_fails_closed_without_rebuilding_prompt(
@@ -4619,10 +4599,10 @@ def test_legacy_inline_pre_send_switches_to_file_before_prompt(
     asyncio.run(worker._pre_send(state, hop, FakeActions()))
 
     assert state["options"]["report_mode"] == "file"
-    assert "Before replying, write a non-empty report to exactly: .plan/alpha/alpha-plan_turn1_task-legacy-pre-send.md" in hop["prompt"]
-    assert '"handoff":".plan/alpha/alpha-plan_turn1_task-legacy-pre-send.md"' in hop["prompt"]
+    assert "Before replying, write a non-empty report to exactly: .plan/alpha/PLAN_turn1.md" in hop["prompt"]
+    assert '"route":"DEV|TEST|REVIEW|AUDIT|PAUSE|DONE"' in hop["prompt"]
     assert '"handoff":"INLINE"' not in hop["prompt"]
-    assert hop["expected_report_path"] == ".plan/alpha/alpha-plan_turn1_task-legacy-pre-send.md"
+    assert hop["expected_report_path"] == ".plan/alpha/PLAN_turn1.md"
     persisted = worker._persist_transport_result(path, baseline, state)
     assert persisted["options"]["report_mode"] == "file"
     assert _active_hop(persisted)["prompt"] == hop["prompt"]
@@ -4758,9 +4738,7 @@ def test_accepted_legacy_inline_hop_drains_once_to_execution_repo_then_file(
     asyncio.run(worker._pre_send(state, next_hop, FakeActions()))
     assert state["options"]["report_mode"] == "file"
     assert '"handoff":"INLINE"' not in next_hop["prompt"]
-    assert next_hop["expected_report_path"] == (
-        ".plan/alpha/alpha-dev_turn1_task-legacy-accepted-inline.md"
-    )
+    assert next_hop["expected_report_path"] == ".plan/alpha/DEV_turn1.md"
     final_record = RequestLedger(completed_hop["ledger_path"]).get(original_request_id)
     assert final_record is not None
     assert final_record.attempts == 1
@@ -4907,7 +4885,12 @@ def test_cross_workspace_local_file_report_requires_execution_repository_artifac
     handoff = str(hop["expected_report_path"])
     report = execution_repository / handoff
     report.parent.mkdir(parents=True, exist_ok=True)
-    report_bytes = b"# PLAN report\n\n## Evidence\n- Inspected `report_path=.plan/alpha/alpha-plan_turn1_task-cross-workspace-file.md` in the execution repository.\n- `checks=1` -> cross-workspace local artifact validation passed.\n"
+    footer = json.dumps({"route": "DEV", "handoff": handoff})
+    report_bytes = (
+        "# PLAN report\n\n## Evidence\n"
+        "- Verified exact report in the execution repository.\n"
+        f"CDPA-RESULT {hop['report_result']['key']}: {footer}\n"
+    ).encode("utf-8")
     report.write_bytes(report_bytes)
     response = MessageSnapshot(
         "assistant",
@@ -4962,7 +4945,7 @@ def test_cross_workspace_local_file_report_requires_execution_repository_artifac
     assert hop["request_id"] == original_request_id
     record = RequestLedger(hop["ledger_path"]).get(original_request_id)
     assert record.attempts == 1
-    assert record.status is RequestStatus.COMPLETED
+    assert record.status is RequestStatus.SENT  # No invented assistant terminal from file alone.
     assert all(item.get("kind") != "route_repair" for item in state["hops"])
 
     persisted = store.save(state["manifest_path"], state)

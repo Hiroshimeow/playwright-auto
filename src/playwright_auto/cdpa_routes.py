@@ -610,10 +610,14 @@ def materialize_inline_report(
         turn=turn,
         task_id=task_id,
     )
-    if str(expected_report_path).strip() != expected_relative:
+    legacy_relative = (
+        Path(expected_relative).parent
+        / f"{physical_role}_turn{int(turn)}_{task_id}.md"
+    ).as_posix()
+    if str(expected_report_path).strip() not in {expected_relative, legacy_relative}:
         raise RouteContractError("inline expected report path is inconsistent")
     _root, team_root, target = _validated_report_location(
-        expected_relative,
+        str(expected_report_path).strip(),
         repository_root=repository_root,
         plans_root=plans_root,
         team=team,

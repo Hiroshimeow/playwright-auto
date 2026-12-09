@@ -7,6 +7,7 @@ import pytest
 from playwright_auto.cdpa_routes import (
     RouteContractError,
     expected_report_relative,
+    materialize_inline_report,
     parse_report_result,
     parse_role_response,
     validate_file_report,
@@ -31,6 +32,27 @@ def test_expected_report_path_excludes_task_uuid(tmp_path: Path) -> None:
     path = expected_report_relative(**_route_kwargs(tmp_path))
     assert path == ".plan/short-reports/DEV_turn1.md"
     assert "cdpa-idem" not in path
+
+
+def test_materialize_legacy_accepted_report_path_exactly_without_rewriting_identity(tmp_path: Path) -> None:
+    kwargs = _route_kwargs(tmp_path)
+    legacy = (
+        ".plan/short-reports/short-reports-dev_turn1_cdpa-idem-0123456789abcdef.md"
+    )
+    evidence = materialize_inline_report(
+        "# Legacy accepted body\n\nEvidence.",
+        expected_report_path=legacy,
+        **kwargs,
+    )
+    assert Path(evidence.path) == (tmp_path / legacy).resolve()
+    assert (tmp_path / legacy).read_text(encoding="utf-8") == "# Legacy accepted body\n\nEvidence."
+    assert not (tmp_path / expected_report_relative(**kwargs)).exists()
+    with pytest.raises(RouteContractError):
+        materialize_inline_report(
+            "# Unsafe",
+            expected_report_path="../outside.md",
+            **kwargs,
+        )
 
 
 def test_short_report_preserves_distinct_numbered_roles_in_one_team(tmp_path: Path) -> None:
