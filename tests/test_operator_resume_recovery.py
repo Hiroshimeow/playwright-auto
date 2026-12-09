@@ -6194,6 +6194,7 @@ def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_pat
     state["roles"]["PLAN"]["page_url"] = original_url
     worker._start_wait_budget_from_sent(hop)
     hop["wait"]["controller_progress_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    hop["wait"]["network_open_seen_for_hop"] = True
     blocked = store.save(
         path, {**state, "status": "BLOCKED", "block_code": "response_terminal_missing", "block_reason": "timeout"}
     )
@@ -6223,7 +6224,11 @@ def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_pat
             return snapshot
 
         def page_observation(self):
-            return {"status": "IS_STREAMING"}
+            # Status label can be stale; the exact HTTP request has closed.
+            return {
+                "status": "IS_STREAMING", "listener_attached": True,
+                "active_live_request_count": 0, "live_request_seen": True,
+            }
 
     acquired = AcquiredRole(Client(), receipt.binding.page_id, original_url, False, False)
 
@@ -6241,7 +6246,7 @@ def test_resume_submitting_trailing_user_and_stale_stream_status_repairs(tmp_pat
 
     control = resumed["controls"][-1]
     repair = _active_hop(resumed)
-    assert control["status"] == "applied"
+    assert control["status"] == "applied", json.dumps(control["result"], ensure_ascii=False)
     assert control["result"]["postcondition"] == "route_repair_queued"
     assert resumed["status"] == "RUNNING"
     assert resumed["block_code"] is None
