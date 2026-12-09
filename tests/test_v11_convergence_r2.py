@@ -175,4 +175,5 @@ def test_stop_signal_stays_waiting_without_arbitrary_timeout_block():
     assert controller.decide(active, wait, phase="waiting", now=NOW).action is Action.WAIT
     assert controller.decide(active, wait, phase="waiting", now=NOW + timedelta(seconds=600)).action is Action.WAIT
     expired = controller.decide(active, wait, phase="waiting", now=NOW + timedelta(seconds=1801))
-    assert (expired.action, expired.reason) == (Action.WAIT, "wait_response")
+    assert (expired.action, expired.reason) == (Action.WAIT, "response_still_active")
+    assert wait["controller_progress_at"] == NOW.isoformat()  # Stop never resets the clock.
