@@ -141,7 +141,8 @@ def refresh_due(
     continuous = parse_time(wait.get("continuous_responding_since"))
     started = parse_time(wait.get("started_at"))
     last = parse_time(wait.get("last_refresh_at"))
-    anchors = [value for value in (activity, continuous, started, last) if value is not None]
+    network = parse_time(wait.get("network_stream_progress_at"))
+    anchors = [value for value in (activity, continuous, started, last, network) if value is not None]
     if not anchors:
         return False
     anchor = max(anchors)

@@ -82,6 +82,8 @@ class PageObserver:
         self.metrics: Counter = Counter()
         self.tasks: set[asyncio.Task] = set()
         self.streams: dict[str, dict[str, Any]] = {}
+        self.live_requests: dict[int, Any] = {}
+        self.live_request_seen = False
         self.cdp = None
         self.streaming_supported = True
         self._handlers: list[tuple[str, Any]] = []
@@ -141,6 +143,7 @@ class PageObserver:
         self.attached = True
         self._handlers = [
             ("request", self._on_request), ("requestfinished", self._on_finished),
+            ("requestfailed", self._on_failed_request),
             ("framenavigated", self._on_navigation), ("close", self.close),
             ("websocket", self._on_websocket),
         ]
@@ -193,6 +196,8 @@ class PageObserver:
             self.permission = self.response = None
             self.status = None
             self.messages = []
+            self.live_requests.clear()
+            self.live_request_seen = False
             self.info = None
             self._last_permission = None
         self.current_conversation = new
@@ -203,6 +208,8 @@ class PageObserver:
         if kind:
             self.metrics[f"requests_{kind}"] += 1
         if kind == "live":
+            self.live_requests[id(request)] = request
+            self.live_request_seen = True
             # Later operator prompts/Retry are ordinary new live activity on this
             # conversation, not a reason to detach or wait for an old user ID.
             self.response = None
@@ -210,9 +217,17 @@ class PageObserver:
             self.network_wake.set()
 
     def _on_finished(self, request) -> None:
+        self.live_requests.pop(id(request), None)
         kind = source_kind(request.method, request.url)
         if kind:
             self._spawn(self._read_finished(request, kind, self.epoch))
+
+    def _on_failed_request(self, request) -> None:
+        if id(request) in self.live_requests:
+            self.live_requests.pop(id(request), None)
+            self.metrics["live_request_failed"] += 1
+            self._settle_stale_streaming_status()
+            self.network_wake.set()
 
     async def _read_finished(self, request, kind: str, epoch: int) -> None:
         try:
@@ -387,6 +402,8 @@ class PageObserver:
             "permission_action": dict(self.permission) if self.permission else None,
             "response": dict(self.response) if self.response else None,
             "status": self.status, "conversation_id": self.current_conversation,
+            "active_live_request_count": len(self.live_requests),
+            "live_request_seen": self.live_request_seen,
             "messages": list(self.messages), "diagnostics": dict(self.metrics),
             "listener_attached": self.attached, "streaming_supported": self.streaming_supported,
         }
@@ -432,6 +449,7 @@ class PageObserver:
         for task in tuple(self.tasks):
             task.cancel()
         self.streams.clear()
+        self.live_requests.clear()
         page = self._page_ref()
         if page is not None:
             for event, handler in self._handlers:

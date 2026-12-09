@@ -80,6 +80,15 @@ def test_incomplete_refresh_is_reconciled_without_duplicate_reload():
     )
 
 
+def test_network_chunks_rearm_refresh_budget_even_without_new_dom_tokens():
+    start = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    wait = {}
+    start_wait_budget(wait, timeout_seconds=7200, now=start)
+    wait["network_stream_progress_at"] = (start + timedelta(minutes=19)).isoformat()
+    assert not refresh_due(wait, refresh_after_seconds=1200, now=start + timedelta(minutes=25))
+    assert refresh_due(wait, refresh_after_seconds=1200, now=start + timedelta(minutes=39))
+
+
 def test_manual_input_clears_continuous_responding_signal():
     now = datetime.now(timezone.utc)
     wait = {}

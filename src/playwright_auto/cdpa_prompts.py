@@ -52,19 +52,30 @@ class PromptBuilder:
     def _readable_task_goal(goal: str) -> str:
         """Repair high-confidence legacy UTF-8 mojibake in rendered prompts only."""
         markers = ("Ã", "áº", "á»", "â€")
-        result: list[str] = []
-        for line in goal.splitlines(keepends=True):
-            if not any(marker in line for marker in markers):
-                result.append(line)
-                continue
+
+        def repair_span(span: str) -> str:
+            if not any(marker in span for marker in markers):
+                return span
             try:
-                fixed = line.encode("cp1252").decode("utf-8")
+                fixed = span.encode("cp1252").decode("utf-8")
             except UnicodeError:
-                result.append(line)
-                continue
-            before = sum(line.count(marker) for marker in markers)
+                return span
+            before = sum(span.count(marker) for marker in markers)
             after = sum(fixed.count(marker) for marker in markers)
-            result.append(fixed if after < before and "�" not in fixed else line)
+            return fixed if after < before and "�" not in fixed else span
+
+        result: list[str] = []
+        span: list[str] = []
+        for char in goal:
+            try:
+                char.encode("cp1252")
+            except UnicodeError:
+                result.append(repair_span("".join(span)))
+                span.clear()
+                result.append(char)
+            else:
+                span.append(char)
+        result.append(repair_span("".join(span)))
         return "".join(result)
 
     def naming_rule(self) -> str:

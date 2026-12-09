@@ -61,6 +61,8 @@ class RoleSignals:
     diagnostics: Mapping[str, Any] | None = None
     listener_attached: bool = False
     streaming_supported: bool = False
+    live_request_count: int = 0
+    live_request_seen: bool = False
 
     @classmethod
     def from_sources(
@@ -78,17 +80,23 @@ class RoleSignals:
             diagnostics=(dict(diagnostics) if isinstance(diagnostics, Mapping) else {}),
             listener_attached=bool(raw.get("listener_attached")),
             streaming_supported=bool(raw.get("streaming_supported")),
+            live_request_count=max(0, int(raw.get("active_live_request_count") or 0)),
+            live_request_seen=bool(raw.get("live_request_seen")),
         )
 
     @property
     def transport_active(self) -> bool:
-        state = getattr(self.snapshot, "state", None)
-        state_value = str(getattr(state, "value", state) or "").lower()
+        # The "responding" page label is not a live signal: it can be stale
+        # after a failed stream. Explicit DOM and open-request evidence are.
         return bool(
             getattr(self.snapshot, "stop_visible", False)
             or getattr(self.snapshot, "response_projection_active", False)
-            or state_value == "responding"
+            or self.live_request_active
         )
+
+    @property
+    def live_request_active(self) -> bool:
+        return self.listener_attached and self.live_request_count > 0
 
     @property
     def permission_present(self) -> bool:

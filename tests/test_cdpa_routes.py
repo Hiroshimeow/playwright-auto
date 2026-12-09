@@ -33,6 +33,23 @@ def test_expected_report_path_excludes_task_uuid(tmp_path: Path) -> None:
     assert "cdpa-idem" not in path
 
 
+def test_short_report_preserves_distinct_numbered_roles_in_one_team(tmp_path: Path) -> None:
+    kwargs = _route_kwargs(tmp_path)
+    roles = ("short-reports-dev", "short-reports-dev1", "short-reports-dev2")
+    expected = (".plan/short-reports/DEV_turn1.md",
+                ".plan/short-reports/DEV1_turn1.md",
+                ".plan/short-reports/DEV2_turn1.md")
+    paths = tuple(expected_report_relative(**{**kwargs, "physical_role": role}) for role in roles)
+    assert paths == expected
+    for role, path in zip(roles, paths):
+        report = tmp_path / path
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(f"verified {role}", encoding="utf-8")
+    for role, path in zip(roles, paths):
+        proof = validate_file_report(path, **{**kwargs, "physical_role": role})
+        assert proof.path == path
+
+
 def test_short_report_resolves_exact_team_role_turn_and_fingerprints(tmp_path: Path) -> None:
     kwargs = _route_kwargs(tmp_path)
     path = expected_report_relative(**kwargs)

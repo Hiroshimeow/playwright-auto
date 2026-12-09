@@ -285,14 +285,14 @@ def test_explicit_cloudflare_challenge_blocks_without_retry_or_reload():
     assert (decision.action, decision.reason) == (Action.BLOCK, "provider_challenge")
 
 
-def test_empty_bound_assistant_placeholder_reaches_existing_terminal_timeout():
-    """Accepted blank assistant shell must not WAIT/result_stability indefinitely."""
+def test_empty_bound_assistant_placeholder_without_network_evidence_waits_safely():
+    """A blank assistant shell is not proof that backend work stopped."""
     current = current_result("")
     wait = {}
     initial = step(current, wait)
     assert initial.action is Action.WAIT
     decision = step(current, wait, 605)
-    assert (decision.action, decision.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert (decision.action, decision.reason) == (Action.WAIT, "response_network_unverified")
     assert "timeout_refreshed" not in wait
 
 
@@ -314,7 +314,7 @@ def test_no_terminal_result_ui_error_is_not_format_repair():
     assert step(current, wait).action is Action.WAIT
     assert step(current, wait, 5).action is Action.WAIT
     decision = step(current, wait, 605)
-    assert (decision.action, decision.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert (decision.action, decision.reason) == (Action.WAIT, "response_network_unverified")
     assert "timeout_refreshed" not in wait
 
 
@@ -383,8 +383,8 @@ def test_timeout_checks_fresh_dom_and_never_auto_reload(stop):
     assert step(current, wait, 599).action is Action.WAIT
     decision = step(current, wait, 600)
     assert (decision.action, decision.reason) == (
-        (Action.WAIT, "wait_response") if stop
-        else (Action.REPAIR, "inactive_terminal_repair")
+        (Action.WAIT, "response_still_active") if stop
+        else (Action.WAIT, "response_network_unverified")
     )
 
 
@@ -398,13 +398,15 @@ def test_post_send_composer_is_never_cleared_during_terminal_timeout():
     assert "timeout_refreshed" not in wait
 
 
-def test_timeout_clock_rearms_only_from_fresh_dom_activity():
+def test_stop_visibility_does_not_rearm_inactivity_clock():
     wait = {}
     assert step(snapshot(), wait).action is Action.WAIT
+    anchor = wait["controller_progress_at"]
     assert step(snapshot(), wait, 590).action is Action.WAIT
-    assert step(snapshot(stop_visible=True), wait, 600).reason == "wait_response"
-    assert step(snapshot(), wait, 610).action is Action.WAIT
-    assert step(snapshot(), wait, 1200).action is Action.REPAIR
+    assert step(snapshot(stop_visible=True), wait, 600).reason == "response_still_active"
+    assert wait["controller_progress_at"] == anchor
+    assert step(snapshot(), wait, 610).reason == "response_network_unverified"
+    assert step(snapshot(), wait, 1200).reason == "response_network_unverified"
 
 
 def test_timeout_stale_listener_status_cannot_prolong_waiting():
@@ -415,7 +417,7 @@ def test_timeout_stale_listener_status_cannot_prolong_waiting():
         "timeout_status": "IS_STREAMING",
     }
     result = step(snapshot(), wait)
-    assert (result.action, result.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert (result.action, result.reason) == (Action.WAIT, "response_network_unverified")
 
 
 def test_fresh_network_frames_rearm_wait_but_stale_stream_label_does_not():
@@ -433,7 +435,90 @@ def test_fresh_network_frames_rearm_wait_but_stale_stream_label_does_not():
     assert controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=599), signals=network(1)).action is Action.WAIT
     assert controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=600), signals=network(2)).action is Action.WAIT
     expired = controller.decide(snapshot(), wait, receipt=receipt(), now=NOW + timedelta(seconds=1201), signals=network(2))
-    assert (expired.action, expired.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert (expired.action, expired.reason) == (Action.WAIT, "response_network_unverified")
+
+
+def test_backend_computes_over_twenty_minutes_without_tokens_and_must_not_refresh():
+    from playwright_auto.role_runtime.signals import RoleSignals
+    from playwright_auto.chatgpt import ChatGPTState
+
+    current = snapshot(
+        state=ChatGPTState.RESPONDING,
+        stop_visible=True,
+        response_activity_text="",
+        response_activity_length=0,
+    )
+    signals = RoleSignals.from_sources(current, {
+        "status": "IS_STREAMING",
+        "listener_attached": True,
+        "streaming_supported": True,
+        "active_live_request_count": 1,
+        "live_request_seen": True,
+        "diagnostics": {"observations": 0},
+    })
+    wait = {}
+    controller = RoleController()
+    assert controller.decide(current, wait, receipt=receipt(), signals=signals, now=NOW).action is Action.WAIT
+    anchor = wait["controller_progress_at"]
+    for minutes in (11, 21, 90):
+        result = controller.decide(current, wait, receipt=receipt(), signals=signals,
+                                   now=NOW + timedelta(minutes=minutes))
+        assert (result.action, result.reason) == (Action.WAIT, "response_still_active")
+        assert wait["controller_progress_at"] == anchor
+        assert wait.get("refresh_count", 0) == 0
+
+
+def test_backend_network_open_without_stop_still_prevents_timeout_repair():
+    from playwright_auto.role_runtime.signals import RoleSignals
+
+    current = snapshot(stop_visible=False)
+    signals = RoleSignals.from_sources(current, {
+        "status": "IS_STREAMING",
+        "listener_attached": True,
+        "active_live_request_count": 1,
+        "live_request_seen": True,
+        "diagnostics": {"observations": 0},
+    })
+    wait = {}
+    controller = RoleController()
+    controller.decide(current, wait, receipt=receipt(), signals=signals, now=NOW)
+    result = controller.decide(current, wait, receipt=receipt(), signals=signals,
+                               now=NOW + timedelta(minutes=30))
+    assert (result.action, result.reason) == (Action.WAIT, "response_still_active")
+
+
+def test_verified_network_lifecycle_without_stop_enters_repair_after_ten_minutes():
+    from playwright_auto.role_runtime.signals import RoleSignals
+
+    current = snapshot(stop_visible=False)
+    base = {
+        "status": "IS_STREAMING",
+        "listener_attached": True,
+        "live_request_seen": True,
+        "diagnostics": {"observations": 0},
+    }
+    open_request = RoleSignals.from_sources(current, {
+        **base, "active_live_request_count": 1,
+    })
+    closed_request = RoleSignals.from_sources(current, {
+        **base, "status": None, "active_live_request_count": 0,
+    })
+    wait = {}
+    controller = RoleController()
+    assert controller.decide(current, wait, receipt=receipt(), signals=open_request,
+                             now=NOW).action is Action.WAIT
+    result = controller.decide(current, wait, receipt=receipt(), signals=closed_request,
+                               now=NOW + timedelta(seconds=605))
+    assert (result.action, result.reason) == (Action.REPAIR, "inactive_terminal_repair")
+
+
+def test_no_dom_stop_and_unknown_network_does_not_authorize_repair():
+    current = snapshot(stop_visible=False)
+    wait = {}
+    controller = RoleController()
+    controller.decide(current, wait, receipt=receipt(), now=NOW)
+    result = controller.decide(current, wait, receipt=receipt(), now=NOW + timedelta(minutes=11))
+    assert (result.action, result.reason) == (Action.WAIT, "response_network_unverified")
 
 
 def test_stale_responding_label_without_stop_or_stream_cannot_reset_ten_minute_clock():
@@ -445,7 +530,7 @@ def test_stale_responding_label_without_stop_or_stream_cannot_reset_ten_minute_c
     wait = {}
     assert step(current, wait, 0).action is Action.WAIT
     expired = step(current, wait, 605)
-    assert (expired.action, expired.reason) == (Action.REPAIR, "inactive_terminal_repair")
+    assert (expired.action, expired.reason) == (Action.WAIT, "response_network_unverified")
     assert wait["controller_progress_at"] == NOW.isoformat()
 
 
@@ -465,7 +550,7 @@ def test_new_assistant_dom_progress_without_stop_rearms_inactivity_clock():
     assert step(changed, wait, 599).action is Action.WAIT
     assert step(changed, wait, 600).action is Action.WAIT
     assert (step(changed, wait, 1200).action, step(changed, wait, 1200).reason) == (
-        Action.REPAIR, "inactive_terminal_repair"
+        Action.WAIT, "response_network_unverified"
     )
 
 
@@ -479,7 +564,7 @@ def test_clock_starts_when_last_real_stop_signal_disappears():
     assert step(active, wait, 590).action is Action.WAIT
     assert step(idle, wait, 605).action is Action.WAIT
     assert (step(idle, wait, 1191).action, step(idle, wait, 1191).reason) == (
-        Action.REPAIR, "inactive_terminal_repair"
+        Action.WAIT, "response_network_unverified"
     )
 
 
@@ -488,8 +573,9 @@ def test_timeout_fresh_stop_wins_over_old_listener_failure():
         "controller_progress_at": (NOW - timedelta(seconds=605)).isoformat(),
         "timeout_status": "FAILURE",
     }
-    assert step(snapshot(stop_visible=True), wait).reason == "wait_response"
-    assert wait["controller_progress_at"] == NOW.isoformat()
+    anchor = wait["controller_progress_at"]
+    assert step(snapshot(stop_visible=True), wait).reason == "response_still_active"
+    assert wait["controller_progress_at"] == anchor
 
 
 def test_later_human_turn_reanchors_already_bound_assistant():

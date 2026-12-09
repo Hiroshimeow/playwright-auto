@@ -359,7 +359,7 @@ def _report_role_name(physical_role: str) -> str:
     tail = value.rsplit("-", 1)[-1]
     standard = re.fullmatch(r"(plan|dev|review|test|audit)\d*", tail, re.IGNORECASE)
     if standard:
-        return standard.group(1).upper()
+        return tail.upper()
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", tail):
         raise RouteContractError("physical role does not identify a safe workflow report role")
     return tail.upper()
@@ -415,7 +415,7 @@ def _validated_report_location(
         )
     matches = [
         path
-        for path in team_root.glob(f"{role}*turn*{int(turn)}.md")
+        for path in team_root.glob(f"{role}_*turn{int(turn)}.md")
         if path.parent == team_root
     ]
     if matches and (len(matches) != 1 or Path(os.path.abspath(matches[0])) != canonical):

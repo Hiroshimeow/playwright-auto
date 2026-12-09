@@ -52,6 +52,14 @@ def test_initial_role_prompt_omits_duplicate_workspace_and_empty_handoff(tmp_pat
     assert "GOAL (THIS TURN)" in prompt
 
 
+def test_prompt_repairs_mixed_utf8_mojibake_without_damaging_emoji_or_japanese(tmp_path: Path) -> None:
+    from playwright_auto.cdpa_prompts import PromptBuilder
+    original = "Công việc"
+    broken = original.encode("utf-8").decode("cp1252")
+    assert PromptBuilder._readable_task_goal(broken + " 📦 東京") == original + " 📦 東京"
+    assert PromptBuilder._readable_task_goal("Đúng tiếng Việt 📦 東京") == "Đúng tiếng Việt 📦 東京"
+
+
 def test_prompt_repairs_legacy_utf8_mojibake_without_mangling_valid_vietnamese(tmp_path: Path) -> None:
     config = load_cdpa_config(write_config(tmp_path), repository_root=tmp_path)
     broken = "náº¿u cÃ´ng viá»‡c hoÃ n thÃ nh"

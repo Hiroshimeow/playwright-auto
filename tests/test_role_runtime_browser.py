@@ -239,7 +239,8 @@ def test_missing_terminal_timeout_queues_repair_without_replaying_send():
             return None
 
         def page_observation(self):
-            return {}
+            return {"listener_attached": True, "active_live_request_count": 0,
+                    "live_request_seen": True}
 
     state, hop, worker, acquired = environment(Client())
     queued = []
@@ -247,6 +248,7 @@ def test_missing_terminal_timeout_queues_repair_without_replaying_send():
     worker._block = lambda _state, reason, **kwargs: _state.update(block_reason=reason, block_code=kwargs.get("code"))
     hop["wait"].update(
         controller_progress_at=(datetime.now(timezone.utc) - timedelta(seconds=601)).isoformat(),
+        network_open_seen_for_hop=True,
         timeout_refreshed=True,
         timeout_status_checked=True,
         timeout_status="COMPLETE",
@@ -273,12 +275,14 @@ def test_ten_minute_inactive_report_repair_requires_owned_accepted_turn(accepted
             return None
 
         def page_observation(self):
-            return {}
+            return {"listener_attached": True, "live_request_seen": True,
+                    "active_live_request_count": 0}
 
         async def wait_snapshot(self, *_args, **_kwargs):
             return current
 
     state, hop, worker, acquired = environment(Client())
+    hop["wait"]["network_open_seen_for_hop"] = True
     state.update(conversation_mode="persistent", workflow_mode="team", options={"report_mode": "file"})
     hop.update(
         kind="task",
@@ -317,7 +321,8 @@ def test_stable_retry_invokes_provider_retry_once_and_missing_terminal_blocks(tm
             return None
 
         def page_observation(self):
-            return {}
+            return {"listener_attached": True, "live_request_seen": True,
+                    "active_live_request_count": 0}
 
         async def retry_generation(self, receipt, *, expected_task_id, expected_team):
             self.retries.append((receipt.user_message_id, expected_task_id, expected_team))
@@ -346,6 +351,7 @@ def test_stable_retry_invokes_provider_retry_once_and_missing_terminal_blocks(tm
     )
     hop["wait"].update(
         controller_progress_at=(datetime.now(timezone.utc) - timedelta(seconds=601)).isoformat(),
+        network_open_seen_for_hop=True,
         timeout_refreshed=True, timeout_status_checked=True, timeout_status="FAILURE",
     )
     result = asyncio.run(RoleController().run(
@@ -402,6 +408,7 @@ def test_no_result_timeout_queues_recovery_without_retry_click_or_replay(monkeyp
         controller = RoleController()
         hop["wait"].update(
             controller_progress_at=(datetime.now(timezone.utc) - timedelta(seconds=601)).isoformat(),
+            network_open_seen_for_hop=True,
             timeout_refreshed=True,
             timeout_status_checked=True,
             timeout_status="COMPLETE",
@@ -478,6 +485,101 @@ def test_temporary_workflow_never_executes_automatic_refresh(monkeypatch):
     assert result.reason == "temporary_no_refresh:response_timeout_recheck"
     assert client.refreshed is False
     assert hop["wait"]["timeout_refreshed"] is True
+
+
+def test_persistent_verified_idle_after_twenty_minutes_refreshes_once_without_send():
+    from playwright_auto.chatgpt import MessageSnapshot
+    from playwright_auto.chatgpt_models import response_activity_signature
+
+    current = snapshot(
+        url="https://chatgpt.com/c/test",
+        messages=(MessageSnapshot("user", "user-original", "turn-original", "original task", ()),),
+    )
+
+    class Client:
+        temporary_chat = False
+        refresh_count = 0
+
+        async def install_page_observer(self):
+            return None
+
+        async def wait_snapshot(self, *_args, **_kwargs):
+            return current
+
+        async def refresh(self):
+            self.refresh_count += 1
+
+        def page_observation(self):
+            return {"listener_attached": True, "live_request_seen": True,
+                    "active_live_request_count": 0}
+
+    client = Client()
+    state, hop, worker, acquired = environment(client)
+    state.update(conversation_mode="persistent", workflow_mode="team", options={"report_mode": "file"})
+    hop.update(kind="task", report_result={"key": "key"},
+               expected_report_path=".plan/team-1/DEV_turn1.md")
+    old = (datetime.now(timezone.utc) - timedelta(minutes=21)).isoformat()
+    signature, length = response_activity_signature(current, request().baseline)
+    hop["wait"].update(
+        started_at=old, controller_progress_at=old,
+        activity_signature=signature, activity_length=length,
+        activity_changed_at=old, activity_observed_at=old,
+        network_open_seen_for_hop=True,
+    )
+    worker._idle_report_repair_parent = lambda *_: None
+    worker._poll_running_report_result = lambda *_args, **_kwargs: False
+
+    result = asyncio.run(RoleController().run(
+        worker, state, hop, acquired, None, snapshot=current, wait_ms=0,
+    ))
+    assert (result.action, result.reason) == (Action.REFRESH, "response_timeout_recheck")
+    assert client.refresh_count == 1
+    assert hop["wait"]["timeout_refreshed"] is True
+    assert hop["receipt"] == request().to_dict()
+
+    again = asyncio.run(RoleController().run(
+        worker, state, hop, acquired, None, snapshot=current, wait_ms=0,
+    ))
+    assert again.action is Action.WAIT
+    assert client.refresh_count == 1
+
+
+@pytest.mark.parametrize("scope", ["temporary", "stop", "network_open", "network_unknown", "draft"])
+def test_long_backend_or_unsafe_context_cannot_trigger_persistent_refresh(scope):
+    from playwright_auto.chatgpt import MessageSnapshot
+    from playwright_auto.chatgpt_models import response_activity_signature
+    from playwright_auto.role_runtime.signals import RoleSignals
+
+    properties = {"url": "https://chatgpt.com/c/test",
+                  "messages": (MessageSnapshot("user", "user-original", "turn-original",
+                                               "original task", ()),)}
+    if scope == "stop":
+        properties["stop_visible"] = True
+    elif scope == "draft":
+        properties["composer_text"] = "operator draft"
+    current = snapshot(**properties)
+    observed = {
+        "listener_attached": True, "active_live_request_count": 0,
+        "live_request_seen": True,
+    }
+    if scope == "network_open":
+        observed["active_live_request_count"] = 1
+    elif scope == "network_unknown":
+        observed["listener_attached"] = False
+    state = {"conversation_mode": "temporary" if scope == "temporary" else "persistent"}
+    hop = {"kind": "task"}
+    old = datetime.now(timezone.utc) - timedelta(minutes=21)
+    signature, length = response_activity_signature(current, request().baseline)
+    wait = {
+        "started_at": old.isoformat(), "activity_signature": signature,
+        "activity_length": length, "activity_changed_at": old.isoformat(),
+        "activity_observed_at": old.isoformat(), "network_open_seen_for_hop": True,
+    }
+    signals = RoleSignals.from_sources(current, observed)
+    assert not RoleController._safe_response_refresh_due(
+        SimpleNamespace(), state, hop, SimpleNamespace(temporary_chat=False),
+        current, signals, wait, request(), datetime.now(timezone.utc),
+    )
 
 
 def test_page_observer_only_wakes_on_dom_changes_without_semantic_transcript_logging(monkeypatch):

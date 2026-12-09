@@ -13,9 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..cdpa_independent import is_independent_task
 from ..cdpa_prompts import READ_ONLY_ROUTE_REPAIR_PREFIXES
-from ..cdpa_response import begin_refresh, finish_refresh, parse_time
+from ..cdpa_response import (begin_refresh, finish_refresh, parse_time, refresh_due,
+                            observe_response_activity, start_wait_budget)
 from ..chatgpt_models import (
     bound_assistant_for_receipt, current_repair_receipt, receipt_user_message_seen,
+    response_activity_signature,
 )
 from . import allow, response, timeout
 from .model import Action, Context, Decision, Policy
@@ -322,6 +324,44 @@ class RoleController:
         return self._remember(ctx, Decision(Action.WAIT, "wait_response"))
 
     @staticmethod
+    def _safe_response_refresh_due(
+        worker: Any, state: Mapping[str, Any], hop: Mapping[str, Any],
+        client: Any, snapshot: Any, signals: RoleSignals,
+        wait: Mapping[str, Any], receipt: Any, now: datetime,
+    ) -> bool:
+        """F5 only after a verified network lifecycle ended, never on DOM silence alone."""
+        if (
+            receipt is None
+            or state.get("conversation_mode") != "persistent"
+            or bool(getattr(client, "temporary_chat", False))
+            or hop.get("kind") in {"route_repair", "report_repair"}
+            or bool(wait.get("timeout_refreshed"))
+            or bool(signals.transport_active)
+            or not signals.listener_attached
+            or not bool(wait.get("network_open_seen_for_hop"))
+            or signals.live_request_count != 0
+            or bool(getattr(snapshot, "stop_visible", False))
+            or bool(getattr(snapshot, "response_projection_active", False))
+            or bool(getattr(snapshot, "retry_visible", False))
+            or bool(getattr(snapshot, "error_texts", ()))
+            or bool(getattr(snapshot, "blocking_dialogs", ()))
+            or signals.permission_present
+            or signals.draft_present
+            or signals.composer_ambiguous
+            or not signals.composer_ready
+            or int(getattr(snapshot, "response_activity_length", 0) or 0) != 0
+            or parse_qs(urlsplit(str(getattr(snapshot, "url", "") or "")).query).get("temporary-chat") == ["true"]
+            or not receipt_user_message_seen(tuple(getattr(snapshot, "messages", ()) or ()), receipt)
+        ):
+            return False
+        threshold = max(
+            1200.0,
+            float(getattr(getattr(worker, "config", None),
+                          "response_refresh_after_seconds", 1200.0)),
+        )
+        return refresh_due(wait, refresh_after_seconds=threshold, now=now)
+
+    @staticmethod
     def _try_missing_report_repair(
         worker: Any,
         state: dict[str, Any],
@@ -565,6 +605,15 @@ class RoleController:
         signals = RoleSignals.from_sources(
             snapshot, evidence if isinstance(evidence, Mapping) else {}
         )
+        if phase == "waiting" and receipt is not None:
+            observed_at = datetime.now(timezone.utc)
+            start_wait_budget(wait, timeout_seconds=self.policy.timeout_seconds, now=observed_at)
+            activity_signature, activity_length = response_activity_signature(
+                snapshot, receipt.baseline,
+            )
+            observe_response_activity(
+                wait, signature=activity_signature, length=activity_length, now=observed_at,
+            )
         permission = signals.permission
         previous = (wait.get("controller_decision"), wait.get("controller_reason"))
         temporary_team = (
@@ -662,6 +711,20 @@ class RoleController:
             if settling.action is Action.ACCEPT:
                 return settling
             decision = settling
+            wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
+        if (
+            phase == "waiting" and expects_report_result
+            and decision.reason == "inactive_terminal_repair"
+            and self._safe_response_refresh_due(
+                worker, state, hop, client, snapshot, signals, wait, receipt,
+                datetime.now(timezone.utc),
+            )
+        ):
+            # Signed report wins. Otherwise one exact Persistent F5 may rehydrate
+            # a genuinely ended response; never replay Send or refresh Temporary.
+            if worker._poll_running_report_result(state, hop, force=True):
+                return Decision(Action.ACCEPT, "verified_report_result")
+            decision = Decision(Action.REFRESH, "response_timeout_recheck")
             wait.update(controller_decision=decision.action.value, controller_reason=decision.reason)
         # Waterfall Tiers 3 & 4: valid/malformed DOM responses without a report file
         # fall through to _record_response()->_responded()->_repair_report() or _queue_format_repair().

@@ -18,22 +18,25 @@ def observe(ctx: Context) -> None:
     ctx.wait["controller_state"] = state
     started = parse_time(ctx.wait.get("started_at")) or ctx.now
     ctx.wait.setdefault("controller_progress_at", started.isoformat())
-    # The visible Stop control is a fresh signal only while it is actually present.
-    # A stale page state labelled RESPONDING is not evidence of continued work.
-    if getattr(ctx.snapshot, "stop_visible", False):
-        ctx.wait["controller_progress_at"] = ctx.now.isoformat()
+    # Presence of Stop does NOT reset progress. It can remain visible for hours
+    # while a backend request legitimately computes without rendering tokens.
+    if ctx.signals.live_request_active:
+        ctx.wait["network_open_seen_for_hop"] = True
     # A network status label can be stale. Only a newly observed stream event
     # extends the 10-minute budget when Stop/DOM activity is absent.
     count = (ctx.signals.diagnostics or {}).get("observations")
     if (
         ctx.signals.listener_attached and ctx.signals.streaming_supported
-        and str(ctx.signals.network_status or "").upper() == "IS_STREAMING"
         and isinstance(count, int) and not isinstance(count, bool)
-        and ctx.wait.get("network_observation_count") != count
     ):
+        previous_count = ctx.wait.get("network_observation_count")
         ctx.wait["network_observation_count"] = count
-        ctx.wait["network_stream_progress_at"] = ctx.now.isoformat()
-        ctx.wait["controller_progress_at"] = ctx.now.isoformat()
+        if (
+            isinstance(previous_count, int) and count > previous_count
+            and str(ctx.signals.network_status or "").upper() == "IS_STREAMING"
+        ):
+            ctx.wait["network_stream_progress_at"] = ctx.now.isoformat()
+            ctx.wait["controller_progress_at"] = ctx.now.isoformat()
     activity_length = int(getattr(ctx.snapshot, "response_activity_length", 0) or 0)
     if ctx.transport_active or activity_length > 0:
         # Observe changed assistant DOM text, not the stale RESPONDING label.
@@ -62,12 +65,23 @@ def handle(ctx: Context) -> Decision | None:
     started = parse_time(ctx.wait.get("controller_progress_at")) or ctx.now
     if ctx.now < started + timedelta(seconds=ctx.policy.timeout_seconds):
         return None
-    # Do not trust a stale "responding" page label or projection as an
-    # activity signal. Real Stop/network events rearm progress in observe().
+    # Backend computation may legitimately produce no DOM tokens or CDP
+    # payload bytes for longer than the timeout. A still-open live request,
+    # Stop, or active response projection must *never* authorize recovery.
+    if ctx.transport_active or ctx.signals.live_request_active:
+        return Decision(Action.WAIT, "response_still_active")
     if ctx.draft_present or ctx.signals.composer_ambiguous or not ctx.composer_ready:
         return Decision(Action.WAIT, "inactive_repair_composer_guard")
-    # A distinct route-repair prompt is queued by the existing worker; the
-    # accepted Send and its receipt are never replayed or refreshed.
+    # This hop must have actually observed a live request while it was open,
+    # then observed that it closed. A stale IS_STREAMING label or a page
+    # observer installed after completion cannot prove backend quiescence.
+    if not (
+        ctx.signals.listener_attached
+        and ctx.wait.get("network_open_seen_for_hop")
+        and ctx.signals.live_request_count == 0
+    ):
+        return Decision(Action.WAIT, "response_network_unverified")
+    # Only the already-accepted turn may receive a distinct repair prompt.
     return Decision(Action.REPAIR, "inactive_terminal_repair")
 
 
@@ -120,5 +134,11 @@ def connection_interruption_decision(ctx: Context) -> Decision | None:
             return Decision(Action.WAIT, "connection_interrupted_active")
         if ctx.draft_present or ctx.signals.composer_ambiguous or not ctx.composer_ready:
             return Decision(Action.WAIT, "inactive_repair_composer_guard")
+        if not (
+            ctx.signals.listener_attached
+            and ctx.wait.get("network_open_seen_for_hop")
+            and ctx.signals.live_request_count == 0
+        ):
+            return Decision(Action.WAIT, "connection_interrupted_network_unverified")
         return Decision(Action.REPAIR, "inactive_terminal_repair")
     return Decision(Action.WAIT, "connection_interrupted_observing")

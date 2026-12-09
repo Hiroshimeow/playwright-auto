@@ -19,6 +19,28 @@ class Page:
             self.listeners[name].remove(callback)
 
 
+def test_live_request_lifecycle_counts_open_backend_even_without_any_bytes():
+    page = Page()
+    observer = observer_for(page)
+    request = SimpleNamespace(
+        method="POST",
+        url="https://chatgpt.com/backend-api/f/conversation",
+    )
+    observer._on_request(request)
+    observed = observer.observation()
+    assert observed["live_request_seen"] is True
+    assert observed["active_live_request_count"] == 1
+    assert observed["diagnostics"].get("observations", 0) == 0
+    observer._on_failed_request(request)
+    assert observer.observation()["active_live_request_count"] == 0
+    assert observer.observation()["diagnostics"]["live_request_failed"] == 1
+
+    observer._on_request(request)
+    observer._spawn = lambda coroutine: coroutine.close()
+    observer._on_finished(request)
+    assert observer.observation()["active_live_request_count"] == 0
+
+
 def test_page_observer_is_shared_without_active_request_scope():
     page = Page()
     first = observer_for(page)
