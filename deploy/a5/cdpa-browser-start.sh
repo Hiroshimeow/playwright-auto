@@ -66,6 +66,7 @@ exec "$CHROMIUM_BIN" \
   --user-data-dir="$PROFILE_DIR" \
   --no-first-run \
   --no-default-browser-check \
+  --no-sandbox \
   --disable-dev-shm-usage \
   --disable-blink-features=AutomationControlled \
   --window-size=1920,1080 \
