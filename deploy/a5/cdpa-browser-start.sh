@@ -38,9 +38,13 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 
-# noVNC web viewer (nginx serves VIEWER_PORT, proxies /websockify to WEBSOCKET_PORT)
+# noVNC web viewer (nginx serves VIEWER_PORT, proxies /websockify to WEBSOCKET_PORT).
+# Per-suffix nginx config/pid so two browser units do not collide.
 PLAYWRIGHT_VNC_PORT="$VNC_PORT" PLAYWRIGHT_WEBSOCKET_PORT="$WEBSOCKET_PORT" \
-  PLAYWRIGHT_VIEWER_PORT="$VIEWER_PORT" "$REPO/scripts/novnc-start.sh" &
+  PLAYWRIGHT_VIEWER_PORT="$VIEWER_PORT" \
+  NGINX_CONFIG="$REPO/.runtime/novnc-nginx-$SUFFIX.conf" \
+  NGINX_PID_FILE="$REPO/.runtime/novnc-nginx-$SUFFIX.pid" \
+  "$REPO/scripts/novnc-start.sh" &
 
 # Open the default URL through CDP once Chrome is up, then close the blank tab.
 (
