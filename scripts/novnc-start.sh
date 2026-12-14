@@ -9,8 +9,8 @@ NGINX_BIN="${NGINX_BIN:-$(command -v nginx || true)}"
 VNC_PORT="${PLAYWRIGHT_VNC_PORT:-5901}"
 WEBSOCKET_PORT="${PLAYWRIGHT_WEBSOCKET_PORT:-9226}"
 WEB_PORT="${PLAYWRIGHT_VIEWER_PORT:-9223}"
-NGINX_CONFIG="$REPO_ROOT/.runtime/novnc-nginx.conf"
-NGINX_PID_FILE="$REPO_ROOT/.runtime/novnc-nginx.pid"
+NGINX_CONFIG="${NGINX_CONFIG:-$REPO_ROOT/.runtime/novnc-nginx.conf}"
+NGINX_PID_FILE="${NGINX_PID_FILE:-$REPO_ROOT/.runtime/novnc-nginx.pid}"
 
 if [[ ! -f "$NOVNC_ROOT/vnc.html" ]]; then
   echo "noVNC assets missing at $NOVNC_ROOT" >&2
