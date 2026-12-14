@@ -1,0 +1,14 @@
+[Unit]
+Description=CDPA dashboard (viewer 9224 + API 9225)
+After=network.target cdpa-browser.service
+Wants=cdpa-browser.service
+
+[Service]
+Type=simple
+Environment=CDPA_REPOSITORY=/opt/cdpa
+ExecStart=/opt/cdpa/deploy/a5/cdpa-dashboard-start.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

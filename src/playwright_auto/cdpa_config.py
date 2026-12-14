@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,6 +232,16 @@ def load_cdpa_config(
     runtime = _mapping(root_value.get("runtime", {}), "runtime")
     repositories = _mapping(root_value.get("repositories", {}), "repositories")
     browser = _mapping(root_value.get("browser"), "browser")
+    # Deployment-driven endpoint overrides. The config file binds the main
+    # browser to browser.cdp_url; single-browser deployments (e.g. the a5
+    # systemd stack) redirect it with CDPA_CDP_URL instead of editing the file.
+    # The override also flows into the seeded endpoint registry so config.cdp_url
+    # and the legacy endpoint address never disagree.
+    cdp_url_raw = os.environ.get("CDPA_CDP_URL", "").strip() or browser.get(
+        "cdp_url", "http://127.0.0.1:9222"
+    )
+    if str(cdp_url_raw) != str(browser.get("cdp_url", "http://127.0.0.1:9222")):
+        browser = dict(browser, cdp_url=cdp_url_raw)
     repair = _mapping(root_value.get("route_repair"), "route_repair")
     response = _mapping(root_value.get("response"), "response")
     cleanup = _mapping(root_value.get("cleanup"), "cleanup")
@@ -324,7 +335,14 @@ def load_cdpa_config(
             "retrospective.evolution_interval_minutes",
         )
     )
-    raw_evo_ep = retrospective.get("evolution_browser_endpoint_id")
+    # CDPA_EVOLUTION_BROWSER_ENDPOINT_ID overrides the self-evolution endpoint
+    # binding. The packaged config points it at a dedicated second browser
+    # (retrospective.evolution_browser_endpoint_id); single-browser deployments
+    # set it to the same address as CDPA_CDP_URL.
+    raw_evo_ep = (
+        os.environ.get("CDPA_EVOLUTION_BROWSER_ENDPOINT_ID", "").strip()
+        or retrospective.get("evolution_browser_endpoint_id")
+    )
     evolution_browser_endpoint_id = str(raw_evo_ep).strip() or None if raw_evo_ep is not None else None
 
     return CDPAConfig(
@@ -354,7 +372,7 @@ def load_cdpa_config(
             _positive(runtime.get("browser_inventory_seconds", 5), "runtime.browser_inventory_seconds")
         ),
         repository_allowed_roots=repository_allowed_roots,
-        cdp_url=normalize_cdp_endpoint(str(browser.get("cdp_url", "http://127.0.0.1:9222"))),
+        cdp_url=normalize_cdp_endpoint(str(cdp_url_raw)),
         browser_endpoints=endpoint_config_seeds(browser),
         workspace_timeout_seconds=float(_positive(browser.get("workspace_timeout_seconds", 15), "browser.workspace_timeout_seconds")),
         model_effort_gate_required=bool(browser.get("model_effort_gate_required", False)),
