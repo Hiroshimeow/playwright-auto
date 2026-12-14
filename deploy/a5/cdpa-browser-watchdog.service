@@ -1,0 +1,17 @@
+[Unit]
+Description=CDPA browser watchdog (periodic restart + Cloudflare challenge restart)
+After=network.target cdpa-browser-a.service cdpa-browser-b.service
+Wants=cdpa-browser-a.service cdpa-browser-b.service
+
+[Service]
+Type=simple
+Environment=CDPA_WATCHDOG_BROWSERS=a:9202 b:9212
+Environment=CDPA_WATCHDOG_INTERVAL_SECONDS=60
+Environment=CDPA_BROWSER_RESTART_INTERVAL_SECONDS=21600
+Environment=CDPA_DEFAULT_URL=https://chatgpt.com/
+ExecStart=/opt/cdpa/deploy/a5/cdpa-browser-watchdog.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

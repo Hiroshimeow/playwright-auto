@@ -1,0 +1,13 @@
+[Unit]
+Description=CDPA dashboard public URL (hport cdpa-a5 -> https://cdpa-a5.hcu-lab.me)
+After=network.target cdpa-dashboard.service
+Wants=cdpa-dashboard.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hport 9224 -s cdpa-a5 -y
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,16 +1,18 @@
 [Unit]
-Description=CDPA worker (task runtime against the local CDP browser)
-After=network.target cdpa-browser.service
-Wants=cdpa-browser.service
+Description=CDPA worker (task runtime against the local CDP browsers)
+After=network.target cdpa-browser-a.service cdpa-browser-b.service
+Wants=cdpa-browser-a.service cdpa-browser-b.service
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/cdpa
 # Env-driven endpoint mapping (see src/playwright_auto/cdpa_config.py):
-# CDPA_CDP_URL overrides browser.cdp_url; the evolution endpoint is pointed at
-# the same single browser instead of the packaged config's separate 9202 one.
-Environment=CDPA_CDP_URL=http://127.0.0.1:9222
-Environment=CDPA_EVOLUTION_BROWSER_ENDPOINT_ID=http://127.0.0.1:9222
+# CDPA_CDP_URL overrides browser.cdp_url for the default (account A) browser;
+# CDPA_EVOLUTION_BROWSER_ENDPOINT_ID binds self-evolution tasks to account B.
+# The second endpoint is registered through the browser.endpoints seed list in
+# the deployed cdpa.yaml (a -> 9202 default, b -> 9212).
+Environment=CDPA_CDP_URL=http://127.0.0.1:9202
+Environment=CDPA_EVOLUTION_BROWSER_ENDPOINT_ID=http://127.0.0.1:9212
 ExecStart=/opt/cdpa/.venv/bin/python -m playwright_auto.cdpa_worker --repository /opt/cdpa --config cdpa.yaml
 Restart=always
 RestartSec=3

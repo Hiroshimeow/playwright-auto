@@ -1,0 +1,20 @@
+[Unit]
+Description=CDPA browser B (Xvfb :101 + Chrome CDP 9212 + x11vnc 5902 + noVNC 9223)
+After=network.target
+
+[Service]
+Type=simple
+Environment=CDPA_BROWSER_SUFFIX=b
+Environment=CDPA_DISPLAY=:101
+Environment=CDPA_CDP_PORT=9212
+Environment=CDPA_VNC_PORT=5902
+Environment=CDPA_WEBSOCKET_PORT=9233
+Environment=CDPA_VIEWER_PORT=9223
+Environment=CDPA_PROFILE_DIR=/root/Workspace/playwright-profile-b
+Environment=CDPA_DEFAULT_URL=https://chatgpt.com/
+ExecStart=/opt/cdpa/deploy/a5/cdpa-browser-start.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
