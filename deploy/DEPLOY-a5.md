@@ -13,7 +13,7 @@ present in this tree on any branch; it stays reference-only and is not used.
 - RTX A5000 24 GB (VRAM partly used by another model — do not disturb)
 - apt works, GitHub reachable; Xvfb/xvfb-run, git, node, python3.10, curl preinstalled
 - Installed by this deployment: uv, python 3.12 (uv-managed), google-chrome-stable,
-  rsync, nginx, x11-utils, noVNC + websockify (via `scripts/install-novnc.sh`)
+  rsync, nginx, x11-utils, x11vnc, noVNC + websockify (via `scripts/install-novnc.sh`)
 
 ## Final port map (owner-confirmed)
 
@@ -100,8 +100,9 @@ systemctl enable --now cdpa-browser-a cdpa-browser-b cdpa-browser-watchdog \
   x11vnc via `scripts/vnc-start.sh`, noVNC viewer via `scripts/novnc-start.sh`
   (nginx serves the viewer port, proxies `/websockify` to the internal
   websockify port), then headed Chrome with CDP and anti-automation flags
-  (`--disable-blink-features=AutomationControlled`, persisted profile,
-  1920x1080 window, en-US locale), opening the default URL through CDP like
+  (`--disable-blink-features=AutomationControlled`, `--no-sandbox` for root in
+  the privileged container, persisted profile, 1920x1080 window, en-US locale),
+  opening the default URL through CDP like
   `scripts/browser-gui.sh` does. All processes share the unit cgroup, so
   `Restart=always` restarts the whole browser stack together.
 - **cdpa-browser-watchdog** — runs `deploy/a5/cdpa-browser-watchdog.sh`:
@@ -178,6 +179,13 @@ ExecStart=/usr/bin/hport 9224 -s cdpa-a5 -y
 ```
 
 Verify: `curl -fsS https://cdpa-a5.hcu-lab.me` returns the dashboard HTML.
+
+Known issue at deploy time (2026-12-14): freshly registered hport tunnels can
+return `503 Service unavailable` from the edge for a while after registration
+(the connector, DNS CNAME target, and audit all agree on the same healthy
+tunnel; a same-day test tunnel from g8 routed immediately). The unit keeps
+retrying via `Restart=always`; re-check with the curl above. If it stays 503,
+`systemctl restart cdpa-hport` re-registers the tunnel and DNS.
 
 ## 8. g8 cutover
 
