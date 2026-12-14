@@ -63,7 +63,7 @@ while true; do
     [[ -n "$targets" ]] || continue
     hit="$(python3 - "$targets" <<'PY'
 import json, sys
-pages = json.load(sys.stdin)
+pages = json.loads(sys.argv[1])
 PATTERNS = (
     "just a moment",
     "attention required",
